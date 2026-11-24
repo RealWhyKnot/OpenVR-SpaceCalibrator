@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -27,22 +28,35 @@ namespace {
 		}                                                                                                                                  \
 	} while (0)
 
-	static_assert(protocol::Version != 10 || sizeof(protocol::Request) == 88, "Request changed size without a protocol::Version bump");
-	static_assert(protocol::Version != 10 || sizeof(protocol::Response) == 40, "Response changed size without a protocol::Version bump");
-	static_assert(protocol::Version != 10 || sizeof(protocol::SetDeviceTransform) == 80, "SetDeviceTransform changed size");
-	static_assert(protocol::Version != 10 || sizeof(protocol::AlignmentSpeedParams) == 72, "AlignmentSpeedParams changed size");
-	static_assert(protocol::Version != 10 || sizeof(protocol::FingerSmoothingConfig) == 14, "FingerSmoothingConfig changed size");
-	static_assert(protocol::Version != 10 || sizeof(protocol::StickSmoothingConfig) == 16, "StickSmoothingConfig changed size");
-	static_assert(protocol::Version != 10 || offsetof(protocol::StickRampConfig, lockedPct) == 5, "StickRampConfig.lockedPct moved");
-	static_assert(protocol::Version != 10 || sizeof(protocol::SmoothingStats) == 32, "SmoothingStats changed size");
-	static_assert(protocol::Version != 10 || sizeof(protocol::DriverPoseShmem::AugmentedPose) == 296, "AugmentedPose changed size");
-	static_assert(protocol::Version != 10 || offsetof(protocol::Request, setDeviceTransform) == 8, "Request payload moved");
-	static_assert(protocol::Version != 10 || offsetof(protocol::Response, protocol.version) == 8, "handshake version moved");
-	static_assert(protocol::Version != 10 || offsetof(protocol::Response, protocol.buildMagic) == 12, "handshake build magic moved");
-	static_assert(protocol::Version != 10 || offsetof(protocol::Response, protocol.buildId) == 16, "handshake build id moved");
+	static_assert(protocol::Version != 11 || sizeof(protocol::Request) == 88, "Request changed size without a protocol::Version bump");
+	static_assert(protocol::Version != 11 || sizeof(protocol::Response) == 40, "Response changed size without a protocol::Version bump");
+	static_assert(protocol::Version != 11 || sizeof(protocol::SetDeviceTransform) == 80, "SetDeviceTransform changed size");
+	static_assert(protocol::Version != 11 || sizeof(protocol::AlignmentSpeedParams) == 72, "AlignmentSpeedParams changed size");
+	static_assert(protocol::Version != 11 || sizeof(protocol::FingerSmoothingConfig) == 14, "FingerSmoothingConfig changed size");
+	static_assert(protocol::Version != 11 || sizeof(protocol::StickSmoothingConfig) == 16, "StickSmoothingConfig changed size");
+	static_assert(protocol::Version != 11 || offsetof(protocol::StickRampConfig, lockedPct) == 5, "StickRampConfig.lockedPct moved");
+	static_assert(protocol::Version != 11 || sizeof(protocol::SmoothingStats) == 32, "SmoothingStats changed size");
+	static_assert(protocol::Version != 11 || sizeof(protocol::DriverPoseShmem::AugmentedPose) == 296, "AugmentedPose changed size");
+	static_assert(protocol::Version != 11 || offsetof(protocol::Request, setDeviceTransform) == 8, "Request payload moved");
+	static_assert(protocol::Version != 11 || offsetof(protocol::Response, protocol.version) == 8, "handshake version moved");
+	static_assert(protocol::Version != 11 || offsetof(protocol::Response, protocol.buildMagic) == 12, "handshake build magic moved");
+	static_assert(protocol::Version != 11 || offsetof(protocol::Response, protocol.buildId) == 16, "handshake build id moved");
 	static_assert(sizeof(protocol::Protocol::buildId) > spacecal::kBuildIdLength, "build id field must hold the id and a terminator");
-	static_assert(protocol::Version != 10 || protocol::RequestSetStickSmoothing == 8, "RequestType values are wire values");
-	static_assert(protocol::Version != 10 || protocol::ResponseSmoothingStats == 3, "ResponseType values are wire values");
+	static_assert(protocol::Version != 11 || protocol::RequestSetStickSmoothing == 8, "RequestType values are wire values");
+	static_assert(protocol::Version != 11 || protocol::RequestSetHeadLock == 9, "RequestType values are wire values");
+	static_assert(protocol::Version != 11 || protocol::RequestGetHeadLockStatus == 10, "RequestType values are wire values");
+	static_assert(protocol::Version != 11 || protocol::ResponseSmoothingStats == 3, "ResponseType values are wire values");
+	static_assert(protocol::Version != 11 || protocol::ResponseHeadLockStatus == 4, "ResponseType values are wire values");
+	static_assert(protocol::Version != 11 || sizeof(protocol::HeadLockConfig) == 80, "HeadLockConfig changed size");
+	static_assert(protocol::Version != 11 || sizeof(protocol::HeadLockStatus) == 32, "HeadLockStatus changed size");
+	static_assert(protocol::Version != 11 || offsetof(protocol::HeadLockConfig, mountTranslation) == 8,
+	              "HeadLockConfig.mountTranslation moved");
+	static_assert(protocol::Version != 11 || offsetof(protocol::HeadLockConfig, mountRotation) == 32, "HeadLockConfig.mountRotation moved");
+	static_assert(protocol::Version != 11 || offsetof(protocol::HeadLockConfig, slewRotDegPerSec) == 48,
+	              "HeadLockConfig.slewRotDegPerSec moved");
+	static_assert(protocol::Version != 11 || offsetof(protocol::HeadLockConfig, targetOffset) == 64, "HeadLockConfig.targetOffset moved");
+	static_assert(protocol::Version != 11 || offsetof(protocol::HeadLockStatus, deltaMm) == 16, "HeadLockStatus.deltaMm moved");
+	static_assert(protocol::Version != 11 || offsetof(protocol::Response, headLockStatus) == 8, "Response payload moved");
 	static_assert(sizeof(protocol::RequestType) == 4 && sizeof(protocol::ResponseType) == 4, "wire enums are 32-bit");
 	static_assert(protocol::kAllFingersMask == (1u << 10) - 1, "ten fingers");
 
@@ -66,6 +80,66 @@ namespace {
 		CHECK(o.poseSize == sizeof(vr::DriverPose_t));
 		std::printf("  Request %zu B, Response %zu B, DriverPose_t %zu B, AugmentedPose %zu B, version %u\n", o.requestSize, o.responseSize,
 		            o.poseSize, o.augmentedSize, o.version);
+	}
+
+	protocol::HeadLockConfig GoodHeadLock()
+	{
+		protocol::HeadLockConfig c = protocol::DefaultHeadLockConfig();
+		c.enable = 1;
+		c.trackerId = 3;
+		c.mountTranslation = {0.01, -0.02, 0.03};
+		c.mountRotation = {0.0f, 0.0f, 1.0f, 0.0f};
+		return c;
+	}
+
+	void TestHeadLockConfigValidation()
+	{
+		CHECK(protocol::HeadLockConfigValid(GoodHeadLock()));
+		CHECK(protocol::HeadLockConfigValid(protocol::DefaultHeadLockConfig()));
+		const double nan = std::numeric_limits<double>::quiet_NaN();
+		const double inf = std::numeric_limits<double>::infinity();
+		auto rejects = [&](auto mutate) {
+			protocol::HeadLockConfig c = GoodHeadLock();
+			mutate(c);
+			return !protocol::HeadLockConfigValid(c);
+		};
+		CHECK(rejects([](auto& c) { c.trackerId = 0; }));
+		CHECK(rejects([](auto& c) { c.trackerId = vr::k_unMaxTrackedDeviceCount; }));
+		CHECK(rejects([](auto& c) { c.trackerId = 0xFFFFFFFFu; }));
+		CHECK(rejects([](auto& c) { c.enable = 2; }));
+		CHECK(rejects([](auto& c) { c.absorbJumps = 7; }));
+		CHECK(rejects([&](auto& c) { c.mountTranslation.v[0] = nan; }));
+		CHECK(rejects([&](auto& c) { c.mountTranslation.v[1] = inf; }));
+		CHECK(rejects([](auto& c) { c.mountTranslation.v[2] = 5.0; }));
+		CHECK(rejects([&](auto& c) { c.mountRotation.w = static_cast<float>(nan); }));
+		CHECK(rejects([&](auto& c) { c.mountRotation.y = static_cast<float>(inf); }));
+		CHECK(rejects([](auto& c) { c.mountRotation = {0.0f, 0.0f, 0.0f, 0.0f}; }));
+		CHECK(rejects([](auto& c) { c.mountRotation = {2.0f, 0.0f, 0.0f, 0.0f}; }));
+		CHECK(rejects([&](auto& c) { c.targetOffset.v[0] = static_cast<float>(nan); }));
+		CHECK(rejects([&](auto& c) { c.targetOffset.v[1] = static_cast<float>(inf); }));
+		CHECK(rejects([](auto& c) { c.targetOffset.v[2] = -101.0f; }));
+		CHECK(!rejects([](auto& c) { c.targetOffset = {0.25f, -0.5f, 100.0f}; }));
+		CHECK(rejects([&](auto& c) { c.slewRotDegPerSec = static_cast<float>(nan); }));
+		CHECK(rejects([](auto& c) { c.slewRotDegPerSec = 0.0f; }));
+		CHECK(rejects([](auto& c) { c.slewRotDegPerSec = 100.0f; }));
+		CHECK(rejects([](auto& c) { c.slewPosMmPerSec = -1.0f; }));
+		CHECK(rejects([](auto& c) { c.slewPosMmPerSec = 1000.0f; }));
+		CHECK(rejects([](auto& c) { c.tauRotSec = 0.0f; }));
+		CHECK(rejects([](auto& c) { c.tauPosSec = 1.0e9f; }));
+		protocol::HeadLockConfig off = protocol::DefaultHeadLockConfig();
+		off.trackerId = 0xFFFFFFFFu;
+		off.mountTranslation = {nan, nan, nan};
+		CHECK(protocol::HeadLockConfigValid(off));
+		off.slewPosMmPerSec = 0.0f;
+		CHECK(!protocol::HeadLockConfigValid(off));
+		protocol::Request request(protocol::RequestSetHeadLock);
+		CHECK(sizeof(request.setHeadLock) <= sizeof(request.setDeviceTransform));
+		request.setHeadLock = GoodHeadLock();
+		CHECK(request.type == protocol::RequestSetHeadLock && request.setHeadLock.trackerId == 3);
+		protocol::Response response(protocol::ResponseHeadLockStatus);
+		response.headLockStatus = {};
+		response.headLockStatus.state = protocol::HeadLockLocked;
+		CHECK(response.type == protocol::ResponseHeadLockStatus && response.headLockStatus.state == protocol::HeadLockLocked);
 	}
 
 	vr::DriverPose_t PoseFor(int id)
@@ -226,6 +300,7 @@ namespace {
 int main()
 {
 	TestOverlayAndDriverAgreeOnTheWire();
+	TestHeadLockConfigValidation();
 	TestReaderSeesTheNewestPose();
 	TestReaderSeesEveryPoseOnceInOrder();
 	TestConcurrentWritersLoseNothing();

@@ -660,6 +660,29 @@ namespace {
 		PERF_CHECK(cache.ShouldSend(sticks));
 		PERF_CHECK(!cache.ShouldSend(sticks));
 
+		protocol::Request headLock(protocol::RequestSetHeadLock);
+		headLock.setHeadLock = protocol::DefaultHeadLockConfig();
+		PERF_CHECK(cache.ShouldSend(headLock));
+		PERF_CHECK(!cache.ShouldSend(headLock));
+		headLock.setHeadLock.enable = 1;
+		headLock.setHeadLock.trackerId = 5;
+		PERF_CHECK(cache.ShouldSend(headLock));
+		PERF_CHECK(!cache.ShouldSend(headLock));
+		headLock.setHeadLock.mountTranslation.v[1] = 0.01;
+		PERF_CHECK(cache.ShouldSend(headLock));
+		headLock.setHeadLock.mountRotation = {0.0f, 1.0f, 0.0f, 0.0f};
+		PERF_CHECK(cache.ShouldSend(headLock));
+		PERF_CHECK(!cache.ShouldSend(headLock));
+		headLock.setHeadLock.targetOffset.v[2] = 0.01f;
+		PERF_CHECK(cache.ShouldSend(headLock));
+		PERF_CHECK(!cache.ShouldSend(headLock));
+		headLock.setHeadLock.enable = 0;
+		PERF_CHECK(cache.ShouldSend(headLock));
+
+		protocol::Request headLockStatus(protocol::RequestGetHeadLockStatus);
+		PERF_CHECK(cache.ShouldSend(headLockStatus));
+		PERF_CHECK(cache.ShouldSend(headLockStatus));
+
 		protocol::Request stats(protocol::RequestGetSmoothingStats);
 		PERF_CHECK(cache.ShouldSend(stats));
 		PERF_CHECK(cache.ShouldSend(stats));

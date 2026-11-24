@@ -8,6 +8,7 @@
 #include "FingerConfigPacking.h"
 #include "IsometryTransform.h"
 #include "Seqlock.h"
+#include "HeadLockFilter.h"
 
 #include <Eigen/Dense>
 
@@ -69,6 +70,8 @@ public:
 	void HandleSetSmoothingParams(const protocol::SmoothingParams& params);
 	void HandleGetSmoothingStats(const protocol::SmoothingStatsRequest& request, protocol::SmoothingStats& stats);
 	void SetFingerSmoothingConfig(const protocol::FingerSmoothingConfig& config);
+	bool HandleSetHeadLock(const protocol::HeadLockConfig& config);
+	void HandleGetHeadLockStatus(protocol::HeadLockStatus& status);
 
 	protocol::FingerSmoothingConfig GetFingerSmoothingConfig() const
 	{
@@ -157,6 +160,63 @@ private:
 
 	spacecal::Seqlock<SmoothingStatsSnapshot> statsLocks[vr::k_unMaxTrackedDeviceCount];
 	spacecal::Seqlock<protocol::FingerSmoothingConfig> fingerCfgLock;
+
+	struct TrackerSnapshot
+	{
+		double pos[3] = {0.0, 0.0, 0.0};
+		double rot[4] = {1.0, 0.0, 0.0, 0.0};
+		int64_t qpc = 0;
+		uint8_t healthy = 0;
+		uint8_t calibrated = 0;
+		uint8_t _pad[6] = {};
+	};
+
+	struct HeadLockDesired
+	{
+		protocol::HeadLockConfig config{};
+		uint32_t generation = 0;
+	};
+
+	enum class HeadLockPhase : uint8_t
+	{
+		Off,
+		On,
+		Exiting
+	};
+
+	struct HeadLockRuntime
+	{
+		spacecal::headlock::Filter filter;
+		HeadLockPhase phase = HeadLockPhase::Off;
+		HeadLockDesired desired;
+		uint32_t desiredSeen = 0;
+		uint32_t appliedGeneration = 0;
+		protocol::HeadLockConfig config{};
+		spacecal::headlock::Pose mount;
+		spacecal::headlock::Vec3 offset;
+		uint32_t trackerId = UINT32_MAX;
+		TrackerSnapshot snapshot;
+		uint32_t snapshotSeen = UINT32_MAX;
+		bool locked = false;
+		int64_t lastStatusQpc = 0;
+		protocol::HeadLockStatus published{};
+		uint8_t lastState = 0;
+		uint8_t lastReason = 0;
+	};
+
+	HeadLockRuntime headLock;
+	HeadLockDesired ipcHeadLock;
+	spacecal::Seqlock<HeadLockDesired> headLockCfgLock;
+	spacecal::Seqlock<protocol::HeadLockStatus> headLockStatusLock;
+	spacecal::Seqlock<TrackerSnapshot> trackerSnapshots[vr::k_unMaxTrackedDeviceCount];
+	std::atomic<uint32_t> headLockTracker{UINT32_MAX};
+	int64_t (*headLockClock)() = nullptr;
+
+	int64_t HeadLockNow() const;
+	void ApplyHeadLockConfig(const HeadLockDesired& desired);
+	void StepHeadLock(vr::DriverPose_t& pose);
+	void PublishHeadLockStatus(const protocol::HeadLockStatus& status, int64_t now, bool force);
+	void PublishTrackerSnapshot(const DeviceTransform& device, uint32_t openVRID, const vr::DriverPose_t& pose);
 
 	void SyncDeviceState(uint32_t openVRID, DeviceTransform& device);
 	void ApplySmoothing(DeviceTransform& device, vr::DriverPose_t& devicePose);

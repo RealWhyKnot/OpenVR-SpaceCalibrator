@@ -54,6 +54,7 @@ void CalibrationCalc::FeedFilter(const Sample& sample)
 	m_filter.cfg.asyncCheck = asyncMountCheck;
 	if (!m_filter.Push(js)) return;
 	m_filterFresh = true;
+	++m_filterBatches;
 	const jointcal::FilterEvent event = m_filter.LastEvent();
 	if (event.kind == jointcal::FilterEvent::Start || event.kind == jointcal::FilterEvent::Jump) {
 		m_filterAge = 0;

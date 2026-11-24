@@ -7,6 +7,7 @@
 #include "CalibrationMath.h"
 #include "CalibrationRecording.h"
 #include "DriverRequestCache.h"
+#include "HeadLockObserve.h"
 #include "PoseHealth.h"
 #include "TrackingSystemFixups.h"
 #include "VRSession.h"
@@ -24,11 +25,19 @@ CalibrationContext CalCtx;
 IPCClient Driver;
 static protocol::DriverPoseShmem shmem;
 static spacecal::DriverRequestCache driverState;
+static spacecal::HeadLockController headLock;
+static double headLockLastPoll = -1.0e9;
+static double headLockLastNote = -1.0e9;
+static uint8_t headLockNotedState = protocol::HeadLockOff;
+static uint8_t headLockNotedReason = protocol::HeadLockReasonNone;
+static constexpr double kHeadLockPollSeconds = 0.25;
+static constexpr double kHeadLockNoteSeconds = 30.0;
 static double lastFullProfileApply = -1.0e9;
 static constexpr double kFullProfileApplySeconds = 30.0;
 
 namespace {
 	CalibrationCalc calibration;
+	Sample headLockPair;
 
 	Pose ConvertPose(const vr::DriverPose_t& driverPose)
 	{
@@ -100,7 +109,8 @@ namespace {
 			reference.vecPosition[2] += ctx.continuousCalibrationOffset.z();
 		}
 
-		calibration.PushSample(Sample(ConvertPose(reference), ConvertPose(target), glfwGetTime()));
+		headLockPair = Sample(ConvertPose(reference), ConvertPose(target), glfwGetTime());
+		calibration.PushSample(headLockPair);
 
 		return true;
 	}
@@ -232,6 +242,7 @@ void DisconnectDriver()
 	Driver.Disconnect();
 	shmem.Close();
 	driverState.Clear();
+	headLock.ClearDriverStatus();
 }
 
 static void SendDriverState(const protocol::Request& request)
@@ -289,6 +300,12 @@ static void ScanAndApplyProfileImpl(CalibrationContext& ctx)
 	setStickReq.setStickSmoothing = spacecal::stick_settings::ForDriver(ctx.stickSmoothing, ctx.stickOn, ctx.stickLocked);
 	SendDriverState(setStickReq);
 
+	protocol::Request setHeadLockReq(protocol::RequestSetHeadLock);
+	const uint32_t headLockTracker = ctx.targetID > 0 && ctx.targetID < (int32_t)vr::k_unMaxTrackedDeviceCount ? (uint32_t)ctx.targetID : 0;
+	setHeadLockReq.setHeadLock = headLock.Config(headLockTracker, ctx.continuousCalibrationOffset);
+	if (!protocol::HeadLockConfigValid(setHeadLockReq.setHeadLock)) setHeadLockReq.setHeadLock = protocol::DefaultHeadLockConfig();
+	SendDriverState(setHeadLockReq);
+
 	for (uint32_t id = 0; id < vr::k_unMaxTrackedDeviceCount; ++id) {
 		auto deviceClass = vr::VRSystem()->GetTrackedDeviceClass(id);
 		if (deviceClass == vr::TrackedDeviceClass_Invalid) continue;
@@ -338,7 +355,7 @@ static void ScanAndApplyProfileImpl(CalibrationContext& ctx)
 		protocol::Request req(protocol::RequestSetDeviceTransform);
 		req.setDeviceTransform = {id, true, VRTranslationVec(ctx.calibratedTranslation), VRRotationQuat(ctx.calibratedRotation),
 		                          ctx.calibratedScale};
-		req.setDeviceTransform.lerp = CalCtx.state == CalibrationState::Continuous;
+		req.setDeviceTransform.lerp = CalCtx.state == CalibrationState::Continuous || headLock.HandbackActive();
 		req.setDeviceTransform.quash =
 		    CalCtx.state == CalibrationState::Continuous && id == CalCtx.targetID && CalCtx.quashTargetInContinuous;
 		req.setDeviceTransform.smooth = deviceClass == vr::TrackedDeviceClass_GenericTracker ||
@@ -400,6 +417,67 @@ bool QuerySmoothingStats(uint32_t id, protocol::SmoothingStats& stats)
 	}
 }
 
+static void PollHeadLockStatus(double time)
+{
+	if (!headLock.StatusWanted() || !Driver.IsConnected()) return;
+	if (time - headLockLastPoll < kHeadLockPollSeconds) return;
+	headLockLastPoll = time;
+	try {
+		protocol::Request req(protocol::RequestGetHeadLockStatus);
+		const protocol::Response response = Driver.SendBlocking(req);
+		if (response.type != protocol::ResponseHeadLockStatus) return;
+		const protocol::HeadLockStatus& status = response.headLockStatus;
+		headLock.NoteDriverStatus(status, time);
+		char line[200];
+		if (status.state != headLockNotedState || status.reason != headLockNotedReason) {
+			headLockNotedState = status.state;
+			headLockNotedReason = status.reason;
+			headLockLastNote = time;
+			snprintf(line, sizeof line, "head-lock driver %s (%s), correction %.1f mm / %.2f deg",
+			         spacecal::HeadLockDriverStateName(status.state), spacecal::HeadLockHoldReasonName(status.reason), status.deltaMm,
+			         status.deltaDeg);
+			Metrics::WriteLogAnnotation(line);
+		}
+		else if (status.state == protocol::HeadLockLocked && time - headLockLastNote >= kHeadLockNoteSeconds) {
+			headLockLastNote = time;
+			snprintf(line, sizeof line, "head-lock correction %.1f mm / %.2f deg, tracker age %.0f ms, %u holds", status.deltaMm,
+			         status.deltaDeg, status.trackerAgeMs, (unsigned)status.holds);
+			Metrics::WriteLogAnnotation(line);
+		}
+	}
+	catch (const std::runtime_error& e) {
+		VRSessionDriverLost(glfwGetTime(), e.what());
+	}
+}
+
+static void HeadLockHandOff(CalibrationContext& ctx, const spacecal::HeadLockRelease& release)
+{
+	if (!release.released) return;
+	if (release.handedBack) {
+		ctx.calibratedRotation = calibration.EulerRotation();
+		ctx.calibratedTranslation = calibration.Transformation().translation() * 100.0;
+	}
+	char line[160];
+	snprintf(line, sizeof line, "head-lock released: %s", spacecal::HeadLockFallbackName(headLock.LastFallback()));
+	Metrics::WriteLogAnnotation(line);
+	ScanAndApplyProfile(ctx);
+}
+
+static void HeadLockStep(CalibrationContext& ctx, double time, bool havePair)
+{
+	const bool running = spacecal::HeadLockRunning(ctx.state == CalibrationState::Continuous, calibration.engine);
+	const spacecal::HeadLockTick tick = spacecal::TickHeadLock(calibration, headLock, ctx.calibrationMode, time, running,
+	                                                           havePair ? &headLockPair : nullptr, PollHeadLockStatus);
+	HeadLockHandOff(ctx, tick.release);
+	if (tick.action == spacecal::HeadLockController::Action::Lock) {
+		char line[160];
+		snprintf(line, sizeof line, "head-lock engaged (calibration sigma %.2f deg / %.1f mm)", tick.observation.sigmaRotDeg,
+		         tick.observation.sigmaPosMm);
+		Metrics::WriteLogAnnotation(line);
+		ScanAndApplyProfile(ctx);
+	}
+}
+
 void StartCalibration()
 {
 	CalCtx.hasAppliedCalibrationResult = false;
@@ -419,7 +497,10 @@ void StartContinuousCalibration()
 	AssignTargets();
 	StartCalibration();
 	CalCtx.state = CalibrationState::Continuous;
-	calibration.engine = CalCtx.continuousUseFilter ? ContinuousEngine::Filter : ContinuousEngine::Legacy;
+	const bool headLockWanted = CalCtx.calibrationMode == spacecal::CalibrationMode::HeadLock;
+	calibration.engine = CalCtx.continuousUseFilter || headLockWanted ? ContinuousEngine::Filter : ContinuousEngine::Legacy;
+	headLock.SetMode(CalCtx.calibrationMode, glfwGetTime());
+	headLock.Start();
 	calibration.lockRelativePosition = CalCtx.lockRelativePosition;
 	calibration.asyncMountCheck = true;
 	Eigen::AffineCompact3d mount;
@@ -436,10 +517,48 @@ void StartContinuousCalibration()
 
 void EndContinuousCalibration()
 {
+	headLock.Stop(glfwGetTime());
+	HeadLockHandOff(CalCtx, spacecal::TakeHeadLockRelease(calibration, headLock));
 	CalCtx.state = CalibrationState::None;
 	CalCtx.relativePosCalibrated = false;
 	SaveProfile(CalCtx);
 	Metrics::WriteLogAnnotation("EndContinuousCalibration");
+}
+
+void SetCalibrationMode(spacecal::CalibrationMode mode)
+{
+	if (CalCtx.calibrationMode == mode) return;
+	CalCtx.calibrationMode = mode;
+	const bool running = CalCtx.state == CalibrationState::Continuous;
+	if (running && mode == spacecal::CalibrationMode::HeadLock && calibration.engine != ContinuousEngine::Filter) {
+		StartContinuousCalibration();
+	}
+	else {
+		headLock.SetMode(mode, glfwGetTime());
+		HeadLockHandOff(CalCtx, spacecal::TakeHeadLockRelease(calibration, headLock));
+	}
+	SaveProfile(CalCtx);
+}
+
+spacecal::CalibrationMode GetCalibrationMode()
+{
+	return CalCtx.calibrationMode;
+}
+
+void StartHeadLock()
+{
+	SetCalibrationMode(spacecal::CalibrationMode::HeadLock);
+	if (CalCtx.state != CalibrationState::Continuous) StartContinuousCalibration();
+}
+
+void StopHeadLock()
+{
+	EndContinuousCalibration();
+}
+
+spacecal::HeadLockReport GetHeadLockReport()
+{
+	return headLock.Report(glfwGetTime());
 }
 
 void CalibrationTick(double time)
@@ -511,6 +630,7 @@ void CalibrationTick(double time)
 
 	if (ctx.state == CalibrationState::None) {
 		ctx.wantedUpdateInterval = 1.0;
+		HeadLockStep(ctx, time, false);
 		return;
 	}
 
@@ -597,13 +717,17 @@ void CalibrationTick(double time)
 		return;
 	}
 
-	if (!CollectSample(ctx)) {
+	const bool collected = CollectSample(ctx);
+	HeadLockStep(ctx, time, collected);
+	if (!collected) {
 		return;
 	}
 
 	CalCtx.Progress((int)calibration.SampleCount(), (int)CalCtx.SampleCount());
 
-	if (calibration.SampleCount() < CalCtx.SampleCount()) return;
+	const size_t gateSamples =
+	    spacecal::HeadLockSampleGate(CalCtx.SampleCount(), CalCtx.state == CalibrationState::Continuous, CalCtx.calibrationMode);
+	if (calibration.SampleCount() < gateSamples) return;
 	while (calibration.SampleCount() > CalCtx.SampleCount())
 		calibration.ShiftSample();
 
@@ -654,8 +778,10 @@ void CalibrationTick(double time)
 	}
 
 	if (calibration.isValid()) {
-		ctx.calibratedRotation = calibration.EulerRotation();
-		ctx.calibratedTranslation = calibration.Transformation().translation() * 100.0; // convert to cm units for profile storage
+		if (!headLock.Frozen()) {
+			ctx.calibratedRotation = calibration.EulerRotation();
+			ctx.calibratedTranslation = calibration.Transformation().translation() * 100.0; // convert to cm units for profile storage
+		}
 		ctx.refToTargetPose = calibration.RelativeTransformation();
 		ctx.relativePosCalibrated = calibration.isRelativeTransformationCalibrated();
 

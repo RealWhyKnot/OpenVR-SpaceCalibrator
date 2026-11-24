@@ -34,6 +34,13 @@ namespace driver_access {
 	};
 	template struct Grant<ServerHandleRequest, &IPCServer::HandleRequest>;
 
+	struct ProviderHeadLockClock
+	{
+		using type = int64_t (*ServerTrackedDeviceProvider::*)();
+		friend type Get(ProviderHeadLockClock);
+	};
+	template struct Grant<ProviderHeadLockClock, &ServerTrackedDeviceProvider::headLockClock>;
+
 	void ClearDebugOffset(ServerTrackedDeviceProvider& provider);
 
 	template <auto SettingsMember, auto LockMember> struct DebugOffsetGrant
@@ -280,6 +287,80 @@ namespace {
 			}
 		});
 		perf::Budget("driver pose: heap allocations per 100k poses", (double)heap.allocations, 0.0, "allocs");
+	}
+
+	int64_t g_headLockTicks = 1000000;
+
+	int64_t HeadLockClock()
+	{
+		return g_headLockTicks;
+	}
+
+	double HeadLockFramePairNs(const std::vector<vr::DriverPose_t>& poses, int64_t stride, int ops)
+	{
+		return 1e9 * perf::BestSecondsPerOp(7, ops, [&](int i) {
+			       g_headLockTicks += stride;
+			       const vr::DriverPose_t& source = poses[i % poses.size()];
+			       vr::DriverPose_t tracker = source;
+			       g_provider.HandleDevicePoseUpdated(3, tracker);
+			       vr::DriverPose_t hmd = source;
+			       g_provider.HandleDevicePoseUpdated(0, hmd);
+		       });
+	}
+
+	void TestHeadLockPath()
+	{
+		LARGE_INTEGER frequency{};
+		QueryPerformanceFrequency(&frequency);
+		const int64_t stride = frequency.QuadPart / 90;
+		g_provider.*Get(driver_access::ProviderHeadLockClock{}) = &HeadLockClock;
+
+		const auto poses = MakePoses(4096);
+		g_provider.HandleSetAlignmentSpeedParams(OverlayDefaultAlignment());
+		protocol::SmoothingParams off{0};
+		g_provider.HandleSetSmoothingParams(off);
+		g_provider.SetDeviceTransform(protocol::SetDeviceTransform(0, false));
+		g_provider.SetDeviceTransform(CalibratedTransform(3, false));
+
+		protocol::HeadLockConfig disable = protocol::DefaultHeadLockConfig();
+		PERF_CHECK(g_provider.HandleSetHeadLock(disable));
+		HeadLockFramePairNs(poses, stride, 2000);
+		const double baselineNs = HeadLockFramePairNs(poses, stride, 20000);
+
+		protocol::HeadLockConfig enable = protocol::DefaultHeadLockConfig();
+		enable.enable = 1;
+		enable.trackerId = 3;
+		PERF_CHECK(g_provider.HandleSetHeadLock(enable));
+		HeadLockFramePairNs(poses, stride, 4000);
+		const double lockedNs = HeadLockFramePairNs(poses, stride, 20000);
+		const double stepNs = lockedNs - baselineNs;
+		perf::Budget("head-lock: snapshot + filter step per frame pair (ns)", stepNs, 5000.0, "ns");
+		perf::Report("head-lock: frame pair without / with lock (ns)", lockedNs, "ns");
+
+		protocol::HeadLockStatus status{};
+		g_provider.HandleGetHeadLockStatus(status);
+		PERF_CHECK(status.state != protocol::HeadLockOff);
+
+		const auto heap = perf::MeasureHeap([&] {
+			for (int i = 0; i < 100000; ++i) {
+				g_headLockTicks += stride;
+				const vr::DriverPose_t& source = poses[i % poses.size()];
+				vr::DriverPose_t tracker = source;
+				g_provider.HandleDevicePoseUpdated(3, tracker);
+				vr::DriverPose_t hmd = source;
+				g_provider.HandleDevicePoseUpdated(0, hmd);
+			}
+		});
+		perf::Budget("head-lock: heap allocations per 100k frame pairs", (double)heap.allocations, 0.0, "allocs");
+
+		PERF_CHECK(g_provider.HandleSetHeadLock(disable));
+		for (int i = 0; i < 90 * 60; ++i) {
+			g_headLockTicks += stride;
+			vr::DriverPose_t hmd = poses[i % poses.size()];
+			g_provider.HandleDevicePoseUpdated(0, hmd);
+		}
+		g_provider.*Get(driver_access::ProviderHeadLockClock{}) = nullptr;
+		g_provider.SetDeviceTransform(protocol::SetDeviceTransform(3, false));
 	}
 
 	void TestPoseShmem()
@@ -791,6 +872,7 @@ int main()
 	PERF_CHECK(perf::InstallHeapMeter());
 
 	TestPosePath();
+	TestHeadLockPath();
 	TestPoseShmem();
 	TestSkeletalHook();
 	TestStickHook();

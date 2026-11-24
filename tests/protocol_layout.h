@@ -11,12 +11,15 @@ struct WireLayout
 	size_t fingerSize, fingerPerFinger, fingerMask;
 	size_t stickSize, stickRampSize, stickRelease, stickStrength, stickLocked, stickDelay;
 	size_t statsSize, statsActive, statsReseeds, statsRawJitter, statsSmoothJitter;
+	size_t headLockSize, headLockEnable, headLockAbsorb, headLockMountTranslation, headLockMountRotation, headLockSlewRot, headLockTauPos,
+	    headLockTargetOffset;
+	size_t headLockStatusSize, headLockStatusHolds, headLockStatusDeltaMm, headLockStatusAge, headLockStatusGeneration;
 	size_t poseSize, poseAlign;
 	size_t poseFields[16];
 	size_t augmentedSize, augmentedDeviceId, augmentedPose;
 	unsigned version;
-	int requestTypes[9];
-	int responseTypes[4];
+	int requestTypes[11];
+	int responseTypes[5];
 	unsigned fingerMaskAll;
 	const char* pipeName;
 	const char* shmemName;

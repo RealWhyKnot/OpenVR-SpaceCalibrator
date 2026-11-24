@@ -61,6 +61,15 @@ void IPCServer::HandleRequest(const protocol::Request& request, protocol::Respon
 				response.type = protocol::ResponseSuccess;
 				break;
 
+			case protocol::RequestSetHeadLock:
+				response.type = driver->HandleSetHeadLock(request.setHeadLock) ? protocol::ResponseSuccess : protocol::ResponseInvalid;
+				break;
+
+			case protocol::RequestGetHeadLockStatus:
+				driver->HandleGetHeadLockStatus(response.headLockStatus);
+				response.type = protocol::ResponseHeadLockStatus;
+				break;
+
 			default:
 				LOG("Invalid IPC request: %d", request.type);
 				response.type = protocol::ResponseInvalid;

@@ -159,6 +159,8 @@ public:
 
 	const jointcal::JointFilter& Filter() const { return m_filter; }
 
+	long long FilterBatches() const { return m_filterBatches; }
+
 	bool FilterActive() const { return engine == ContinuousEngine::Filter && m_filter.Trusted() && m_filter.HasCalibration(); }
 
 	bool TrustedFilterMount(Eigen::AffineCompact3d& mount) const
@@ -213,6 +215,7 @@ private:
 	bool m_filterFresh = false;
 	int m_filterAge = 0;
 	int m_filterHeld = 0;
+	long long m_filterBatches = 0;
 	static constexpr int kFilterConfirmBatches = 8;
 	static constexpr int kFilterHoldLimitBatches = 60;
 	static constexpr double kFilterHoldMetres = 0.020;

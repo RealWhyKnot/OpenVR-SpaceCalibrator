@@ -61,6 +61,13 @@ static bool BoolOr(const picojson::value& node, bool fallback)
 	return node.is<bool>() ? node.get<bool>() : fallback;
 }
 
+static spacecal::CalibrationMode ModeOr(const picojson::value& node)
+{
+	spacecal::CalibrationMode mode = spacecal::CalibrationMode::Continuous;
+	if (node.is<std::string>()) spacecal::ParseCalibrationMode(node.get<std::string>(), mode);
+	return mode;
+}
+
 static bool FloatsFinite(const float* buf, size_t numFloats)
 {
 	for (size_t i = 0; i < numFloats; i++) {
@@ -429,6 +436,7 @@ static void ParseProfile(CalibrationContext& ctx, std::istream& stream)
 	ctx.chaperone = LoadChaperone(obj["chaperone"]);
 	ctx.lockRelativePosition = BoolOr(obj["lock_relative_position"], false);
 	ctx.continuousUseFilter = BoolOr(obj["continuous_use_filter"], true);
+	ctx.calibrationMode = ModeOr(obj["calibration_mode"]);
 	ctx.filterMount = Eigen::AffineCompact3d::Identity();
 	ctx.filterMountTrusted = false;
 
@@ -551,6 +559,7 @@ static void WriteProfile(CalibrationContext& ctx, std::ostream& out)
 
 	profile["lock_relative_position"].set<bool>(ctx.lockRelativePosition);
 	profile["continuous_use_filter"].set<bool>(ctx.continuousUseFilter);
+	profile["calibration_mode"].set<std::string>(spacecal::CalibrationModeKey(ctx.calibrationMode));
 
 	picojson::value profileV;
 	profileV.set<picojson::object>(profile);

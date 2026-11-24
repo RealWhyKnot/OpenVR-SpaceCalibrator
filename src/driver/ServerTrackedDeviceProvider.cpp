@@ -147,6 +147,47 @@ namespace {
 		       Finite(t.rotation.x()) && Finite(t.rotation.y()) && Finite(t.rotation.z());
 	}
 
+	constexpr double kHeadLockStaleSeconds = 0.1;
+	constexpr double kHeadLockStatusSeconds = 0.05;
+	constexpr double kHeadLockEnterMm = 6.0;
+	constexpr double kHeadLockEnterDeg = 0.6;
+	constexpr double kHeadLockLeaveMm = 12.0;
+	constexpr double kHeadLockLeaveDeg = 1.2;
+	constexpr float kHeadLockAgeCapMs = 9999.0f;
+
+	int64_t QpcNow()
+	{
+		LARGE_INTEGER value{};
+		QueryPerformanceCounter(&value);
+		return value.QuadPart;
+	}
+
+	double QpcSeconds(int64_t ticks)
+	{
+		return (double)ticks / QpcFrequency();
+	}
+
+	bool PoseFinite(const vr::DriverPose_t& pose, bool kinematics)
+	{
+		for (int i = 0; i < 3; ++i) {
+			if (!Finite(pose.vecPosition[i]) || !Finite(pose.vecWorldFromDriverTranslation[i])) return false;
+			if (kinematics && (!Finite(pose.vecVelocity[i]) || !Finite(pose.vecAngularVelocity[i]) || !Finite(pose.vecAcceleration[i])))
+				return false;
+		}
+		const double q[8] = {pose.qRotation.w,
+		                     pose.qRotation.x,
+		                     pose.qRotation.y,
+		                     pose.qRotation.z,
+		                     pose.qWorldFromDriverRotation.w,
+		                     pose.qWorldFromDriverRotation.x,
+		                     pose.qWorldFromDriverRotation.y,
+		                     pose.qWorldFromDriverRotation.z};
+		for (double v : q) {
+			if (!Finite(v)) return false;
+		}
+		return true;
+	}
+
 	bool IsUsable(const protocol::SetDeviceTransform& t)
 	{
 		if (t.updateTranslation && !(Finite(t.translation.v[0]) && Finite(t.translation.v[1]) && Finite(t.translation.v[2]))) {
@@ -337,6 +378,270 @@ void ServerTrackedDeviceProvider::SetFingerSmoothingConfig(const protocol::Finge
 	}
 }
 
+int64_t ServerTrackedDeviceProvider::HeadLockNow() const
+{
+	return headLockClock ? headLockClock() : QpcNow();
+}
+
+bool ServerTrackedDeviceProvider::HandleSetHeadLock(const protocol::HeadLockConfig& config)
+{
+	if (!protocol::HeadLockConfigValid(config)) {
+		static std::atomic<bool> logged{false};
+		if (!logged.exchange(true)) LOG("ignoring a head-lock request with an invalid value");
+		return false;
+	}
+
+	protocol::HeadLockConfig accepted = config;
+	accepted._pad = 0;
+	if (ipcHeadLock.generation != 0 && std::memcmp(&accepted, &ipcHeadLock.config, sizeof accepted) == 0) return true;
+
+	const bool wasEnabled = ipcHeadLock.config.enable != 0;
+	ipcHeadLock.config = accepted;
+	++ipcHeadLock.generation;
+	headLockTracker.store(accepted.enable ? accepted.trackerId : UINT32_MAX, std::memory_order_relaxed);
+	headLockCfgLock.Write(ipcHeadLock);
+	if (accepted.enable && !wasEnabled) {
+		LOG("head-lock on, tracker %u", (unsigned)accepted.trackerId);
+	}
+	else if (!accepted.enable && wasEnabled) {
+		LOG("head-lock off");
+	}
+	return true;
+}
+
+void ServerTrackedDeviceProvider::HandleGetHeadLockStatus(protocol::HeadLockStatus& status)
+{
+	memset(&status, 0, sizeof status);
+	spacecal::ReadSeqlockConsistent(headLockStatusLock, status);
+}
+
+void ServerTrackedDeviceProvider::PublishHeadLockStatus(const protocol::HeadLockStatus& status, int64_t now, bool force)
+{
+	if (std::memcmp(&status, &headLock.published, sizeof status) == 0) return;
+	if (!force && QpcSeconds(now - headLock.lastStatusQpc) < kHeadLockStatusSeconds) return;
+	headLock.published = status;
+	headLock.lastStatusQpc = now;
+	headLockStatusLock.Write(status);
+}
+
+void ServerTrackedDeviceProvider::PublishTrackerSnapshot(const DeviceTransform& tf, uint32_t openVRID, const vr::DriverPose_t& pose)
+{
+	TrackerSnapshot snap;
+	snap.qpc = HeadLockNow();
+	snap.calibrated = tf.enabled ? 1 : 0;
+
+	bool healthy = pose.poseIsValid && pose.deviceIsConnected && pose.result == vr::TrackingResult_Running_OK && tf.enabled &&
+	               PoseFinite(pose, true) && Finite(tf.scale);
+	if (healthy) {
+		const double scale = tf.scale;
+		const IsoTransform calibration = tf.quash ? tf.targetTransform : tf.transform;
+		const IsoTransform local(Eigen::Quaterniond(pose.qRotation.w, pose.qRotation.x, pose.qRotation.y, pose.qRotation.z),
+		                         Eigen::Vector3d(pose.vecPosition[0] * scale, pose.vecPosition[1] * scale, pose.vecPosition[2] * scale));
+		IsoTransform world = calibration * toIsoWorldTransform(pose) * local;
+		const double norm = world.rotation.norm();
+		healthy = IsFinite(world) && Finite(norm) && norm > 1e-6;
+		if (healthy) {
+			world.rotation.coeffs() /= norm;
+			snap.rot[0] = world.rotation.w();
+			snap.rot[1] = world.rotation.x();
+			snap.rot[2] = world.rotation.y();
+			snap.rot[3] = world.rotation.z();
+			snap.pos[0] = world.translation.x();
+			snap.pos[1] = world.translation.y();
+			snap.pos[2] = world.translation.z();
+		}
+	}
+	snap.healthy = healthy ? 1 : 0;
+	trackerSnapshots[openVRID].Write(snap);
+}
+
+void ServerTrackedDeviceProvider::ApplyHeadLockConfig(const HeadLockDesired& desired)
+{
+	namespace hl = spacecal::headlock;
+	HeadLockRuntime& rt = headLock;
+	const protocol::HeadLockConfig& c = desired.config;
+	rt.appliedGeneration = desired.generation;
+
+	if (!c.enable) {
+		if (rt.phase == HeadLockPhase::On) {
+			rt.filter.BeginExit();
+			rt.phase = rt.filter.ExitDone() ? HeadLockPhase::Off : HeadLockPhase::Exiting;
+			rt.locked = false;
+		}
+		return;
+	}
+
+	hl::Params params;
+	params.slewRot = (double)c.slewRotDegPerSec * hl::kDeg;
+	params.slewPos = (double)c.slewPosMmPerSec * 0.001;
+	params.tauRot = c.tauRotSec;
+	params.tauPos = c.tauPosSec;
+	params.absorb = c.absorbJumps != 0;
+	rt.filter.Configure(params);
+
+	hl::Pose mount;
+	mount.q = hl::detail::Normalize({c.mountRotation.w, c.mountRotation.x, c.mountRotation.y, c.mountRotation.z});
+	mount.p = {c.mountTranslation.v[0], c.mountTranslation.v[1], c.mountTranslation.v[2]};
+	const hl::Vec3 offset = {c.targetOffset.v[0], c.targetOffset.v[1], c.targetOffset.v[2]};
+	const bool retarget = rt.trackerId != c.trackerId || std::memcmp(&mount, &rt.mount, sizeof mount) != 0 ||
+	                      std::memcmp(&offset, &rt.offset, sizeof offset) != 0;
+	rt.mount = mount;
+	rt.offset = offset;
+	rt.trackerId = c.trackerId;
+
+	if (rt.phase == HeadLockPhase::Off) {
+		rt.filter.Reset();
+		rt.locked = false;
+		rt.snapshotSeen = UINT32_MAX;
+	}
+	else if (rt.phase == HeadLockPhase::Exiting) {
+		rt.filter.CancelExit();
+		rt.locked = false;
+		rt.snapshotSeen = UINT32_MAX;
+	}
+	else if (retarget) {
+		rt.filter.RestartTracking();
+		rt.snapshotSeen = UINT32_MAX;
+	}
+	rt.phase = HeadLockPhase::On;
+}
+
+void ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose_t& pose)
+{
+	namespace hl = spacecal::headlock;
+	HeadLockRuntime& rt = headLock;
+	if (headLockCfgLock.ReadIfChanged(rt.desired, rt.desiredSeen)) ApplyHeadLockConfig(rt.desired);
+
+	const int64_t now = HeadLockNow();
+	protocol::HeadLockStatus status{};
+	status.configGeneration = rt.appliedGeneration;
+
+	if (rt.phase == HeadLockPhase::Off) {
+		if (rt.published.state != protocol::HeadLockOff || rt.published.configGeneration != rt.appliedGeneration) {
+			const hl::Counters& counters = rt.filter.Stats();
+			status.holds = counters.holds;
+			status.flyawayRejects = counters.flyawayRejects;
+			status.absorbedJumps = counters.absorbedJumps;
+			status.trackerAgeMs = kHeadLockAgeCapMs;
+			PublishHeadLockStatus(status, now, true);
+			rt.lastState = status.state;
+			rt.lastReason = status.reason;
+		}
+		return;
+	}
+
+	const bool exiting = rt.phase == HeadLockPhase::Exiting;
+	bool trackerOk = false;
+	uint8_t trackerReason = protocol::HeadLockReasonNone;
+	bool haveAge = false;
+	double ageSeconds = 0.0;
+	hl::Input in;
+	in.ta = QpcSeconds(now);
+
+	if (!exiting) {
+		trackerSnapshots[rt.trackerId].ReadIfChanged(rt.snapshot, rt.snapshotSeen);
+		const TrackerSnapshot& snap = rt.snapshot;
+		const bool seen = rt.snapshotSeen != UINT32_MAX && snap.qpc != 0;
+		if (seen) {
+			haveAge = true;
+			ageSeconds = QpcSeconds(now - snap.qpc);
+		}
+		const bool fresh = seen && ageSeconds <= kHeadLockStaleSeconds;
+		trackerOk = fresh && snap.healthy != 0 && snap.calibrated != 0;
+		if (!trackerOk) {
+			trackerReason =
+			    seen && snap.healthy != 0 && !fresh ? protocol::HeadLockReasonTrackerStale : protocol::HeadLockReasonTrackerLost;
+		}
+		else {
+			hl::Pose tracker;
+			tracker.q = {snap.rot[0], snap.rot[1], snap.rot[2], snap.rot[3]};
+			tracker.p = {snap.pos[0], snap.pos[1], snap.pos[2]};
+			in.tracker = hl::ImpliedHmd(tracker, rt.mount);
+			in.tb = QpcSeconds(snap.qpc);
+			in.trackerOk = true;
+		}
+	}
+
+	const bool hmdOk = pose.poseIsValid && PoseFinite(pose, false);
+	if (hmdOk) {
+		const IsoTransform world = toIsoPose(pose);
+		in.hmd.q = {world.rotation.w(), world.rotation.x(), world.rotation.y(), world.rotation.z()};
+		in.hmd.p = {world.translation.x(), world.translation.y(), world.translation.z()};
+		if (in.trackerOk) {
+			const Eigen::Vector3d shift =
+			    toIsoWorldTransform(pose).rotation._transformVector(Eigen::Vector3d(rt.offset.x, rt.offset.y, rt.offset.z));
+			in.tracker.p = hl::detail::Sub(in.tracker.p, {shift.x(), shift.y(), shift.z()});
+		}
+		rt.filter.Step(in);
+		if (!rt.filter.Identity()) {
+			const hl::Pose delta = rt.filter.Delta();
+			const IsoTransform shift(Eigen::Quaterniond(delta.q.w, delta.q.x, delta.q.y, delta.q.z),
+			                         Eigen::Vector3d(delta.p.x, delta.p.y, delta.p.z));
+			IsoTransform corrected = shift * toIsoWorldTransform(pose);
+			const double norm = corrected.rotation.norm();
+			if (IsFinite(corrected) && Finite(norm) && norm > 1e-6) {
+				corrected.rotation.coeffs() /= norm;
+				pose.vecWorldFromDriverTranslation[0] = corrected.translation(0);
+				pose.vecWorldFromDriverTranslation[1] = corrected.translation(1);
+				pose.vecWorldFromDriverTranslation[2] = corrected.translation(2);
+				pose.qWorldFromDriverRotation = convert(corrected.rotation);
+			}
+		}
+		if (exiting && rt.filter.ExitDone()) {
+			rt.phase = HeadLockPhase::Off;
+			rt.locked = false;
+		}
+	}
+
+	uint8_t reason = protocol::HeadLockReasonNone;
+	uint8_t state;
+	if (rt.phase == HeadLockPhase::Off) {
+		state = protocol::HeadLockOff;
+	}
+	else if (exiting) {
+		state = protocol::HeadLockExiting;
+	}
+	else if (!hmdOk) {
+		state = protocol::HeadLockHolding;
+		reason = protocol::HeadLockReasonHmdInvalid;
+	}
+	else if (!trackerOk) {
+		state = protocol::HeadLockHolding;
+		reason = trackerReason;
+	}
+	else if (rt.filter.Settling()) {
+		state = rt.locked ? protocol::HeadLockHolding : protocol::HeadLockLocking;
+		reason = protocol::HeadLockReasonSettling;
+	}
+	else {
+		const double mm = rt.filter.InnovationMm();
+		const double deg = rt.filter.InnovationDeg();
+		if (rt.locked) {
+			if (mm > kHeadLockLeaveMm || deg > kHeadLockLeaveDeg || rt.filter.Recovering()) rt.locked = false;
+		}
+		else if (mm < kHeadLockEnterMm && deg < kHeadLockEnterDeg && !rt.filter.Recovering()) {
+			rt.locked = true;
+		}
+		state = rt.locked ? protocol::HeadLockLocked : protocol::HeadLockLocking;
+	}
+
+	const hl::Counters& counters = rt.filter.Stats();
+	status.state = state;
+	status.reason = reason;
+	status.holds = counters.holds;
+	status.flyawayRejects = counters.flyawayRejects;
+	status.absorbedJumps = counters.absorbedJumps;
+	status.deltaMm = (float)rt.filter.DeltaMm();
+	status.deltaDeg = (float)rt.filter.DeltaDeg();
+	float ageMs = kHeadLockAgeCapMs;
+	if (haveAge) ageMs = (float)std::fmin(std::fmax(ageSeconds, 0.0) * 1000.0, (double)kHeadLockAgeCapMs);
+	status.trackerAgeMs = ageMs;
+	const bool force = state != rt.lastState || reason != rt.lastReason;
+	rt.lastState = state;
+	rt.lastReason = reason;
+	PublishHeadLockStatus(status, now, force);
+}
+
 void ServerTrackedDeviceProvider::RunFrame()
 {
 	spacecal::stick_hook::Pump();
@@ -484,6 +789,10 @@ bool ServerTrackedDeviceProvider::HandleDevicePoseUpdated(uint32_t openVRID, vr:
 
 	shmem.SetPose(openVRID, pose);
 
+	if (openVRID != 0 && openVRID == headLockTracker.load(std::memory_order_relaxed)) {
+		PublishTrackerSnapshot(tf, openVRID, pose);
+	}
+
 	if (tf.smooth && settings.smoothingStrength > 0 && !tf.quash) {
 		ApplySmoothing(tf, pose);
 	}
@@ -508,6 +817,8 @@ bool ServerTrackedDeviceProvider::HandleDevicePoseUpdated(uint32_t openVRID, vr:
 		}
 		ApplyTransform(tf, pose);
 	}
+
+	if (openVRID == 0 && !tf.quash) StepHeadLock(pose);
 
 	PublishSmoothingStats(openVRID, tf);
 	return true;

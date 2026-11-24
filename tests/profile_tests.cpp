@@ -162,6 +162,7 @@ namespace {
 			profile["relative_pos_calibrated"].set<bool>(ctx.relativePosCalibrated);
 			profile["lock_relative_position"].set<bool>(ctx.lockRelativePosition);
 			profile["continuous_use_filter"].set<bool>(ctx.continuousUseFilter);
+			profile["calibration_mode"].set<std::string>(spacecal::CalibrationModeKey(ctx.calibrationMode));
 			profile["relative_transform"].set<picojson::object>(refToTarget);
 
 			picojson::value profileV;
@@ -358,6 +359,7 @@ namespace {
 		ctx.relativePosCalibrated = true;
 		ctx.lockRelativePosition = true;
 		ctx.continuousUseFilter = false;
+		ctx.calibrationMode = spacecal::CalibrationMode::HeadLock;
 		ctx.refToTargetPose = Eigen::AffineCompact3d::Identity();
 		ctx.refToTargetPose.linear() =
 		    (Eigen::AngleAxisd(0.1, Eigen::Vector3d::UnitX()) * Eigen::AngleAxisd(-0.2, Eigen::Vector3d::UnitY()) *
@@ -491,6 +493,7 @@ namespace {
 		CHECK(std::memcmp(&loaded->chaperone.playSpaceSize, &saved->chaperone.playSpaceSize, sizeof(vr::HmdVector2_t)) == 0);
 		CHECK(loaded->relativePosCalibrated && loaded->lockRelativePosition);
 		CHECK(!loaded->continuousUseFilter);
+		CHECK(loaded->calibrationMode == spacecal::CalibrationMode::HeadLock);
 		CHECK((loaded->refToTargetPose.matrix() - saved->refToTargetPose.matrix()).cwiseAbs().maxCoeff() < 1e-12);
 	}
 
@@ -558,6 +561,7 @@ namespace {
 		ctx.relativePosCalibrated = coin(rng);
 		ctx.lockRelativePosition = coin(rng);
 		ctx.continuousUseFilter = coin(rng);
+		ctx.calibrationMode = coin(rng) ? spacecal::CalibrationMode::HeadLock : spacecal::CalibrationMode::Continuous;
 		ctx.smoothControllers = coin(rng);
 		ctx.continuousCalibrationOffset = Eigen::Vector3d(unit(rng), unit(rng), unit(rng)) * 0.1;
 		ctx.jitterThreshold = (float)(5.0 + 5.0 * unit(rng));
@@ -1139,6 +1143,49 @@ namespace {
 		CHECK(speed >= CalibrationContext::FAST && speed <= CalibrationContext::VERY_SLOW);
 	}
 
+	void TestCalibrationModePersists()
+	{
+		auto saved = Fresh();
+		Fill(*saved);
+		saved->calibrationMode = spacecal::CalibrationMode::HeadLock;
+		const std::string headLockText = Write(*saved);
+		CHECK(headLockText.find("\"calibration_mode\": \"head_lock\"") != std::string::npos);
+
+		auto loaded = Fresh();
+		CHECK(Parse(*loaded, headLockText) == Outcome::Loaded);
+		CHECK(loaded->calibrationMode == spacecal::CalibrationMode::HeadLock);
+
+		saved->calibrationMode = spacecal::CalibrationMode::Continuous;
+		const std::string continuousText = Write(*saved);
+		CHECK(continuousText.find("\"calibration_mode\": \"continuous\"") != std::string::npos);
+		loaded->calibrationMode = spacecal::CalibrationMode::HeadLock;
+		CHECK(Parse(*loaded, continuousText) == Outcome::Loaded);
+		CHECK(loaded->calibrationMode == spacecal::CalibrationMode::Continuous);
+
+		const char* bad[] = {"1", "0", "true", "null", "\"Head-Lock\"", "\"headlock\"", "\"\"", "[\"head_lock\"]", "{}"};
+		for (const char* value : bad) {
+			const std::string text =
+			    ReplaceOnce(headLockText, "\"calibration_mode\": \"head_lock\"", std::string("\"calibration_mode\": ") + value);
+			auto ctx = Fresh();
+			ctx->calibrationMode = spacecal::CalibrationMode::HeadLock;
+			CHECK(Parse(*ctx, text) == Outcome::Loaded);
+			CHECK(ctx->validProfile);
+			CHECK(ctx->calibrationMode == spacecal::CalibrationMode::Continuous);
+		}
+
+		const std::string missing = ReplaceOnce(headLockText, "\"calibration_mode\": \"head_lock\"", "\"unrelated\": 1");
+		auto ctx = Fresh();
+		ctx->calibrationMode = spacecal::CalibrationMode::HeadLock;
+		CHECK(Parse(*ctx, missing) == Outcome::Loaded);
+		CHECK(ctx->calibrationMode == spacecal::CalibrationMode::Continuous);
+
+		CalibrationContext fresh;
+		CHECK(fresh.calibrationMode == spacecal::CalibrationMode::Continuous);
+		fresh.calibrationMode = spacecal::CalibrationMode::HeadLock;
+		fresh.ResetConfig();
+		CHECK(fresh.calibrationMode == spacecal::CalibrationMode::Continuous);
+	}
+
 	void TestLargeGeometryRoundTripsExactly()
 	{
 		auto saved = Fresh();
@@ -1615,6 +1662,7 @@ int main()
 	TestNonFiniteChaperoneDoesNotThrowFromSave();
 	TestPartialQuadGeometryIsRejected();
 	TestOutOfRangeValuesAreClamped();
+	TestCalibrationModePersists();
 	TestLargeGeometryRoundTripsExactly();
 	TestWriteSkipsNothingWhenProfileValid();
 	TestLegacyTextRepair();

@@ -8,6 +8,7 @@
 #include <deque>
 
 #include "HandshakeOutcome.h"
+#include "HeadLockController.h"
 #include "Protocol.h"
 #include "StickSettings.h"
 #include "VRState.h"
@@ -93,6 +94,7 @@ struct CalibrationContext
 	bool enableStaticRecalibration;
 	bool lockRelativePosition = false;
 	bool continuousUseFilter = true;
+	spacecal::CalibrationMode calibrationMode = spacecal::CalibrationMode::Continuous;
 
 	Eigen::AffineCompact3d refToTargetPose = Eigen::AffineCompact3d::Identity();
 	bool relativePosCalibrated = false;
@@ -138,6 +140,7 @@ struct CalibrationContext
 
 		enableStaticRecalibration = false;
 		continuousUseFilter = true;
+		calibrationMode = spacecal::CalibrationMode::Continuous;
 		ResetSmoothingConfig();
 	}
 
@@ -338,6 +341,11 @@ void CalibrationTick(double time);
 void StartCalibration();
 void StartContinuousCalibration();
 void EndContinuousCalibration();
+void SetCalibrationMode(spacecal::CalibrationMode mode);
+spacecal::CalibrationMode GetCalibrationMode();
+void StartHeadLock();
+void StopHeadLock();
+spacecal::HeadLockReport GetHeadLockReport();
 void LoadChaperoneBounds();
 void ApplyChaperoneBounds();
 

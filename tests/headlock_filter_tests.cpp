@@ -1,0 +1,1067 @@
+#include "HeadLockFilter.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <random>
+#include <vector>
+
+using namespace spacecal::headlock;
+namespace d = spacecal::headlock::detail;
+
+namespace {
+
+	int failures = 0;
+
+#define CHECK(cond)                                                                                                                        \
+	do {                                                                                                                                   \
+		if (!(cond)) {                                                                                                                     \
+			std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #cond);                                                                     \
+			++failures;                                                                                                                    \
+		}                                                                                                                                  \
+	} while (0)
+
+	constexpr double kDt = 1.0 / 90.0;
+	constexpr double kStart = 100.0;
+	constexpr double kRatioLimit = 1.001;
+
+	struct Traj
+	{
+		double amp[3][3] = {};
+		double freq[3][3] = {};
+		double phase[3][3] = {};
+		double posAmp[3] = {};
+		double posFreq[3] = {};
+		Vec3 base{0.0, 1.6, 0.0};
+
+		static Traj Still()
+		{
+			Traj t;
+			t.base = {0.3, 1.6, -0.4};
+			return t;
+		}
+
+		static Traj Random(std::mt19937& rng, double peakDegPerSec)
+		{
+			std::uniform_real_distribution<double> u(0.0, 1.0);
+			Traj t;
+			t.base = {0.2, 1.5, -0.3};
+			const double peak = peakDegPerSec * kDeg;
+			for (int axis = 0; axis < 3; ++axis) {
+				double sum = 0.0;
+				for (int k = 0; k < 3; ++k) {
+					t.freq[axis][k] = 2.0 * kPi * (0.1 + 1.0 * u(rng));
+					t.phase[axis][k] = 2.0 * kPi * u(rng);
+					t.amp[axis][k] = 0.2 + u(rng);
+					sum += t.amp[axis][k] * t.freq[axis][k];
+				}
+				const double axisPeak = peak * (axis == 1 ? 1.0 : 0.3);
+				for (int k = 0; k < 3; ++k)
+					t.amp[axis][k] *= axisPeak / sum;
+				t.posAmp[axis] = 0.03 + 0.1 * u(rng);
+				t.posFreq[axis] = 2.0 * kPi * (0.2 + 0.8 * u(rng));
+			}
+			return t;
+		}
+
+		Pose At(double time) const
+		{
+			Vec3 rv{};
+			double* out[3] = {&rv.x, &rv.y, &rv.z};
+			for (int axis = 0; axis < 3; ++axis)
+				for (int k = 0; k < 3; ++k)
+					*out[axis] += amp[axis][k] * std::sin(freq[axis][k] * time + phase[axis][k]);
+			Pose p;
+			p.q = d::Exp(rv);
+			p.p = {base.x + posAmp[0] * std::sin(posFreq[0] * time), base.y + posAmp[1] * std::sin(posFreq[1] * time + 1.0),
+			       base.z + posAmp[2] * std::sin(posFreq[2] * time + 2.0)};
+			return p;
+		}
+	};
+
+	Pose Offsetted(const Pose& pose, const Quat& rot, const Vec3& trans)
+	{
+		Pose out;
+		out.q = d::Normalize(d::Mul(rot, pose.q));
+		out.p = d::Add(d::Rotate(rot, pose.p), trans);
+		return out;
+	}
+
+	struct Rig
+	{
+		std::mt19937 rng;
+		std::normal_distribution<double> gauss{0.0, 1.0};
+		Traj traj;
+		Quat offRot;
+		Vec3 offTrans;
+		Vec3 driftVel;
+		double hmdPos = 0.00012;
+		double hmdRot = 0.0286 * kDeg;
+		double trkPos = 0.00026;
+		double trkRot = 0.01 * kDeg;
+		double lead = 0.004;
+
+		explicit Rig(unsigned seed) : rng(seed) {}
+
+		Vec3 Noise3(double sigma) { return {sigma * gauss(rng), sigma * gauss(rng), sigma * gauss(rng)}; }
+
+		Pose Jitter(const Pose& pose, double posSigma, double rotSigma)
+		{
+			Pose out;
+			out.q = d::Normalize(d::Mul(d::Exp(Noise3(rotSigma)), pose.q));
+			out.p = d::Add(pose.p, Noise3(posSigma));
+			return out;
+		}
+
+		double TimeOf(int i) const { return kStart + i * kDt; }
+
+		Pose Truth(int i) const { return traj.At(TimeOf(i)); }
+
+		Input Make(int i)
+		{
+			const double ta = TimeOf(i);
+			Input in;
+			in.ta = ta;
+			in.tb = ta;
+			in.trackerOk = true;
+			const Vec3 drift = d::Scale(driftVel, ta - kStart);
+			in.hmd = Jitter(Offsetted(traj.At(ta), offRot, d::Add(offTrans, drift)), hmdPos, hmdRot);
+			in.tracker = Jitter(traj.At(ta + lead), trkPos, trkRot);
+			return in;
+		}
+	};
+
+	double PosErrMm(const Pose& a, const Pose& b)
+	{
+		return d::Norm(d::Sub(a.p, b.p)) * 1000.0;
+	}
+
+	double RotErrDeg(const Pose& a, const Pose& b)
+	{
+		return d::Angle(d::Mul(a.q, d::Conj(b.q))) / kDeg;
+	}
+
+	double Mask(const Params& prm, double wA)
+	{
+		return 1.0 + (prm.maskGain - 1.0) * std::min(1.0, wA / kMaskFullRate);
+	}
+
+	struct RateWatch
+	{
+		double maxRotRatio = 0.0;
+		double maxPosRatio = 0.0;
+		double maxViewMmPerSec = 0.0;
+		double maxRotDegPerSec = 0.0;
+		double boost = 1.0;
+		bool have = false;
+		Quat hq[kRing];
+		double ht[kRing] = {};
+		int hn = 0;
+		int hh = 0;
+		Pose prevDelta;
+		double prevTime = 0.0;
+
+		void Observe(const Filter& f, const Input& in)
+		{
+			const Pose delta = f.Delta();
+			if (have && in.ta > prevTime) {
+				const double dt = in.ta - prevTime;
+				double wA = 0.0;
+				if (hn > 0) {
+					const int oldest = (hh + kRing - hn) % kRing;
+					const double span = in.ta - ht[oldest];
+					if (span > 0.0) wA = d::Norm(d::Log(d::Mul(in.hmd.q, d::Conj(hq[oldest])))) / span;
+				}
+				const double mask = Mask(f.Parameters(), wA);
+				const double capR = f.Parameters().slewRot * mask * boost * dt;
+				const double capP = f.Parameters().slewPos * mask * boost * dt;
+				const double injR = d::Norm(d::Log(d::Mul(delta.q, d::Conj(prevDelta.q))));
+				const Vec3 view = d::Add(d::Rotate(delta.q, in.hmd.p), delta.p);
+				const Vec3 viewPrev = d::Add(d::Rotate(prevDelta.q, in.hmd.p), prevDelta.p);
+				const double injP = d::Norm(d::Sub(view, viewPrev));
+				maxRotRatio = std::max(maxRotRatio, injR / capR);
+				maxPosRatio = std::max(maxPosRatio, injP / capP);
+				maxViewMmPerSec = std::max(maxViewMmPerSec, injP * 1000.0 / dt);
+				maxRotDegPerSec = std::max(maxRotDegPerSec, injR / dt / kDeg);
+			}
+			have = true;
+			hq[hh] = in.hmd.q;
+			ht[hh] = in.ta;
+			hh = (hh + 1) % kRing;
+			if (hn < kRing) ++hn;
+			prevDelta = delta;
+			prevTime = in.ta;
+		}
+	};
+
+	bool SameBits(const Pose& a, const Pose& b)
+	{
+		return std::memcmp(&a, &b, sizeof(Pose)) == 0;
+	}
+
+	bool StateSane(const Filter& f)
+	{
+		const Pose delta = f.Delta();
+		const double n = std::sqrt(delta.q.w * delta.q.w + delta.q.x * delta.q.x + delta.q.y * delta.q.y + delta.q.z * delta.q.z);
+		return d::Finite(delta.q) && d::Finite(delta.p) && std::fabs(n - 1.0) < 1.0e-9 && std::isfinite(f.DeltaMm()) &&
+		       std::isfinite(f.DeltaDeg());
+	}
+
+	bool OutSane(const Pose& out)
+	{
+		const double n = std::sqrt(out.q.w * out.q.w + out.q.x * out.q.x + out.q.y * out.q.y + out.q.z * out.q.z);
+		return d::Finite(out.q) && d::Finite(out.p) && std::fabs(n - 1.0) < 1.0e-9;
+	}
+
+	void TestImpliedHmd()
+	{
+		std::mt19937 rng(5);
+		std::normal_distribution<double> g;
+		for (int k = 0; k < 100; ++k) {
+			Pose hmd;
+			hmd.q = d::Exp({g(rng), g(rng), g(rng)});
+			hmd.p = {g(rng), g(rng), g(rng)};
+			Pose mount;
+			mount.q = d::Exp({0.3 * g(rng), 0.3 * g(rng), 0.3 * g(rng)});
+			mount.p = {0.05 * g(rng), 0.05 * g(rng), 0.05 * g(rng)};
+			Pose tracker;
+			tracker.q = d::Normalize(d::Mul(hmd.q, mount.q));
+			tracker.p = d::Add(hmd.p, d::Rotate(hmd.q, mount.p));
+			const Pose back = ImpliedHmd(tracker, mount);
+			CHECK(PosErrMm(back, hmd) < 1.0e-6);
+			CHECK(RotErrDeg(back, hmd) < 1.0e-6);
+		}
+	}
+
+	void TestRestJitter()
+	{
+		Rig rig(11);
+		rig.traj = Traj::Still();
+		Filter f;
+		f.Reset();
+		const int steps = 90 * 120;
+		std::vector<Pose> raw, out;
+		for (int i = 0; i < steps; ++i) {
+			const Input in = rig.Make(i);
+			const StepResult r = f.Step(in);
+			raw.push_back(in.hmd);
+			out.push_back(r.out);
+		}
+		auto stepStd = [&](const std::vector<Pose>& v, bool rot) {
+			double acc = 0.0;
+			int n = 0;
+			for (size_t i = 8 * 90; i + 6 < v.size(); ++i) {
+				const double e =
+				    rot ? d::Norm(d::Log(d::Mul(v[i + 6].q, d::Conj(v[i].q)))) / kDeg : d::Norm(d::Sub(v[i + 6].p, v[i].p)) * 1000.0;
+				acc += e * e;
+				++n;
+			}
+			return std::sqrt(acc / n);
+		};
+		const double posRatio = stepStd(out, false) / stepStd(raw, false);
+		const double rotRatio = stepStd(out, true) / stepStd(raw, true);
+		std::printf("rest jitter ratio pos %.4f rot %.4f (raw step %.3f mm %.4f deg)\n", posRatio, rotRatio, stepStd(raw, false),
+		            stepStd(raw, true));
+		CHECK(posRatio > 0.98 && posRatio < 1.02);
+		CHECK(rotRatio > 0.98 && rotRatio < 1.02);
+		CHECK(f.DeltaMm() < 1.0);
+		CHECK(f.DeltaDeg() < 0.1);
+	}
+
+	void TestConvergesAndRate()
+	{
+		Rig rig(21);
+		rig.traj = Traj::Still();
+		rig.offRot = d::Exp({0.0, 1.0 * kDeg, 0.0});
+		rig.offTrans = {0.02, 0.01, -0.015};
+		rig.driftVel = {0.0, 0.0, 0.008 / 60.0};
+		Filter f;
+		f.Reset();
+		RateWatch watch;
+		std::vector<double> posErr, rotErr;
+		const int steps = 90 * 90;
+		Pose firstOut, firstTruth;
+		for (int i = 0; i < steps; ++i) {
+			const Input in = rig.Make(i);
+			const StepResult r = f.Step(in);
+			watch.Observe(f, in);
+			if (i == 0) {
+				firstOut = r.out;
+				firstTruth = rig.Truth(i);
+			}
+			posErr.push_back(PosErrMm(r.out, rig.Truth(i)));
+			rotErr.push_back(RotErrDeg(r.out, rig.Truth(i)));
+		}
+		std::printf("converge: start err %.1f mm %.2f deg, final err %.2f mm %.3f deg\n", PosErrMm(firstOut, firstTruth),
+		            RotErrDeg(firstOut, firstTruth), posErr.back(), rotErr.back());
+		CHECK(PosErrMm(firstOut, firstTruth) > 25.0);
+		double meanPos = 0.0, meanRot = 0.0;
+		for (int i = steps - 450; i < steps; ++i) {
+			meanPos += posErr[i] / 450.0;
+			meanRot += rotErr[i] / 450.0;
+		}
+		CHECK(meanPos < 1.5);
+		CHECK(meanRot < 0.1);
+		CHECK(watch.maxRotRatio <= kRatioLimit);
+		CHECK(watch.maxPosRatio <= kRatioLimit);
+		CHECK(f.Stats().absorbedJumps == 0 && f.Stats().flyawayRejects == 0);
+	}
+
+	void TestRandomisedRateCap()
+	{
+		double worstRot = 0.0, worstPos = 0.0, worstViewMm = 0.0, worstRotDeg = 0.0, peakSpeed = 0.0;
+		for (unsigned seed = 1; seed <= 6; ++seed) {
+			Rig rig(100 + seed);
+			rig.traj = Traj::Random(rig.rng, 300.0);
+			rig.offRot = d::Exp({0.0, 1.0 * kDeg, 0.0});
+			rig.offTrans = {0.02, 0.01, -0.015};
+			rig.driftVel = {0.0, 0.0, 0.01 / 60.0};
+			Filter f;
+			f.Reset();
+			RateWatch watch;
+			Pose prevTruth = rig.Truth(0);
+			for (int i = 0; i < 90 * 120; ++i) {
+				const Input in = rig.Make(i);
+				const Pose truth = rig.Truth(i);
+				peakSpeed = std::max(peakSpeed, d::Norm(d::Log(d::Mul(truth.q, d::Conj(prevTruth.q)))) / kDt / kDeg);
+				prevTruth = truth;
+				const StepResult r = f.Step(in);
+				watch.Observe(f, in);
+				CHECK(OutSane(r.out));
+				CHECK(!r.recovering);
+			}
+			CHECK(f.Stats().absorbedJumps == 0);
+			worstRot = std::max(worstRot, watch.maxRotRatio);
+			worstPos = std::max(worstPos, watch.maxPosRatio);
+			worstViewMm = std::max(worstViewMm, watch.maxViewMmPerSec);
+			worstRotDeg = std::max(worstRotDeg, watch.maxRotDegPerSec);
+		}
+		std::printf(
+		    "random runs: peak head speed %.0f deg/s, max injected %.2f deg/s %.1f mm/s at the view, cap ratios rot %.4f pos %.4f\n",
+		    peakSpeed, worstRotDeg, worstViewMm, worstRot, worstPos);
+		CHECK(peakSpeed > 250.0);
+		CHECK(worstRot <= kRatioLimit);
+		CHECK(worstPos <= kRatioLimit);
+		CHECK(worstRotDeg <= 1.5 * 5.0 * 1.0001);
+	}
+
+	void TestRateCapWithSlowAndStallingTracker()
+	{
+		Rig rig(141);
+		rig.traj = Traj::Random(rig.rng, 60.0);
+		rig.offRot = d::Exp({0.0, 6.0 * kDeg, 0.0});
+		rig.offTrans = {0.10, 0.0, -0.05};
+		Filter f;
+		f.Reset();
+		RateWatch watch;
+		watch.boost = f.Parameters().recoverGain;
+		Input held;
+		int updates = 0;
+		double tailPos = 0.0;
+		const int steps = 90 * 60;
+		for (int i = 0; i < steps; ++i) {
+			Input in = rig.Make(i);
+			const bool stall = i % 180 >= 170;
+			if (i % 3 != 0 || stall) {
+				in.tracker = held.tracker;
+				in.tb = held.tb;
+			}
+			else {
+				held = in;
+			}
+			const StepResult r = f.Step(in);
+			watch.Observe(f, in);
+			if (r.updated) ++updates;
+			if (i >= steps - 450) tailPos += PosErrMm(r.out, rig.Truth(i)) / 450.0;
+		}
+		std::printf("30 Hz tracker with 110 ms stalls: %d updates, cap ratios rot %.4f pos %.4f, tail error %.2f mm\n", updates,
+		            watch.maxRotRatio, watch.maxPosRatio, tailPos);
+		CHECK(updates > 90 * 60 / 4);
+		CHECK(watch.maxRotRatio <= kRatioLimit);
+		CHECK(watch.maxPosRatio <= kRatioLimit);
+		CHECK(tailPos < 5.0);
+	}
+
+	double Walk(double seconds, double start, double metres)
+	{
+		const double u = std::clamp((seconds - start) / 1.5, 0.0, 1.0);
+		return metres * u * u * (3.0 - 2.0 * u);
+	}
+
+	Input WalkedInput(Rig& rig, int i, double walkAt, const Quat& questYaw)
+	{
+		Input in = rig.Make(i);
+		const double s = rig.TimeOf(i) - kStart;
+		in.tracker.p.x += Walk(s + rig.lead, walkAt, 1.5);
+		in.hmd.p.x += Walk(s, walkAt, 1.5);
+		in.hmd = Offsetted(in.hmd, questYaw, {});
+		return in;
+	}
+
+	void TestCorrectionTurnsAboutTheEye()
+	{
+		Rig rig(151);
+		rig.traj = Traj::Still();
+		Params prm;
+		prm.absorb = false;
+		Filter f;
+		f.Configure(prm);
+		f.Reset();
+		RateWatch watch;
+		watch.boost = prm.recoverGain;
+		const int steps = 90 * 70;
+		double tailPos = 0.0, tailRot = 0.0;
+		for (int i = 0; i < steps; ++i) {
+			const double s = rig.TimeOf(i) - kStart;
+			const double yaw = std::clamp((s - 28.0) / 2.0, 0.0, 1.0) * 4.0 * kDeg;
+			const Input in = WalkedInput(rig, i, 25.0, d::Exp({0.0, yaw, 0.0}));
+			const StepResult r = f.Step(in);
+			watch.Observe(f, in);
+			Pose truth = rig.Truth(i);
+			truth.p.x += Walk(s, 25.0, 1.5);
+			if (i >= steps - 450) {
+				tailPos += PosErrMm(r.out, truth) / 450.0;
+				tailRot += RotErrDeg(r.out, truth) / 450.0;
+			}
+		}
+		std::printf("4 deg Quest yaw drift with the head 1.5 m from the pivot: max at the eye %.1f mm/s %.2f deg/s, cap ratios rot "
+		            "%.4f pos %.4f, tail error %.2f mm %.3f deg\n",
+		            watch.maxViewMmPerSec, watch.maxRotDegPerSec, watch.maxRotRatio, watch.maxPosRatio, tailPos, tailRot);
+		CHECK(watch.maxRotRatio <= kRatioLimit);
+		CHECK(watch.maxPosRatio <= kRatioLimit);
+		CHECK(tailPos < 3.0);
+		CHECK(tailRot < 0.2);
+
+		Rig exitRig(152);
+		exitRig.traj = Traj::Still();
+		exitRig.offRot = d::Exp({0.0, 3.0 * kDeg, 0.0});
+		Filter g;
+		g.Reset();
+		RateWatch exitWatch;
+		int i = 0;
+		for (; i < 90 * 40; ++i) {
+			const Input in = WalkedInput(exitRig, i, 35.0, Quat{});
+			g.Step(in);
+			exitWatch.Observe(g, in);
+		}
+		exitWatch.maxRotRatio = exitWatch.maxPosRatio = exitWatch.maxViewMmPerSec = 0.0;
+		const double startDeg = g.DeltaDeg();
+		g.BeginExit();
+		int exitSteps = 0;
+		while (!g.ExitDone() && exitSteps < 90 * 120) {
+			const Input in = WalkedInput(exitRig, i++, 35.0, Quat{});
+			g.Step(in);
+			exitWatch.Observe(g, in);
+			++exitSteps;
+		}
+		std::printf("exit ramp 1.5 m from the pivot: %.2f deg to identity in %.2f s, max at the eye %.1f mm/s, cap ratios rot %.4f pos "
+		            "%.4f\n",
+		            startDeg, exitSteps * kDt, exitWatch.maxViewMmPerSec, exitWatch.maxRotRatio, exitWatch.maxPosRatio);
+		CHECK(startDeg > 2.5);
+		CHECK(g.ExitDone() && g.Identity());
+		CHECK(exitWatch.maxRotRatio <= kRatioLimit);
+		CHECK(exitWatch.maxPosRatio <= kRatioLimit);
+	}
+
+	enum class Dropout
+	{
+		Frozen,
+		FrozenFlaggedOk,
+		DeadReckoned,
+		Garbage
+	};
+
+	void RunDropout(double seconds, Dropout kind, const char* name)
+	{
+		Rig rig(300 + static_cast<unsigned>(seconds * 10) + static_cast<unsigned>(kind));
+		rig.traj = Traj::Random(rig.rng, 120.0);
+		rig.offRot = d::Exp({0.0, 1.0 * kDeg, 0.0});
+		rig.offTrans = {0.02, 0.01, -0.015};
+		Filter f;
+		f.Reset();
+		RateWatch watch;
+		const int pre = 90 * 6;
+		const int len = static_cast<int>(seconds * 90.0);
+		Input last;
+		Input beforeLast;
+		Pose heldDelta;
+		bool unchangedInWindow = true;
+		int settleUnchanged = 0;
+		bool settleCounting = false;
+		std::mt19937 junk(9);
+		std::uniform_real_distribution<double> u(-1.0e4, 1.0e4);
+		uint32_t holdsAtStart = 0;
+		for (int i = 0; i < pre + len + 90 * 4; ++i) {
+			Input in = rig.Make(i);
+			const bool inWindow = i >= pre && i < pre + len;
+			if (i == pre) {
+				heldDelta = f.Delta();
+				holdsAtStart = f.Stats().holds;
+			}
+			if (inWindow) {
+				switch (kind) {
+					case Dropout::Frozen:
+						in.tracker = last.tracker;
+						in.tb = last.tb;
+						in.trackerOk = false;
+						break;
+					case Dropout::FrozenFlaggedOk:
+						in.tracker = last.tracker;
+						in.tb = last.tb;
+						in.trackerOk = true;
+						break;
+					case Dropout::DeadReckoned: {
+						const double dtx = in.ta - last.ta;
+						const Vec3 v = d::Scale(d::Sub(last.tracker.p, beforeLast.tracker.p), 1.0 / kDt);
+						in.tracker.p = d::Add(last.tracker.p, d::Scale(v, dtx));
+						in.trackerOk = false;
+						break;
+					}
+					case Dropout::Garbage:
+						in.tracker.p = {u(junk), u(junk), u(junk)};
+						in.tracker.q = {u(junk), u(junk), u(junk), u(junk)};
+						in.trackerOk = false;
+						break;
+				}
+			}
+			if (!inWindow) {
+				beforeLast = last;
+				last = in;
+			}
+			const StepResult r = f.Step(in);
+			watch.Observe(f, in);
+			CHECK(OutSane(r.out));
+			if (inWindow && !SameBits(f.Delta(), heldDelta)) unchangedInWindow = false;
+			if (i == pre + len) settleCounting = true;
+			if (settleCounting && settleUnchanged >= 0) {
+				if (SameBits(f.Delta(), heldDelta) && i < pre + len + 12)
+					++settleUnchanged;
+				else
+					settleCounting = false;
+			}
+		}
+		std::printf("dropout %s %.1fs: delta unchanged while unhealthy=%d, unchanged samples after recovery=%d, holds=%u, max rot ratio "
+		            "%.4f pos %.4f\n",
+		            name, seconds, unchangedInWindow ? 1 : 0, settleUnchanged, f.Stats().holds - holdsAtStart, watch.maxRotRatio,
+		            watch.maxPosRatio);
+		CHECK(unchangedInWindow);
+		if (kind != Dropout::FrozenFlaggedOk) CHECK(settleUnchanged >= 8);
+		CHECK(watch.maxRotRatio <= kRatioLimit);
+		CHECK(watch.maxPosRatio <= kRatioLimit);
+		if (kind != Dropout::FrozenFlaggedOk) CHECK(f.Stats().holds - holdsAtStart == 1);
+		CHECK(f.Stats().absorbedJumps == 0);
+	}
+
+	void TestDropouts()
+	{
+		const double lengths[3] = {0.1, 1.0, 18.0};
+		const Dropout kinds[4] = {Dropout::Frozen, Dropout::FrozenFlaggedOk, Dropout::DeadReckoned, Dropout::Garbage};
+		const char* names[4] = {"frozen", "frozen-flagged-ok", "dead-reckoned", "garbage"};
+		for (double len : lengths)
+			for (int k = 0; k < 4; ++k)
+				RunDropout(len, kinds[k], names[k]);
+	}
+
+	void TestDropoutNoDrift()
+	{
+		Rig rig(77);
+		rig.traj = Traj::Random(rig.rng, 100.0);
+		rig.offTrans = {0.02, 0.01, -0.015};
+		rig.driftVel = {0.0, 0.0, 0.01 / 60.0};
+		Filter f;
+		f.Reset();
+		const int pre = 90 * 20;
+		for (int i = 0; i < pre; ++i)
+			f.Step(rig.Make(i));
+		const Pose heldDelta = f.Delta();
+		for (int i = pre; i < pre + 90 * 18; ++i) {
+			Input in = rig.Make(i);
+			in.trackerOk = false;
+			const StepResult r = f.Step(in);
+			CHECK(SameBits(f.Delta(), heldDelta));
+			CHECK(OutSane(r.out));
+		}
+		CHECK(StateSane(f));
+	}
+
+	void TestFlyaway()
+	{
+		auto run = [&](bool inject, double& peakPos, double& peakRot) {
+			Rig rig(401);
+			rig.traj = Traj::Random(rig.rng, 60.0);
+			rig.offTrans = {0.02, 0.0, 0.0};
+			Filter f;
+			f.Reset();
+			peakPos = 0.0;
+			peakRot = 0.0;
+			const int hit = 90 * 20;
+			for (int i = 0; i < 90 * 40; ++i) {
+				Input in = rig.Make(i);
+				if (inject && i >= hit && i < hit + 3) {
+					in.tracker.p = d::Add(in.tracker.p, {0.5, 0.0, 0.0});
+					in.tracker.q = d::Normalize(d::Mul(d::Exp({0.0, 45.0 * kDeg, 0.0}), in.tracker.q));
+				}
+				const StepResult r = f.Step(in);
+				if (i < hit - 90) continue;
+				peakPos = std::max(peakPos, PosErrMm(r.out, rig.Truth(i)));
+				peakRot = std::max(peakRot, RotErrDeg(r.out, rig.Truth(i)));
+			}
+			return f.Stats().flyawayRejects;
+		};
+		double basePos, baseRot, hitPos, hitRot;
+		run(false, basePos, baseRot);
+		const uint32_t rejects = run(true, hitPos, hitRot);
+		std::printf("flyaway 500 mm / 45 deg x3: peak error %.2f mm %.3f deg vs %.2f mm %.3f deg without, rejects %u\n", hitPos, hitRot,
+		            basePos, baseRot, rejects);
+		CHECK(hitPos - basePos < 3.0);
+		CHECK(hitRot - baseRot < 0.5);
+		CHECK(rejects >= 1);
+	}
+
+	struct JumpResult
+	{
+		double meanPosMm = 0.0;
+		double meanRotDeg = 0.0;
+		double maxPosMm = 0.0;
+		double maxRotDeg = 0.0;
+		double recoverSeconds = -1.0;
+		uint32_t absorbed = 0;
+		double rotRatio = 0.0;
+		double posRatio = 0.0;
+	};
+
+	JumpResult RunJump(double posMm, double rotDeg, double peakDegPerSec, bool absorb, unsigned seed)
+	{
+		Rig rig(seed);
+		rig.traj = peakDegPerSec > 0.0 ? Traj::Random(rig.rng, peakDegPerSec) : Traj::Still();
+		Params prm;
+		prm.absorb = absorb;
+		Filter f;
+		f.Configure(prm);
+		f.Reset();
+		RateWatch watch;
+		watch.boost = prm.recoverGain;
+		const int hit = 90 * 30;
+		JumpResult res;
+		Vec3 axisPos = d::Scale({0.6, 0.2, -0.77}, posMm / 1000.0);
+		const Quat jumpRot = d::Exp({0.0, rotDeg * kDeg, 0.0});
+		int settled = 0;
+		for (int i = 0; i < hit + 90 * 20; ++i) {
+			Input in = rig.Make(i);
+			if (i >= hit) {
+				in.hmd = Offsetted(in.hmd, jumpRot, axisPos);
+			}
+			const StepResult r = f.Step(in);
+			watch.Observe(f, in);
+			if (i >= hit) {
+				const double pe = PosErrMm(r.out, rig.Truth(i));
+				const double re = RotErrDeg(r.out, rig.Truth(i));
+				if (i < hit + 90 * 2) {
+					res.maxPosMm = std::max(res.maxPosMm, pe);
+					res.maxRotDeg = std::max(res.maxRotDeg, re);
+				}
+				if (i >= hit && i < hit + 30) {
+					res.meanPosMm += pe / 30.0;
+					res.meanRotDeg += re / 30.0;
+				}
+				if (pe < 5.0 && re < 0.5) {
+					if (++settled > 45 && res.recoverSeconds < 0.0) res.recoverSeconds = (i - hit - 45) * kDt;
+				}
+				else {
+					settled = 0;
+				}
+			}
+		}
+		res.absorbed = f.Stats().absorbedJumps;
+		res.rotRatio = watch.maxRotRatio;
+		res.posRatio = watch.maxPosRatio;
+		return res;
+	}
+
+	void TestHmdJumpsAtRest()
+	{
+		const double mags[2][2] = {{50.0, 5.0}, {150.0, 20.0}};
+		for (const auto& m : mags) {
+			int absorbed = 0;
+			double worstMean = 0.0, worstRot = 0.0;
+			for (unsigned seed = 1; seed <= 8; ++seed) {
+				const JumpResult r = RunJump(m[0], m[1], 0.0, true, 500 + seed);
+				absorbed += r.absorbed == 1 ? 1 : 0;
+				worstMean = std::max(worstMean, r.meanPosMm);
+				worstRot = std::max(worstRot, r.meanRotDeg);
+			}
+			std::printf("HMD jump %.0f mm / %.0f deg at rest: absorbed %d/8, worst mean view error over next 0.33 s %.3f mm %.3f deg\n",
+			            m[0], m[1], absorbed, worstMean, worstRot);
+			CHECK(absorbed == 8);
+			CHECK(worstMean < 1.0);
+			CHECK(worstRot < 0.1);
+		}
+	}
+
+	void TestHmdJumpsMoving()
+	{
+		const JumpResult base = RunJump(0.0, 0.0, 150.0, false, 611);
+		std::printf("moving baseline: mean error first 0.33 s %.2f mm %.3f deg, max over 2 s %.2f mm %.3f deg\n", base.meanPosMm,
+		            base.meanRotDeg, base.maxPosMm, base.maxRotDeg);
+		const JumpResult a = RunJump(50.0, 5.0, 150.0, false, 611);
+		const JumpResult b = RunJump(50.0, 5.0, 150.0, true, 612);
+		std::printf("HMD jump 50 mm / 5 deg while moving: no absorb recovery %.2f s, with absorb %.2f s (absorbed %u), cap ratios rot %.3f "
+		            "pos %.3f\n",
+		            a.recoverSeconds, b.recoverSeconds, b.absorbed, a.rotRatio, a.posRatio);
+		CHECK(a.recoverSeconds >= 0.0 && a.recoverSeconds < 6.0);
+		CHECK(b.recoverSeconds >= 0.0 && b.recoverSeconds < 6.0);
+		CHECK(a.rotRatio <= kRatioLimit);
+		CHECK(a.posRatio <= kRatioLimit);
+		CHECK(b.rotRatio <= kRatioLimit || b.absorbed > 0);
+	}
+
+	void TestRecentre()
+	{
+		const JumpResult r = RunJump(300.0, 90.0, 0.0, true, 701);
+		std::printf("recentre 300 mm / 90 deg at rest: absorbed %u, mean view error %.3f mm %.3f deg\n", r.absorbed, r.meanPosMm,
+		            r.meanRotDeg);
+		CHECK(r.absorbed == 1);
+		CHECK(r.meanPosMm < 1.0 && r.meanRotDeg < 0.1);
+		const JumpResult m = RunJump(300.0, 90.0, 150.0, false, 702);
+		std::printf("recentre 300 mm / 90 deg while moving, no absorb: recovery %.2f s, cap ratios rot %.3f pos %.3f\n", m.recoverSeconds,
+		            m.rotRatio, m.posRatio);
+		CHECK(m.rotRatio <= kRatioLimit);
+		CHECK(m.posRatio <= kRatioLimit);
+	}
+
+	void TestExitRamp()
+	{
+		Rig rig(801);
+		rig.traj = Traj::Random(rig.rng, 80.0);
+		rig.offRot = d::Exp({0.0, 1.0 * kDeg, 0.0});
+		rig.offTrans = {0.03, 0.0, 0.0};
+		Filter f;
+		f.Reset();
+		int i = 0;
+		RateWatch watch;
+		for (; i < 90 * 30; ++i) {
+			const Input in = rig.Make(i);
+			f.Step(in);
+			watch.Observe(f, in);
+		}
+		const double startMm = f.DeltaMm();
+		const double startDeg = f.DeltaDeg();
+		CHECK(startMm > 1.0);
+		f.BeginExit();
+		int exitSteps = 0;
+		Input in;
+		while (!f.ExitDone() && exitSteps < 90 * 60) {
+			in = rig.Make(i++);
+			const StepResult r = f.Step(in);
+			watch.Observe(f, in);
+			++exitSteps;
+			CHECK(OutSane(r.out));
+		}
+		CHECK(f.ExitDone());
+		CHECK(f.Identity());
+		std::printf("exit ramp: from %.1f mm %.2f deg to identity in %.2f s, max injected %.1f mm/s %.2f deg/s\n", startMm, startDeg,
+		            exitSteps * kDt, watch.maxViewMmPerSec, watch.maxRotDegPerSec);
+		CHECK(exitSteps * kDt < 10.0);
+		CHECK(watch.maxRotRatio <= kRatioLimit);
+		CHECK(watch.maxPosRatio <= kRatioLimit);
+		for (int k = 0; k < 20; ++k) {
+			in = rig.Make(i++);
+			const StepResult r = f.Step(in);
+			CHECK(std::memcmp(&r.out, &in.hmd, sizeof(Pose)) == 0);
+		}
+	}
+
+	void TestExitRampAtRest()
+	{
+		Rig rig(811);
+		rig.traj = Traj::Still();
+		rig.offRot = d::Exp({0.0, 1.0 * kDeg, 0.0});
+		rig.offTrans = {0.03, 0.0, 0.0};
+		Filter f;
+		f.Reset();
+		int i = 0;
+		RateWatch watch;
+		for (; i < 90 * 60; ++i) {
+			const Input in = rig.Make(i);
+			f.Step(in);
+			watch.Observe(f, in);
+		}
+		const double startMm = f.DeltaMm();
+		const double startDeg = f.DeltaDeg();
+		f.BeginExit();
+		int exitSteps = 0;
+		double prevMm = startMm;
+		bool monotone = true;
+		while (!f.ExitDone() && exitSteps < 90 * 60) {
+			const Input in = rig.Make(i++);
+			const StepResult r = f.Step(in);
+			watch.Observe(f, in);
+			CHECK(OutSane(r.out));
+			if (f.DeltaMm() > prevMm + 0.05) monotone = false;
+			prevMm = f.DeltaMm();
+			++exitSteps;
+		}
+		std::printf(
+		    "exit ramp at rest: %.1f mm %.2f deg to identity in %.2f s, max injected %.1f mm/s %.2f deg/s, cap ratios rot %.4f pos %.4f\n",
+		    startMm, startDeg, exitSteps * kDt, watch.maxViewMmPerSec, watch.maxRotDegPerSec, watch.maxRotRatio, watch.maxPosRatio);
+		CHECK(f.ExitDone() && f.Identity());
+		CHECK(monotone);
+		CHECK(exitSteps * kDt > 1.0 && exitSteps * kDt < 6.0);
+		CHECK(watch.maxRotRatio <= kRatioLimit);
+		CHECK(watch.maxPosRatio <= kRatioLimit);
+	}
+
+	void TestExitFromIdentity()
+	{
+		Filter f;
+		f.Reset();
+		f.BeginExit();
+		CHECK(f.ExitDone());
+		Rig rig(3);
+		rig.traj = Traj::Still();
+		const Input in = rig.Make(0);
+		const StepResult r = f.Step(in);
+		CHECK(std::memcmp(&r.out, &in.hmd, sizeof(Pose)) == 0);
+	}
+
+	void TestSignFlips()
+	{
+		Rig rigA(901);
+		Rig rigB(901);
+		rigA.traj = Traj::Random(rigA.rng, 100.0);
+		rigB.traj = Traj::Random(rigB.rng, 100.0);
+		rigA.offTrans = rigB.offTrans = {0.02, 0.01, 0.0};
+		Filter fa, fb;
+		fa.Reset();
+		fb.Reset();
+		std::mt19937 coin(5);
+		for (int i = 0; i < 90 * 40; ++i) {
+			const Input a = rigA.Make(i);
+			Input b = rigB.Make(i);
+			if (coin() & 1) b.hmd.q = {-b.hmd.q.w, -b.hmd.q.x, -b.hmd.q.y, -b.hmd.q.z};
+			if (coin() & 1) b.tracker.q = {-b.tracker.q.w, -b.tracker.q.x, -b.tracker.q.y, -b.tracker.q.z};
+			fa.Step(a);
+			fb.Step(b);
+		}
+		const Pose da = fa.Delta(), db = fb.Delta();
+		std::printf("sign flips: delta differs by %.3e mm %.3e deg\n", PosErrMm(da, db), RotErrDeg(da, db));
+		CHECK(PosErrMm(da, db) < 1.0e-6);
+		CHECK(RotErrDeg(da, db) < 1.0e-6);
+	}
+
+	void TestOddInputs()
+	{
+		const double nan = std::numeric_limits<double>::quiet_NaN();
+		const double inf = std::numeric_limits<double>::infinity();
+		Rig rig(1001);
+		rig.traj = Traj::Random(rig.rng, 60.0);
+		rig.offTrans = {0.02, 0.0, 0.0};
+		Filter f;
+		f.Reset();
+		int i = 0;
+		for (; i < 90 * 15; ++i)
+			f.Step(rig.Make(i));
+		const double bad[3] = {nan, inf, -inf};
+		for (double v : bad) {
+			for (int field = 0; field < 7; ++field) {
+				Input in = rig.Make(i++);
+				double* hmdFields[7] = {&in.hmd.q.w, &in.hmd.q.x, &in.hmd.q.y, &in.hmd.q.z, &in.hmd.p.x, &in.hmd.p.y, &in.hmd.p.z};
+				*hmdFields[field] = v;
+				const Input snapshot = in;
+				const StepResult r = f.Step(in);
+				CHECK(StateSane(f));
+				CHECK(std::memcmp(&r.out, &snapshot.hmd, sizeof(Pose)) == 0);
+				CHECK(r.hold == Hold::BadHmd);
+			}
+			for (int field = 0; field < 7; ++field) {
+				Input in = rig.Make(i++);
+				double* trkFields[7] = {&in.tracker.q.w, &in.tracker.q.x, &in.tracker.q.y, &in.tracker.q.z,
+				                        &in.tracker.p.x, &in.tracker.p.y, &in.tracker.p.z};
+				*trkFields[field] = v;
+				const Pose held = f.Delta();
+				const StepResult r = f.Step(in);
+				CHECK(StateSane(f));
+				CHECK(SameBits(f.Delta(), held));
+				CHECK(OutSane(r.out));
+				CHECK(r.hold == Hold::TrackerUnhealthy);
+			}
+			{
+				Input in = rig.Make(i++);
+				in.tb = v;
+				const Pose held = f.Delta();
+				f.Step(in);
+				CHECK(SameBits(f.Delta(), held));
+			}
+			{
+				Input in = rig.Make(i++);
+				in.ta = v;
+				const Pose held = f.Delta();
+				const Input snapshot = in;
+				const StepResult r = f.Step(in);
+				CHECK(SameBits(f.Delta(), held));
+				CHECK(std::memcmp(&r.out, &snapshot.hmd, sizeof(Pose)) == 0);
+			}
+			for (int k = 0; k < 30; ++k)
+				f.Step(rig.Make(i++));
+		}
+
+		{
+			Input in = rig.Make(i++);
+			in.hmd.q = {0.0, 0.0, 0.0, 0.0};
+			const Input snapshot = in;
+			const StepResult r = f.Step(in);
+			CHECK(std::memcmp(&r.out, &snapshot.hmd, sizeof(Pose)) == 0);
+			CHECK(StateSane(f));
+		}
+		{
+			Input in = rig.Make(i++);
+			in.tracker.q = {0.0, 0.0, 0.0, 0.0};
+			const Pose held = f.Delta();
+			f.Step(in);
+			CHECK(SameBits(f.Delta(), held));
+		}
+		{
+			Input in = rig.Make(i++);
+			in.hmd.p = {1.0e6, 0.0, 0.0};
+			const Input snapshot = in;
+			const StepResult r = f.Step(in);
+			CHECK(std::memcmp(&r.out, &snapshot.hmd, sizeof(Pose)) == 0);
+		}
+		{
+			Input in = rig.Make(i++);
+			in.tracker.p = {0.0, 1.0e6, 0.0};
+			const Pose held = f.Delta();
+			f.Step(in);
+			CHECK(SameBits(f.Delta(), held));
+		}
+
+		for (int k = 0; k < 40; ++k)
+			f.Step(rig.Make(i++));
+		{
+			Input in = rig.Make(i);
+			f.Step(in);
+			const StepResult dup = f.Step(in);
+			CHECK(dup.hold == Hold::BadClock);
+			Input older = in;
+			older.ta -= 1.0;
+			const Pose before2 = f.Delta();
+			const StepResult back = f.Step(older);
+			CHECK(back.hold == Hold::BadClock);
+			CHECK(SameBits(f.Delta(), before2));
+			++i;
+		}
+
+		{
+			const Pose held = f.Delta();
+			Input in = rig.Make(i++);
+			in.ta += 10.0;
+			in.tb += 10.0;
+			const StepResult r = f.Step(in);
+			CHECK(StateSane(f));
+			CHECK(SameBits(f.Delta(), held));
+			CHECK(OutSane(r.out));
+			CHECK(r.hold == Hold::Seeding);
+		}
+
+		{
+			const Pose held = f.Delta();
+			Input in = rig.Make(i + 5000);
+			in.ta = 1.0e9;
+			in.tb = 1.0e9;
+			f.Step(in);
+			CHECK(SameBits(f.Delta(), held));
+		}
+	}
+
+	void TestLongRunStaysFinite()
+	{
+		Rig rig(1101);
+		rig.traj = Traj::Random(rig.rng, 300.0);
+		rig.offRot = d::Exp({0.0, 2.0 * kDeg, 0.0});
+		rig.offTrans = {0.03, 0.02, 0.0};
+		Filter f;
+		f.Reset();
+		std::mt19937 chaos(7);
+		std::uniform_real_distribution<double> u(0.0, 1.0);
+		const double nan = std::numeric_limits<double>::quiet_NaN();
+		bool sane = true;
+		bool outSane = true;
+		double clock = 0.0;
+		for (int i = 0; i < 100000; ++i) {
+			Input in = rig.Make(i);
+			clock += kDt;
+			in.ta = kStart + clock;
+			in.tb = in.ta;
+			const double roll = u(chaos);
+			if (roll < 0.002)
+				in.trackerOk = false;
+			else if (roll < 0.003)
+				in.tracker.p.x = nan;
+			else if (roll < 0.004)
+				in.hmd.q.w = nan;
+			else if (roll < 0.005)
+				in.tb -= 0.5;
+			else if (roll < 0.0055)
+				in.ta += 12.0, clock += 12.0;
+			else if (roll < 0.006)
+				in.tracker.q = {-in.tracker.q.w, -in.tracker.q.x, -in.tracker.q.y, -in.tracker.q.z};
+			else if (roll < 0.0065)
+				in.hmd.p = {1.0e6, 0.0, 0.0};
+			const StepResult r = f.Step(in);
+			sane = sane && StateSane(f);
+			const bool hmdBad = !d::Usable(in.hmd) || !std::isfinite(in.ta);
+			outSane = outSane && (hmdBad || OutSane(r.out));
+		}
+		std::printf("100k steps: state finite & normalised=%d, outputs finite & normalised=%d, delta %.1f mm %.2f deg\n", sane ? 1 : 0,
+		            outSane ? 1 : 0, f.DeltaMm(), f.DeltaDeg());
+		CHECK(sane);
+		CHECK(outSane);
+	}
+
+	void TestDeltaFrozenWhenHeldBitwise()
+	{
+		Rig rig(1201);
+		rig.traj = Traj::Random(rig.rng, 100.0);
+		rig.offTrans = {0.02, 0.0, 0.0};
+		Filter f;
+		f.Reset();
+		int i = 0;
+		for (; i < 90 * 10; ++i)
+			f.Step(rig.Make(i));
+		const Pose held = f.Delta();
+		for (int k = 0; k < 90 * 5; ++k) {
+			Input in = rig.Make(i++);
+			in.trackerOk = false;
+			f.Step(in);
+			CHECK(SameBits(f.Delta(), held));
+		}
+	}
+
+}
+
+int main()
+{
+	TestImpliedHmd();
+	TestRestJitter();
+	TestConvergesAndRate();
+	TestRandomisedRateCap();
+	TestRateCapWithSlowAndStallingTracker();
+	TestCorrectionTurnsAboutTheEye();
+	TestDropouts();
+	TestDropoutNoDrift();
+	TestFlyaway();
+	TestHmdJumpsAtRest();
+	TestHmdJumpsMoving();
+	TestRecentre();
+	TestExitRamp();
+	TestExitRampAtRest();
+	TestExitFromIdentity();
+	TestSignFlips();
+	TestOddInputs();
+	TestLongRunStaysFinite();
+	TestDeltaFrozenWhenHeldBitwise();
+	if (failures == 0) std::printf("headlock filter tests passed\n");
+	return failures == 0 ? 0 : 1;
+}

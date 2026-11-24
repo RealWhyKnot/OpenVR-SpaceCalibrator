@@ -32,6 +32,7 @@ namespace spacecal {
 				           0;
 			case protocol::RequestSetStickSmoothing:
 				return std::memcmp(&a.setStickSmoothing, &b.setStickSmoothing, sizeof a.setStickSmoothing) == 0;
+			case protocol::RequestSetHeadLock: return std::memcmp(&a.setHeadLock, &b.setHeadLock, sizeof a.setHeadLock) == 0;
 			default: return false;
 		}
 	}

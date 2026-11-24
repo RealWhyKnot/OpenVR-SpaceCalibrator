@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <atomic>
+#include <cmath>
 #include <stdexcept>
 #include <functional>
 
@@ -92,7 +93,7 @@ namespace vr {
 #endif
 
 namespace protocol {
-	const uint32_t Version = 10;
+	const uint32_t Version = 11;
 
 	enum RequestType
 	{
@@ -104,7 +105,9 @@ namespace protocol {
 		RequestSetSmoothingParams,
 		RequestGetSmoothingStats,
 		RequestSetFingerSmoothing,
-		RequestSetStickSmoothing
+		RequestSetStickSmoothing,
+		RequestSetHeadLock,
+		RequestGetHeadLockStatus
 	};
 
 	enum ResponseType
@@ -112,7 +115,8 @@ namespace protocol {
 		ResponseInvalid,
 		ResponseHandshake,
 		ResponseSuccess,
-		ResponseSmoothingStats
+		ResponseSmoothingStats,
+		ResponseHeadLockStatus
 	};
 
 	struct SmoothingParams
@@ -163,6 +167,95 @@ namespace protocol {
 		double rawJitterMm;
 		double smoothJitterMm;
 	};
+
+	enum HeadLockState : uint8_t
+	{
+		HeadLockOff = 0,
+		HeadLockLocking = 1,
+		HeadLockLocked = 2,
+		HeadLockHolding = 3,
+		HeadLockExiting = 4
+	};
+
+	enum HeadLockReason : uint8_t
+	{
+		HeadLockReasonNone = 0,
+		HeadLockReasonTrackerLost = 1,
+		HeadLockReasonTrackerStale = 2,
+		HeadLockReasonSettling = 3,
+		HeadLockReasonHmdInvalid = 4
+	};
+
+	struct HeadLockConfig
+	{
+		uint32_t trackerId;
+		uint8_t enable;
+		uint8_t absorbJumps;
+		uint16_t _pad;
+		vr::HmdVector3d_t mountTranslation;
+		vr::HmdQuaternionf_t mountRotation;
+		float slewRotDegPerSec;
+		float slewPosMmPerSec;
+		float tauRotSec;
+		float tauPosSec;
+		vr::HmdVector3_t targetOffset;
+		uint32_t _pad2;
+	};
+
+	struct HeadLockStatus
+	{
+		uint8_t state;
+		uint8_t reason;
+		uint16_t _pad;
+		uint32_t holds;
+		uint32_t flyawayRejects;
+		uint32_t absorbedJumps;
+		float deltaMm;
+		float deltaDeg;
+		float trackerAgeMs;
+		uint32_t configGeneration;
+	};
+
+	inline constexpr float kHeadLockSlewRotMin = 0.1f, kHeadLockSlewRotMax = 10.0f, kHeadLockSlewRotDefault = 1.5f;
+	inline constexpr float kHeadLockSlewPosMin = 1.0f, kHeadLockSlewPosMax = 60.0f, kHeadLockSlewPosDefault = 15.0f;
+	inline constexpr float kHeadLockTauMin = 0.5f, kHeadLockTauMax = 30.0f, kHeadLockTauDefault = 3.0f;
+	inline constexpr double kHeadLockMountMaxMeters = 1.0;
+	inline constexpr double kHeadLockQuatTolerance = 1.0e-3;
+	inline constexpr float kHeadLockOffsetMaxMeters = 100.0f;
+
+	inline HeadLockConfig DefaultHeadLockConfig()
+	{
+		HeadLockConfig c{};
+		c.mountRotation = {1.0f, 0.0f, 0.0f, 0.0f};
+		c.absorbJumps = 1;
+		c.slewRotDegPerSec = kHeadLockSlewRotDefault;
+		c.slewPosMmPerSec = kHeadLockSlewPosDefault;
+		c.tauRotSec = kHeadLockTauDefault;
+		c.tauPosSec = kHeadLockTauDefault;
+		return c;
+	}
+
+	inline bool HeadLockConfigValid(const HeadLockConfig& c)
+	{
+		if (c.enable > 1 || c.absorbJumps > 1) return false;
+		if (!(c.slewRotDegPerSec >= kHeadLockSlewRotMin && c.slewRotDegPerSec <= kHeadLockSlewRotMax)) return false;
+		if (!(c.slewPosMmPerSec >= kHeadLockSlewPosMin && c.slewPosMmPerSec <= kHeadLockSlewPosMax)) return false;
+		if (!(c.tauRotSec >= kHeadLockTauMin && c.tauRotSec <= kHeadLockTauMax)) return false;
+		if (!(c.tauPosSec >= kHeadLockTauMin && c.tauPosSec <= kHeadLockTauMax)) return false;
+		if (!c.enable) return true;
+		if (c.trackerId == 0 || c.trackerId >= vr::k_unMaxTrackedDeviceCount) return false;
+		const double* t = c.mountTranslation.v;
+		for (int i = 0; i < 3; ++i) {
+			if (!std::isfinite(t[i]) || std::fabs(t[i]) > kHeadLockMountMaxMeters) return false;
+		}
+		for (int i = 0; i < 3; ++i) {
+			if (!(std::fabs(c.targetOffset.v[i]) <= kHeadLockOffsetMaxMeters)) return false;
+		}
+		const double w = c.mountRotation.w, x = c.mountRotation.x, y = c.mountRotation.y, z = c.mountRotation.z;
+		if (!std::isfinite(w) || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return false;
+		const double norm = std::sqrt(w * w + x * x + y * y + z * z);
+		return std::fabs(norm - 1.0) <= kHeadLockQuatTolerance;
+	}
 
 	const uint32_t BuildIdMagic = 0x44494253;
 
@@ -259,6 +352,7 @@ namespace protocol {
 			SmoothingStatsRequest getSmoothingStats;
 			FingerSmoothingConfig setFingerSmoothing;
 			StickSmoothingConfig setStickSmoothing;
+			HeadLockConfig setHeadLock;
 		};
 
 		Request() : type(RequestInvalid), setAlignmentSpeedParams({}) {}
@@ -274,6 +368,7 @@ namespace protocol {
 		{
 			Protocol protocol;
 			SmoothingStats smoothingStats;
+			HeadLockStatus headLockStatus;
 		};
 
 		Response() : type(ResponseInvalid), protocol({}) {}
@@ -283,6 +378,8 @@ namespace protocol {
 	static_assert(sizeof(Response) == 40, "wire size of Response");
 	static_assert(offsetof(Response, protocol.version) == 8, "wire offset of protocol version");
 	static_assert(sizeof(Protocol) <= sizeof(SmoothingStats), "build id must fit the existing Response payload");
+	static_assert(sizeof(HeadLockStatus) <= sizeof(SmoothingStats), "head-lock status must fit the existing Response payload");
+	static_assert(sizeof(HeadLockConfig) <= sizeof(SetDeviceTransform), "head-lock config must fit the existing Request payload");
 
 	class DriverPoseShmem
 	{

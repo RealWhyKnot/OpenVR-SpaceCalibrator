@@ -209,6 +209,12 @@ target_compile_definitions(joint_filter_tests PRIVATE NOMINMAX UNICODE _CRT_SECU
 set_target_properties(joint_filter_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
 add_test(NAME joint_filter COMMAND joint_filter_tests)
 
+add_executable(headlock_filter_tests headlock_filter_tests.cpp)
+target_include_directories(headlock_filter_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/common)
+target_compile_definitions(headlock_filter_tests PRIVATE NOMINMAX UNICODE _CRT_SECURE_NO_WARNINGS)
+set_target_properties(headlock_filter_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
+add_test(NAME headlock_filter COMMAND headlock_filter_tests)
+
 set(CALIBRATION_REPLAY_SOURCES
 	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationCalc.cpp
 	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationValidity.cpp
@@ -246,6 +252,13 @@ target_compile_definitions(smoothing_pose_tests PRIVATE NOMINMAX UNICODE _CRT_SE
 set_target_properties(smoothing_pose_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
 add_test(NAME smoothing_pose COMMAND smoothing_pose_tests)
 
+add_executable(headlock_driver_tests headlock_driver_tests.cpp ${PERF_DRIVER_SOURCES})
+target_include_directories(headlock_driver_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/driver ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/lib/openvr/headers ${CMAKE_SOURCE_DIR}/lib/minhook/include ${CMAKE_SOURCE_DIR}/lib)
+target_link_libraries(headlock_driver_tests PRIVATE minhook)
+target_compile_definitions(headlock_driver_tests PRIVATE NOMINMAX UNICODE _CRT_SECURE_NO_WARNINGS)
+set_target_properties(headlock_driver_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
+add_test(NAME headlock_driver COMMAND headlock_driver_tests)
+
 add_executable(utf8_acp_tests utf8_acp_tests.cpp ${CMAKE_SOURCE_DIR}/src/overlay/spacecal.manifest)
 target_compile_definitions(utf8_acp_tests PRIVATE NOMINMAX UNICODE)
 set_target_properties(utf8_acp_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
@@ -266,6 +279,16 @@ set_target_properties(driver_unload_tests PROPERTIES CXX_STANDARD 20 CXX_STANDAR
 add_dependencies(driver_unload_tests SpaceCalibratorDriver)
 add_test(NAME driver_unload COMMAND driver_unload_tests $<TARGET_FILE:SpaceCalibratorDriver> WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 
-foreach(build_id_target perf_driver_tests driver_race_tests blend_tests smoothing_pose_tests perf_overlay_ui_tests)
+foreach(build_id_target perf_driver_tests driver_race_tests blend_tests smoothing_pose_tests headlock_driver_tests perf_overlay_ui_tests)
 	add_dependencies(${build_id_target} spacecal_build_id)
 endforeach()
+
+add_executable(headlock_overlay_tests headlock_overlay_tests.cpp
+	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationCalc.cpp
+	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationValidity.cpp
+	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationMetrics.cpp)
+target_include_directories(headlock_overlay_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/overlay ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/src/driver ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
+target_link_libraries(headlock_overlay_tests PRIVATE shell32 ole32)
+target_compile_definitions(headlock_overlay_tests PRIVATE NOMINMAX UNICODE _CRT_SECURE_NO_WARNINGS)
+set_target_properties(headlock_overlay_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
+add_test(NAME headlock_overlay COMMAND headlock_overlay_tests)
