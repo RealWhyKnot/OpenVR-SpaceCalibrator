@@ -20,8 +20,7 @@ namespace Metrics {
 	TimeSeries<double> computationTime;
 	TimeSeries<double> jitterRef, jitterTarget;
 
-	// true - full calibration, false - static calibration
-	TimeSeries<bool> calibrationApplied;
+	TimeSeries<AppliedSolve> calibrationApplied;
 
 	// https://stackoverflow.com/a/17827724
 	bool IsBrowsePath(const std::wstring& path)
@@ -98,6 +97,11 @@ namespace Metrics {
 
 #define TS_FIELD(n) {#n, [](auto& s) { s << n.last(); }}
 
+#define TS_CURRENT_FIELD(n)                                                                                                                \
+	{#n, [](auto& s) {                                                                                                                     \
+		 if (n.lastTs() == CurrentTime) s << n.last();                                                                                     \
+	 }}
+
 #define TS_VECTOR_FIELD(n)                                                                                                                 \
 	{#n ".x", [](auto& s) { s << n.last()(0); }}, {#n ".y", [](auto& s) { s << n.last()(1); }},                                            \
 	{                                                                                                                                      \
@@ -113,7 +117,7 @@ namespace Metrics {
 	                                  TS_VECTOR_FIELD(posOffset_lastSample),
 	                                  TS_VECTOR_FIELD(posOffset_byRelPose),
 
-	                                  TS_FIELD(error_rawComputed),
+	                                  TS_CURRENT_FIELD(error_rawComputed),
 	                                  TS_FIELD(error_currentCal),
 	                                  TS_FIELD(error_byRelPose),
 	                                  TS_FIELD(error_currentCalRelPose),
@@ -124,11 +128,10 @@ namespace Metrics {
 
 	                                  {"calibrationApplied", [](auto& s) {
 		                                   if (calibrationApplied.lastTs() == CurrentTime) {
-			                                   if (calibrationApplied.last()) {
-				                                   s << "FULL";
-			                                   }
-			                                   else {
-				                                   s << "STATIC";
+			                                   switch (calibrationApplied.last()) {
+				                                   case AppliedSolve::Full: s << "FULL"; break;
+				                                   case AppliedSolve::Static: s << "STATIC"; break;
+				                                   case AppliedSolve::Lock: s << "LOCK"; break;
 			                                   }
 		                                   }
 	                                   }}};

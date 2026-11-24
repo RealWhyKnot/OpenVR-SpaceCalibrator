@@ -34,11 +34,6 @@ namespace {
 
 	constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
-	double MaxAbs(const Eigen::MatrixXd& m)
-	{
-		return m.cwiseAbs().maxCoeff();
-	}
-
 	bool AllFinite(const Eigen::AffineCompact3d& t)
 	{
 		return t.matrix().allFinite();
@@ -133,14 +128,6 @@ namespace {
 		const double error = MaxAbs(calc.Transformation().matrix() - s.calibration.matrix());
 		CHECK(error < 1e-6);
 		std::printf("  oneshot recovers the synthetic calibration to %.3g\n", error);
-	}
-
-	Eigen::AffineCompact3d ToAffine(const Pose& pose)
-	{
-		Eigen::AffineCompact3d out;
-		out.linear() = pose.rot;
-		out.translation() = pose.trans;
-		return out;
 	}
 
 	void TestEulerRotationDescribesTheSameRotation()
@@ -263,12 +250,6 @@ namespace {
 		if (!finite) std::printf("  continuous step with one NaN sample replaced the calibration with NaN (accepted=%d)\n", (int)accepted);
 	}
 
-	void PushAll(CalibrationCalc& calc, const std::vector<Sample>& samples)
-	{
-		for (const Sample& sample : samples)
-			calc.PushSample(sample);
-	}
-
 	void TestRejectionReasons()
 	{
 		const Scenario s = MakeScenario(100, 41, 0.0005);
@@ -289,14 +270,17 @@ namespace {
 		PushAll(staticPath, s.samples);
 		CHECK(staticPath.ComputeIncremental(lerp, 1.5, 0.005, false));
 		CHECK(!staticPath.ComputeIncremental(lerp, 1.5, 0.005, false));
-		CHECK(staticPath.LastRejection() == SolveRejection::StaticNotBetter);
+		CHECK(Metrics::axisIndependence.lastTs() == Metrics::CurrentTime);
+		CHECK(staticPath.LastRejection() == SolveRejection::NoisierThanCurrent);
 
 		CalibrationCalc overLimit;
 		overLimit.enableStaticRecalibration = true;
 		PushAll(overLimit, s.samples);
 		CHECK(overLimit.ComputeIncremental(lerp, 1.5, 0.005, false));
-		CHECK(!overLimit.ComputeIncremental(lerp, 0.1, 0.00001, false));
-		CHECK(overLimit.LastRejection() == SolveRejection::StaticOverLimit);
+		CHECK(overLimit.ComputeIncremental(lerp, 0.1, 0.00001, false));
+		CHECK(Metrics::calibrationApplied.lastTs() == Metrics::CurrentTime);
+		CHECK(Metrics::calibrationApplied.last() == Metrics::AppliedSolve::Full);
+		CHECK(overLimit.LastRejection() == SolveRejection::None);
 
 		CalibrationCalc still;
 		still.enableStaticRecalibration = false;

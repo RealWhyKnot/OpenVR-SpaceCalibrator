@@ -38,3 +38,22 @@ inline Scenario MakeScenario(int count, unsigned seed, double noise = 0.0)
 	}
 	return s;
 }
+
+inline void PushAll(CalibrationCalc& calc, const std::vector<Sample>& samples)
+{
+	for (const Sample& sample : samples)
+		calc.PushSample(sample);
+}
+
+inline Eigen::AffineCompact3d ToAffine(const Pose& pose)
+{
+	Eigen::AffineCompact3d out;
+	out.linear() = pose.rot;
+	out.translation() = pose.trans;
+	return out;
+}
+
+template <typename M> double MaxAbs(const M& m)
+{
+	return m.cwiseAbs().maxCoeff();
+}

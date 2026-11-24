@@ -28,6 +28,12 @@ inline double AngleFromRotationMatrix3(const Eigen::Matrix3d& rot)
 	return acos((rot(0, 0) + rot(1, 1) + rot(2, 2) - 1.0) / 2.0);
 }
 
+inline Eigen::Vector4d QuaternionNear(const Eigen::Quaterniond& q, const Eigen::Vector4d& reference)
+{
+	const Eigen::Vector4d point(q.w(), q.x(), q.y(), q.z());
+	return point.dot(reference) < 0.0 ? Eigen::Vector4d(-point) : point;
+}
+
 inline vr::HmdQuaternion_t VRRotationQuat(const Eigen::Quaterniond& rotQuat)
 {
 	vr::HmdQuaternion_t vrRotQuat;

@@ -179,6 +179,16 @@ target_compile_definitions(math_tests PRIVATE NOMINMAX UNICODE _CRT_SECURE_NO_WA
 set_target_properties(math_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
 add_test(NAME math COMMAND math_tests)
 
+add_executable(solver_tests solver_tests.cpp
+	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationCalc.cpp
+	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationValidity.cpp
+	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationMetrics.cpp)
+target_include_directories(solver_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/overlay ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/src/driver ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
+target_link_libraries(solver_tests PRIVATE shell32 ole32)
+target_compile_definitions(solver_tests PRIVATE NOMINMAX UNICODE _CRT_SECURE_NO_WARNINGS)
+set_target_properties(solver_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
+add_test(NAME solver COMMAND solver_tests)
+
 set(CALIBRATION_REPLAY_SOURCES
 	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationCalc.cpp
 	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationValidity.cpp

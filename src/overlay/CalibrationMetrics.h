@@ -53,7 +53,14 @@ namespace Metrics {
 	extern TimeSeries<double> computationTime;
 	extern TimeSeries<double> jitterRef, jitterTarget;
 
-	extern TimeSeries<bool> calibrationApplied;
+	enum class AppliedSolve
+	{
+		Full,
+		Static,
+		Lock,
+	};
+
+	extern TimeSeries<AppliedSolve> calibrationApplied;
 
 	extern bool enableLogs;
 	bool LogsForcedOn();

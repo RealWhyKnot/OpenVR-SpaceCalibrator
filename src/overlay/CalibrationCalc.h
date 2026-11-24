@@ -71,8 +71,6 @@ struct SolveCall
 enum class SolveRejection
 {
 	None,
-	StaticNotBetter,
-	StaticOverLimit,
 	LowRotation,
 	FailedValidation,
 	NoisierThanCurrent,
@@ -200,7 +198,7 @@ private:
 	double RetargetingErrorRMS(const Eigen::Vector3d& hmdToTargetPos, const Eigen::AffineCompact3d& calibration) const;
 	Eigen::Vector3d ComputeRefToTargetOffset(const Eigen::AffineCompact3d& calibration) const;
 
-	Eigen::Vector4d ComputeAxisVariance(const Eigen::AffineCompact3d& calibration) const;
+	Eigen::Vector4d ComputeAxisVariance() const;
 
 	[[nodiscard]] bool ValidateCalibration(const Eigen::AffineCompact3d& calibration, double* errorOut = nullptr,
 	                                       Eigen::Vector3d* posOffsetV = nullptr);

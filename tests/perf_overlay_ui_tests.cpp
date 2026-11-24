@@ -933,7 +933,7 @@ namespace {
 			Metrics::computationTime.Push(3.0);
 			Metrics::jitterRef.Push(0.4);
 			Metrics::jitterTarget.Push(0.6);
-			if (i % 10 == 0) Metrics::calibrationApplied.Push(i % 20 == 0);
+			if (i % 10 == 0) Metrics::calibrationApplied.Push(i % 20 == 0 ? Metrics::AppliedSolve::Full : Metrics::AppliedSolve::Static);
 		}
 	}
 

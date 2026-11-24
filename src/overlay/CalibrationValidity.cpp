@@ -49,18 +49,12 @@ std::vector<bool> CalibrationCalc::DetectOutliers() const
 
 	// Optimize an extrinsic from reference to target.
 	// Detect the outliers by comparing the extrinc computed from each pair of rotation to the optimized extrinsic.
-	Eigen::MatrixXd coefficients(m_samples.size() * 4, 4);
-	Eigen::VectorXd constraints(m_samples.size() * 4);
 	std::vector<bool> valids(m_samples.size());
-	Eigen::Matrix4d I4 = Eigen::Matrix4d::Identity();
+	Eigen::Vector4d result = Eigen::Vector4d::Zero();
 	for (size_t i = 0; i < m_samples.size(); i++) {
 		Eigen::Matrix3d rotExtTmp = (m_samples[i].ref.rot.transpose() * rot * m_samples[i].target.rot);
-		Eigen::Quaterniond quatExtTmp(rotExtTmp);
-		quatExtTmp.normalize();
-		coefficients.block<4, 4>(4 * i, 0) = Eigen::Matrix4d::Identity();
-		constraints.block<4, 1>(4 * i, 0) = Eigen::Vector4d(quatExtTmp.w(), quatExtTmp.x(), quatExtTmp.y(), quatExtTmp.z());
+		result += QuaternionNear(Eigen::Quaterniond(rotExtTmp).normalized(), result);
 	}
-	Eigen::Vector4d result = coefficients.bdcSvd(Eigen::ComputeThinU | Eigen::ComputeThinV).solve(constraints);
 	Eigen::Quaterniond quatExt(result(0), result(1), result(2), result(3));
 	quatExt.normalize();
 	Eigen::Matrix3d extRot = quatExt.toRotationMatrix();
@@ -157,7 +151,7 @@ Eigen::Vector3d CalibrationCalc::ComputeRefToTargetOffset(const Eigen::AffineCom
 	return accum;
 }
 
-Eigen::Vector4d CalibrationCalc::ComputeAxisVariance(const Eigen::AffineCompact3d& calibration) const
+Eigen::Vector4d CalibrationCalc::ComputeAxisVariance() const
 {
 	// We want to determine if the user rotated in enough axis to find a unique solution.
 	// It's sufficient to rotate in two axis - this is because once we constrain the mapping
@@ -177,8 +171,7 @@ Eigen::Vector4d CalibrationCalc::ComputeAxisVariance(const Eigen::AffineCompact3
 	for (auto& sample : m_samples) {
 		if (!sample.valid) continue;
 
-		auto q = Eigen::Quaterniond(sample.target.rot);
-		auto point = Eigen::Vector4d(q.w(), q.x(), q.y(), q.z());
+		const Eigen::Vector4d point = QuaternionNear(Eigen::Quaterniond(sample.target.rot), mean);
 		mean += point;
 
 		points.push_back(point);

@@ -34,9 +34,9 @@ vr::EVRInitError ServerTrackedDeviceProvider::Init(vr::IVRDriverContext* pDriver
 	alignmentSpeedParams.thr_rot_small = 1.0f * (EIGEN_PI / 180.0f);
 	alignmentSpeedParams.thr_rot_large = 5.0f * (EIGEN_PI / 180.0f);
 
-	alignmentSpeedParams.thr_trans_tiny = 0.1f / 1000.0;   // mm
-	alignmentSpeedParams.thr_trans_small = 1.0f / 1000.0;  // mm
-	alignmentSpeedParams.thr_trans_large = 20.0f / 1000.0; // mm
+	alignmentSpeedParams.thr_trans_tiny = 0.1f / 1000.0;
+	alignmentSpeedParams.thr_trans_small = 1.0f / 1000.0;
+	alignmentSpeedParams.thr_trans_large = 20.0f / 1000.0;
 
 	alignmentSpeedParams.align_speed_tiny = 0.05f;
 	alignmentSpeedParams.align_speed_small = 0.2f;

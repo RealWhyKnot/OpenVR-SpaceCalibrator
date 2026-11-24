@@ -46,15 +46,6 @@ void CalibrationCalc::NoteRejection(SolveRejection reason, double value, double 
 
 	char line[200];
 	switch (reason) {
-		case SolveRejection::StaticNotBetter:
-			snprintf(line, sizeof line,
-			         "Rejected solve: static result doesn't beat the current one by the recalibration threshold (%.2f mm vs %.2f mm)",
-			         value * 1000.0, other * 1000.0);
-			break;
-		case SolveRejection::StaticOverLimit:
-			snprintf(line, sizeof line, "Rejected solve: static result is over the max relative error (%.2f mm, max %.2f mm)",
-			         value * 1000.0, other * 1000.0);
-			break;
 		case SolveRejection::LowRotation:
 			snprintf(line, sizeof line, "Rejected solve: not enough rotation in the samples (axis variance %.5f)", value);
 			break;
@@ -150,8 +141,9 @@ Eigen::Vector3d CalibrationCalc::CalibrateRotation(const bool ignoreOutliers) co
 	Eigen::JacobiSVD<Eigen::Matrix2d> svd(crossCV, Eigen::ComputeFullU | Eigen::ComputeFullV);
 
 	// Calculate 2D rotation matrix
-	Eigen::Matrix2d i = Eigen::Matrix2d::Identity();
-	Eigen::Matrix2d rot = svd.matrixV() * i * svd.matrixU().transpose();
+	Eigen::Matrix2d flip = Eigen::Matrix2d::Identity();
+	if ((svd.matrixV() * svd.matrixU().transpose()).determinant() < 0) flip(1, 1) = -1;
+	Eigen::Matrix2d rot = svd.matrixV() * flip * svd.matrixU().transpose();
 
 	// Calculate yaw angle in radians
 	double yaw = std::atan2(rot(1, 0), rot(0, 0));
@@ -366,6 +358,7 @@ bool CalibrationCalc::ComputeIncrementalImpl(bool& lerp, double threshold, doubl
 				lerp = m_isValid;
 				m_isValid = true;
 				m_estimatedTransformation = byRelPose;
+				Metrics::calibrationApplied.Push(Metrics::AppliedSolve::Lock);
 				return true;
 			}
 		}
@@ -377,6 +370,7 @@ bool CalibrationCalc::ComputeIncrementalImpl(bool& lerp, double threshold, doubl
 	Eigen::AffineCompact3d calibration;
 	bool usingRelPose = false;
 	double relPoseError = INFINITY;
+	bool shouldRapidCorrect = true;
 
 	if (enableStaticRecalibration && CalibrateByRelPose(byRelPose)) {
 		Eigen::Vector3d relPosOffset;
@@ -385,35 +379,29 @@ bool CalibrationCalc::ComputeIncrementalImpl(bool& lerp, double threshold, doubl
 			Metrics::error_byRelPose.Push(relPoseError * 1000);
 
 			if (relPoseError < 0.010 || m_relativePosCalibrated && relPoseError < 0.025) {
-				if (relPoseError * threshold >= priorCalibrationError) {
-					NoteRejection(SolveRejection::StaticNotBetter, relPoseError, priorCalibrationError);
-					return false;
+				if (relPoseError * threshold < priorCalibrationError && relPoseError <= relPoseMaxError) {
+					newCalibrationValid = true;
+					usingRelPose = true;
+					newError = relPoseError;
+					calibration = byRelPose;
 				}
-
-				if (relPoseError > relPoseMaxError) {
-					NoteRejection(SolveRejection::StaticOverLimit, relPoseError, relPoseMaxError);
-					return false;
+				else {
+					shouldRapidCorrect = false;
 				}
-
-				newCalibrationValid = true;
-				usingRelPose = true;
-				newError = relPoseError;
-				calibration = byRelPose;
 			}
 		}
 	}
 
 	double newVariance = 0;
-	bool shouldRapidCorrect = true;
 	SolveRejection rejection = SolveRejection::None;
 	double rejectedValue = 0.0;
 	if (!newCalibrationValid) {
 		calibration = ComputeCalibration(ignoreOutliers);
 
-		newVariance = ComputeAxisVariance(calibration)(1);
+		newVariance = ComputeAxisVariance()(1);
 		Metrics::axisIndependence.Push(newVariance);
 
-		if (newVariance < AxisVarianceThreshold && newVariance < m_axisVariance) {
+		if (newVariance < AxisVarianceThreshold && (m_axisVariance <= 0.0 || newVariance < m_axisVariance)) {
 			newCalibrationValid = false;
 			shouldRapidCorrect = false;
 			rejection = SolveRejection::LowRotation;
@@ -422,6 +410,7 @@ bool CalibrationCalc::ComputeIncrementalImpl(bool& lerp, double threshold, doubl
 		else {
 			newCalibrationValid = ValidateCalibration(calibration, &newError, &m_posOffset);
 			Metrics::posOffset_rawComputed.Push(m_posOffset * 1000);
+			Metrics::error_rawComputed.Push(newError * 1000);
 			if (!newCalibrationValid) {
 				rejection = SolveRejection::FailedValidation;
 				rejectedValue = newError;
@@ -439,8 +428,6 @@ bool CalibrationCalc::ComputeIncrementalImpl(bool& lerp, double threshold, doubl
 				}
 			}
 		}
-
-		Metrics::error_rawComputed.Push(newError * 1000);
 
 		ComputeInstantOffset();
 	}
@@ -472,13 +459,13 @@ bool CalibrationCalc::ComputeIncrementalImpl(bool& lerp, double threshold, doubl
 
 		m_isValid = true;
 		m_estimatedTransformation = calibration;
-		m_axisVariance = newVariance;
 
 		if (!usingRelPose) {
+			m_axisVariance = newVariance;
 			m_refToTargetPose = EstimateRefToTargetPose(m_estimatedTransformation);
 		}
 
-		Metrics::calibrationApplied.Push(!usingRelPose);
+		Metrics::calibrationApplied.Push(usingRelPose ? Metrics::AppliedSolve::Static : Metrics::AppliedSolve::Full);
 
 		return true;
 	}

@@ -138,7 +138,7 @@ namespace {
 		calByRelPoseTimeBuffer.clear();
 
 		for (auto t : Metrics::calibrationApplied.data()) {
-			if (t.second) {
+			if (t.second == Metrics::AppliedSolve::Full) {
 				calAppliedTimeBuffer.push_back(t.first - refTime);
 			}
 			else {
@@ -388,7 +388,7 @@ namespace {
 
 void PushCalibrationApplyTime()
 {
-	Metrics::calibrationApplied.Push(true);
+	Metrics::calibrationApplied.Push(Metrics::AppliedSolve::Full);
 }
 
 
