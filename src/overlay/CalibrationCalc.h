@@ -1,5 +1,7 @@
 #pragma once
 
+#include "CalibrationFilter.h"
+
 #include <Eigen/Dense>
 #include <openvr.h>
 #include <vector>
@@ -60,6 +62,12 @@ struct Sample
 
 class CalibrationCalc;
 
+enum class ContinuousEngine
+{
+	Legacy,
+	Filter,
+};
+
 struct SolveCall
 {
 	bool incremental = false;
@@ -102,6 +110,8 @@ public:
 	bool enableStaticRecalibration;
 	bool lockRelativePosition = false;
 	bool solveTilt = true;
+	ContinuousEngine engine = ContinuousEngine::Legacy;
+	bool asyncMountCheck = false;
 	CalibrationObserver* observer = nullptr;
 
 	SolveState GetSolveState() const { return {m_isValid, m_estimatedTransformation, m_axisVariance}; }
@@ -143,7 +153,22 @@ public:
 	{
 		m_refToTargetPose = transform;
 		m_relativePosCalibrated = calibrated;
+		SeedFilter();
 		if (observer) observer->OnRelative(transform, calibrated);
+	}
+
+	const jointcal::JointFilter& Filter() const { return m_filter; }
+
+	bool FilterActive() const { return engine == ContinuousEngine::Filter && m_filter.Trusted() && m_filter.HasCalibration(); }
+
+	bool TrustedFilterMount(Eigen::AffineCompact3d& mount) const
+	{
+		if (!FilterActive()) return false;
+		const jointcal::State& state = m_filter.Get();
+		mount = Eigen::AffineCompact3d::Identity();
+		mount.linear() = state.Rx;
+		mount.translation() = state.x;
+		return mount.matrix().allFinite();
 	}
 
 	void PushSample(const Sample& sample);
@@ -183,6 +208,27 @@ private:
 
 	std::deque<Sample> m_samples;
 	SolveRejection m_lastRejection = SolveRejection::None;
+
+	jointcal::JointFilter m_filter;
+	bool m_filterFresh = false;
+	int m_filterAge = 0;
+	int m_filterHeld = 0;
+	static constexpr int kFilterConfirmBatches = 8;
+	static constexpr int kFilterHoldLimitBatches = 60;
+	static constexpr double kFilterHoldMetres = 0.020;
+	static constexpr double kFilterHoldRadians = 1.0 * EIGEN_PI / 180.0;
+
+	enum class FilterOutcome
+	{
+		Applied,
+		Held,
+		Unavailable,
+	};
+
+	void SeedFilter();
+	void FeedFilter(const Sample& sample);
+	void AnnotateFilterEvent(const jointcal::FilterEvent& event) const;
+	FilterOutcome ApplyFilter(bool& lerp);
 
 	bool TryJointOneshot();
 	bool ComputeOneshotImpl(const bool ignoreOutliers);

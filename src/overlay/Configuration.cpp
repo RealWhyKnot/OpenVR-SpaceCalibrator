@@ -318,6 +318,42 @@ static bool ParseCalibration(picojson::object& obj, ProfileCalibration& cal)
 	return true;
 }
 
+static bool ReadMountPose(const picojson::value& node, Eigen::AffineCompact3d& pose)
+{
+	constexpr double kMaxMountMetres = 5.0;
+	if (!node.is<picojson::object>()) return false;
+	const picojson::object& obj = node.get<picojson::object>();
+	const char* const names[6] = {"roll", "yaw", "pitch", "x", "y", "z"};
+	double v[6];
+	for (int i = 0; i < 6; ++i) {
+		const auto it = obj.find(names[i]);
+		if (it == obj.end() || !ReadFinite(it->second, v[i])) return false;
+	}
+	for (int i = 3; i < 6; ++i) {
+		if (std::abs(v[i]) > kMaxMountMetres) return false;
+	}
+	pose = Eigen::AffineCompact3d::Identity();
+	pose.linear() = (Eigen::AngleAxisd(v[0], Eigen::Vector3d::UnitX()) * Eigen::AngleAxisd(v[1], Eigen::Vector3d::UnitY()) *
+	                 Eigen::AngleAxisd(v[2], Eigen::Vector3d::UnitZ()))
+	                    .toRotationMatrix();
+	pose.translation() = Eigen::Vector3d(v[3], v[4], v[5]);
+	return true;
+}
+
+static picojson::object WriteMountPose(const Eigen::AffineCompact3d& pose)
+{
+	Eigen::Vector3d euler = pose.rotation().eulerAngles(0, 1, 2);
+	Eigen::Vector3d translation = pose.translation();
+	picojson::object obj;
+	obj["roll"].set<double>(euler(0));
+	obj["yaw"].set<double>(euler(1));
+	obj["pitch"].set<double>(euler(2));
+	obj["x"].set<double>(translation(0));
+	obj["y"].set<double>(translation(1));
+	obj["z"].set<double>(translation(2));
+	return obj;
+}
+
 static bool LoadGeometry(std::vector<vr::HmdQuad_t>& geometry, const picojson::value& value)
 {
 	constexpr size_t quadFloats = sizeof(vr::HmdQuad_t) / sizeof(float);
@@ -392,6 +428,9 @@ static void ParseProfile(CalibrationContext& ctx, std::istream& stream)
 	ctx.calibrationSpeed = ClampSpeed(FiniteOr(obj["calibration_speed"], CalibrationContext::FAST));
 	ctx.chaperone = LoadChaperone(obj["chaperone"]);
 	ctx.lockRelativePosition = BoolOr(obj["lock_relative_position"], false);
+	ctx.continuousUseFilter = BoolOr(obj["continuous_use_filter"], true);
+	ctx.filterMount = Eigen::AffineCompact3d::Identity();
+	ctx.filterMountTrusted = false;
 
 	if (!hasCalibration) {
 		ctx.validProfile = false;
@@ -410,6 +449,7 @@ static void ParseProfile(CalibrationContext& ctx, std::istream& stream)
 	}
 	ctx.relativePosCalibrated = calibration.relativePosCalibrated;
 	ctx.refToTargetPose = calibration.refToTargetPose;
+	ctx.filterMountTrusted = ReadMountPose(obj["filter_mount"], ctx.filterMount);
 
 	ctx.validProfile = true;
 }
@@ -477,6 +517,9 @@ static void WriteProfile(CalibrationContext& ctx, std::ostream& out)
 		refToTarget["pitch"].set<double>(refToTragetRoation(2));
 		profile["relative_pos_calibrated"].set<bool>(ctx.relativePosCalibrated);
 		profile["relative_transform"].set<picojson::object>(refToTarget);
+		if (ctx.filterMountTrusted && ctx.filterMount.matrix().allFinite()) {
+			profile["filter_mount"].set<picojson::object>(WriteMountPose(ctx.filterMount));
+		}
 	}
 
 	profile["quash_target_in_continuous"].set<bool>(ctx.quashTargetInContinuous);
@@ -507,6 +550,7 @@ static void WriteProfile(CalibrationContext& ctx, std::ostream& out)
 	}
 
 	profile["lock_relative_position"].set<bool>(ctx.lockRelativePosition);
+	profile["continuous_use_filter"].set<bool>(ctx.continuousUseFilter);
 
 	picojson::value profileV;
 	profileV.set<picojson::object>(profile);

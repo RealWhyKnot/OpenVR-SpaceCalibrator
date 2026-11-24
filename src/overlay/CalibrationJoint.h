@@ -199,12 +199,8 @@ namespace jointcal {
 		sigT = std::max(Median(nt) / 1.5382, 1e-5);
 	}
 
-	template <typename It> void StaticInit(It first, It last, State& st)
+	template <typename It> void MedianTranslation(It first, It last, State& st)
 	{
-		Mat3 M = Mat3::Zero();
-		for (It it = first; it != last; ++it)
-			M += it->R * st.Rx * it->Q.transpose();
-		st.Rc = ProjectSO3(M);
 		const std::size_t count = static_cast<std::size_t>(std::distance(first, last));
 		std::array<std::vector<double>, 3> c;
 		for (std::vector<double>& axis : c)
@@ -216,6 +212,15 @@ namespace jointcal {
 		}
 		for (std::size_t a = 0; a < 3; ++a)
 			st.tc[static_cast<Eigen::Index>(a)] = Median(c[a]);
+	}
+
+	template <typename It> void StaticInit(It first, It last, State& st)
+	{
+		Mat3 M = Mat3::Zero();
+		for (It it = first; it != last; ++it)
+			M += it->R * st.Rx * it->Q.transpose();
+		st.Rc = ProjectSO3(M);
+		MedianTranslation(first, last, st);
 	}
 
 	template <typename It> bool GlobalInit(It first, It last, int stride, State& st)

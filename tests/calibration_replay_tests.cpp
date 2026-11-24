@@ -77,10 +77,10 @@ namespace {
 		calc.setRelativeTransformation(Eigen::AffineCompact3d::Identity(), false);
 	}
 
-	calrec::ReplayReport ReplayText(const std::string& text, CalibrationCalc& calc)
+	calrec::ReplayReport ReplayText(const std::string& text, CalibrationCalc& calc, const calrec::ReplayOptions& options = {})
 	{
 		std::istringstream in(text);
-		return calrec::Replay(in, calc);
+		return calrec::Replay(in, calc, options);
 	}
 
 	size_t CountMatches(const calrec::ReplayReport& report, const Session& session)
@@ -387,6 +387,157 @@ namespace {
 		}
 	}
 
+	void StartTrustedFilter(CalibrationCalc& calc, const Scenario& s)
+	{
+		calc.engine = ContinuousEngine::Filter;
+		calc.Clear();
+		calc.setRelativeTransformation(s.mount, true);
+	}
+
+	calrec::ReplayOptions SolverOptions(ContinuousEngine engine)
+	{
+		calrec::ReplayOptions options;
+		options.solver = engine;
+		return options;
+	}
+
+	void TestFilterSessionReplaysExactlyWithSolverFlag()
+	{
+		const Scenario s = MakeScenario(600, 33, 0.0005);
+		CalibrationCalc live;
+		std::ostringstream log;
+		calrec::Recorder recorder(log);
+		recorder.Begin(live);
+		live.observer = &recorder;
+		StartTrustedFilter(live, s);
+		Session session;
+		RunContinuous(live, s, 0, s.samples.size(), session);
+		live.observer = nullptr;
+		CHECK(session.accepted > 0);
+		CHECK(live.FilterActive());
+
+		CalibrationCalc withFilter;
+		const calrec::ReplayReport filtered = ReplayText(log.str(), withFilter, SolverOptions(ContinuousEngine::Filter));
+		CHECK(filtered.ok);
+		if (!filtered.ok) std::printf("  %s\n", filtered.error.c_str());
+		CHECK(filtered.solves.size() == session.outcomes.size());
+		CHECK(CountMatches(filtered, session) == session.outcomes.size());
+		CHECK(withFilter.engine == ContinuousEngine::Filter);
+
+		CalibrationCalc withLegacy;
+		const calrec::ReplayReport legacy = ReplayText(log.str(), withLegacy, SolverOptions(ContinuousEngine::Legacy));
+		CHECK(legacy.ok);
+		CHECK(legacy.solves.size() == session.outcomes.size());
+		CHECK(withLegacy.engine == ContinuousEngine::Legacy);
+		CHECK(!withLegacy.Filter().HasCalibration());
+
+		CalibrationCalc untouched;
+		const calrec::ReplayReport byDefault = ReplayText(log.str(), untouched);
+		CHECK(byDefault.ok);
+		CHECK(untouched.engine == ContinuousEngine::Legacy);
+		std::printf("  solver flag: filter replay matched %zu of %zu solves; legacy replay of the same recording ran %zu\n",
+		            CountMatches(filtered, session), session.outcomes.size(), legacy.solves.size());
+	}
+
+	void TestSolverFlagOverridesRecordedEngine()
+	{
+		const Scenario s = MakeScenario(400, 35, 0.0005);
+		CalibrationCalc live;
+		std::ostringstream log;
+		calrec::Recorder recorder(log);
+		recorder.Begin(live);
+		live.observer = &recorder;
+		StartContinuous(live);
+		Session session;
+		RunContinuous(live, s, 0, s.samples.size(), session);
+		live.observer = nullptr;
+
+		CalibrationCalc legacy;
+		const calrec::ReplayReport legacyReport = ReplayText(log.str(), legacy, SolverOptions(ContinuousEngine::Legacy));
+		CHECK(legacyReport.ok);
+		CHECK(CountMatches(legacyReport, session) == session.outcomes.size());
+
+		CalibrationCalc filter;
+		const calrec::ReplayReport filterReport = ReplayText(log.str(), filter, SolverOptions(ContinuousEngine::Filter));
+		CHECK(filterReport.ok);
+		CHECK(filterReport.solves.size() == session.outcomes.size());
+		for (const calrec::ReplayedSolve& solve : filterReport.solves)
+			CHECK(solve.replayed.transformation.matrix().allFinite());
+	}
+
+	std::string RecordSession(const Scenario& s, bool trusted)
+	{
+		CalibrationCalc live;
+		std::ostringstream log;
+		calrec::Recorder recorder(log);
+		recorder.Begin(live);
+		live.observer = &recorder;
+		if (trusted) {
+			StartTrustedFilter(live, s);
+		}
+		else {
+			StartContinuous(live);
+		}
+		Session session;
+		RunContinuous(live, s, 0, s.samples.size(), session);
+		live.observer = nullptr;
+		return log.str();
+	}
+
+	void CheckOddReplay(const std::string& name, const std::string& text)
+	{
+		for (const ContinuousEngine engine : {ContinuousEngine::Legacy, ContinuousEngine::Filter}) {
+			CalibrationCalc calc;
+			const calrec::ReplayReport report = ReplayText(text, calc, SolverOptions(engine));
+			CHECK(report.ok);
+			if (!report.ok) std::printf("  %s: %s\n", name.c_str(), report.error.c_str());
+			bool finite = calc.Transformation().matrix().allFinite() && calc.RelativeTransformation().matrix().allFinite();
+			for (const calrec::ReplayedSolve& solve : report.solves)
+				finite = finite && solve.replayed.transformation.matrix().allFinite() && solve.replayed.relative.matrix().allFinite();
+			CHECK(finite);
+			CHECK(calc.Filter().Covariance().allFinite());
+			std::printf("  %s (%s): %zu samples, %zu solves, finite %d\n", name.c_str(),
+			            engine == ContinuousEngine::Filter ? "filter" : "legacy", report.samples, report.solves.size(), finite ? 1 : 0);
+		}
+	}
+
+	Scenario Variant(const Scenario& base, size_t count, void (*edit)(Sample&, size_t))
+	{
+		Scenario s = base;
+		s.samples.resize(count);
+		for (size_t i = 0; i < count; ++i)
+			edit(s.samples[i], i);
+		return s;
+	}
+
+	void TestOddReplayInputs()
+	{
+		const Scenario base = MakeScenario(3000, 37, 0.0005);
+
+		const Scenario still = Variant(base, 3000, [](Sample& sample, size_t i) {
+			sample =
+			    Sample(Pose(Eigen::AffineCompact3d::Identity()), Pose(Eigen::AffineCompact3d::Identity()), 0.01 * static_cast<double>(i));
+		});
+		CheckOddReplay("still head", RecordSession(still, true));
+
+		const Scenario zeroDt = Variant(base, 1500, [](Sample& sample, size_t) { sample.timestamp = 5.0; });
+		CheckOddReplay("zero dt", RecordSession(zeroDt, true));
+
+		const Scenario duplicates =
+		    Variant(base, 1500, [](Sample& sample, size_t i) { sample.timestamp = 0.01 * static_cast<double>(i / 2); });
+		CheckOddReplay("duplicate timestamps", RecordSession(duplicates, true));
+
+		const Scenario backwards = Variant(base, 1500, [](Sample& sample, size_t i) { sample.timestamp = -0.01 * static_cast<double>(i); });
+		CheckOddReplay("time running backwards", RecordSession(backwards, false));
+
+		const Scenario huge = Variant(base, 1500, [](Sample& sample, size_t i) {
+			if (i % 5 != 0) return;
+			sample.ref.trans *= 1.0e6;
+			sample.target.trans *= 1.0e6;
+		});
+		CheckOddReplay("huge translations", RecordSession(huge, true));
+	}
+
 	void TestLoggingOffAttachesNothing()
 	{
 		Metrics::enableLogs = false;
@@ -404,6 +555,9 @@ int main()
 	TestContinuousSessionReplaysExactly();
 	TestRecordingStartedMidSessionReplaysExactly();
 	TestOneshotReplaysExactly();
+	TestFilterSessionReplaysExactlyWithSolverFlag();
+	TestSolverFlagOverridesRecordedEngine();
+	TestOddReplayInputs();
 	TestCrlfRecordingReplays();
 	TestReplayDoesNotRecordItself();
 	TestNumbersRoundTripBitForBit();

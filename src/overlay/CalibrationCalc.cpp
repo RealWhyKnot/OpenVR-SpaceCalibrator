@@ -10,6 +10,7 @@ const double CalibrationCalc::AxisVarianceThreshold = 0.001;
 void CalibrationCalc::PushSample(const Sample& sample)
 {
 	m_samples.push_back(sample);
+	if (engine == ContinuousEngine::Filter && sample.valid) FeedFilter(sample);
 	if (observer) observer->OnSample(sample);
 }
 
@@ -22,7 +23,108 @@ void CalibrationCalc::Clear()
 	m_refToTargetPose = Eigen::AffineCompact3d::Identity();
 	m_relativePosCalibrated = false;
 	m_lastRejection = SolveRejection::None;
+	SeedFilter();
 	if (observer) observer->OnClear();
+}
+
+void CalibrationCalc::SeedFilter()
+{
+	m_filter.Reset();
+	m_filterFresh = false;
+	m_filterAge = 0;
+	m_filterHeld = 0;
+	m_filter.cfg.lockRelative = lockRelativePosition;
+	if (m_relativePosCalibrated) {
+		m_filter.SetMountPrior(m_refToTargetPose.linear(), m_refToTargetPose.translation(), true);
+	}
+	else {
+		m_filter.SetMountPrior(Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), false);
+	}
+}
+
+void CalibrationCalc::FeedFilter(const Sample& sample)
+{
+	jointcal::Sample js;
+	js.R = sample.ref.rot;
+	js.p = sample.ref.trans;
+	js.Q = sample.target.rot;
+	js.q = sample.target.trans;
+	js.t = sample.timestamp;
+	m_filter.cfg.lockRelative = lockRelativePosition;
+	m_filter.cfg.asyncCheck = asyncMountCheck;
+	if (!m_filter.Push(js)) return;
+	m_filterFresh = true;
+	const jointcal::FilterEvent event = m_filter.LastEvent();
+	if (event.kind == jointcal::FilterEvent::Start || event.kind == jointcal::FilterEvent::Jump) {
+		m_filterAge = 0;
+	}
+	else if (m_filterAge < kFilterConfirmBatches) {
+		++m_filterAge;
+	}
+	AnnotateFilterEvent(event);
+}
+
+void CalibrationCalc::AnnotateFilterEvent(const jointcal::FilterEvent& event) const
+{
+	char line[160];
+	switch (event.kind) {
+		case jointcal::FilterEvent::Start:
+			snprintf(line, sizeof line, "Filter started (mount %s)", m_filter.Trusted() ? "from profile" : "unverified");
+			break;
+		case jointcal::FilterEvent::Jump:
+			snprintf(line, sizeof line, "Filter detected a calibration jump over %d batches (score %.1f) and restarted", event.window,
+			         event.stat);
+			break;
+		case jointcal::FilterEvent::MountReplace:
+			snprintf(line, sizeof line, "Filter replaced the mount estimate (Wald %.0f over %d samples)", event.stat, event.window);
+			break;
+		case jointcal::FilterEvent::MountConfirm:
+			snprintf(line, sizeof line, "Filter confirmed the mount estimate (Wald %.1f over %d samples)", event.stat, event.window);
+			break;
+		default: return;
+	}
+	Metrics::WriteLogAnnotation(line);
+}
+
+CalibrationCalc::FilterOutcome CalibrationCalc::ApplyFilter(bool& lerp)
+{
+	if (!FilterActive()) return FilterOutcome::Unavailable;
+	if (!m_filterFresh) return FilterOutcome::Held;
+	m_filterFresh = false;
+	if (!m_filter.LastBatchOk()) return FilterOutcome::Unavailable;
+
+	const jointcal::State& state = m_filter.Get();
+	Eigen::AffineCompact3d calibration = Eigen::AffineCompact3d::Identity();
+	calibration.linear() = state.Rc;
+	calibration.translation() = state.tc;
+	Eigen::AffineCompact3d relative = Eigen::AffineCompact3d::Identity();
+	relative.linear() = state.Rx;
+	relative.translation() = state.x;
+	if (!calibration.matrix().allFinite() || !relative.matrix().allFinite()) return FilterOutcome::Unavailable;
+
+	if (m_isValid && m_filterAge < kFilterConfirmBatches) {
+		const double moved = (calibration.translation() - m_estimatedTransformation.translation()).norm();
+		const double turned = Eigen::AngleAxisd(calibration.linear() * m_estimatedTransformation.linear().transpose()).angle();
+		if (moved > kFilterHoldMetres || turned > kFilterHoldRadians) {
+			if (++m_filterHeld <= kFilterHoldLimitBatches) return FilterOutcome::Held;
+			return FilterOutcome::Unavailable;
+		}
+	}
+
+	double error = INFINITY;
+	Eigen::Vector3d posOffset = Eigen::Vector3d::Zero();
+	if (!ValidateCalibration(calibration, &error, &posOffset)) return FilterOutcome::Unavailable;
+	Metrics::posOffset_rawComputed.Push(posOffset * 1000);
+	Metrics::error_rawComputed.Push(error * 1000);
+
+	m_filterHeld = 0;
+	lerp = m_isValid;
+	m_isValid = true;
+	m_estimatedTransformation = calibration;
+	m_refToTargetPose = relative;
+	m_relativePosCalibrated = true;
+	Metrics::calibrationApplied.Push(Metrics::AppliedSolve::Filter);
+	return FilterOutcome::Applied;
 }
 
 bool CalibrationCalc::ComputeOneshot(const bool ignoreOutliers)
@@ -383,6 +485,12 @@ void CalibrationCalc::ComputeInstantOffset()
 bool CalibrationCalc::ComputeIncrementalImpl(bool& lerp, double threshold, double relPoseMaxError, const bool ignoreOutliers)
 {
 	Metrics::RecordTimestamp();
+
+	if (engine == ContinuousEngine::Filter) {
+		const FilterOutcome outcome = ApplyFilter(lerp);
+		if (outcome == FilterOutcome::Applied) return true;
+		if (outcome == FilterOutcome::Held) return false;
+	}
 
 	double priorCalibrationError = INFINITY;
 	Eigen::Vector3d priorPosOffset;

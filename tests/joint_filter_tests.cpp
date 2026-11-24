@@ -1,0 +1,849 @@
+#include <iostream>
+
+#include "Calibration.h"
+#include "CalibrationCalc.h"
+#include "CalibrationFilter.h"
+#include "CalibrationMetrics.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <random>
+#include <thread>
+#include <vector>
+
+CalibrationContext CalCtx;
+
+namespace {
+
+	int failures = 0;
+
+#define CHECK(cond)                                                                                                                        \
+	do {                                                                                                                                   \
+		if (!(cond)) {                                                                                                                     \
+			std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #cond);                                                                     \
+			++failures;                                                                                                                    \
+		}                                                                                                                                  \
+	} while (0)
+
+	constexpr double kRadToDeg = 180.0 / EIGEN_PI;
+
+	struct Truth
+	{
+		jointcal::Mat3 Rc;
+		jointcal::Vec3 tc;
+		jointcal::Mat3 Rx;
+		jointcal::Vec3 x;
+	};
+
+	Truth MakeTruth(double yawDeg, const jointcal::Vec3& tc, const jointcal::Vec3& mountAxisAngle, const jointcal::Vec3& x)
+	{
+		Truth t;
+		t.Rc = Eigen::AngleAxisd(yawDeg * jointcal::kDeg, Eigen::Vector3d::UnitY()).toRotationMatrix();
+		t.tc = tc;
+		t.Rx = jointcal::Exp(mountAxisAngle);
+		t.x = x;
+		return t;
+	}
+
+	Truth DefaultTruth()
+	{
+		return MakeTruth(31.0, jointcal::Vec3(0.5, 0.2, -1.0), jointcal::Vec3(0.3, -0.2, 0.25), jointcal::Vec3(0.03, -0.05, 0.08));
+	}
+
+	struct Source
+	{
+		std::mt19937 rng;
+		std::normal_distribution<double> gauss{0.0, 1.0};
+		std::uniform_real_distribution<double> unit{-1.0, 1.0};
+		double t = 0.0;
+		double noiseRotDeg = 0.15;
+		double noiseTrans = 1.5e-3;
+
+		explicit Source(unsigned seed) : rng(seed) {}
+
+		jointcal::Sample Next(const Truth& truth)
+		{
+			const jointcal::Mat3 R = Eigen::AngleAxisd(unit(rng) * EIGEN_PI, Eigen::Vector3d::UnitY()).toRotationMatrix() *
+			                         Eigen::AngleAxisd(0.4 * unit(rng), Eigen::Vector3d::UnitX()).toRotationMatrix() *
+			                         Eigen::AngleAxisd(0.4 * unit(rng), Eigen::Vector3d::UnitZ()).toRotationMatrix();
+			const jointcal::Vec3 p(unit(rng), 1.5 + 0.3 * unit(rng), unit(rng));
+			jointcal::Sample s;
+			s.R = R;
+			s.p = p;
+			s.Q = truth.Rc.transpose() * R * truth.Rx;
+			s.q = truth.Rc.transpose() * (R * truth.x + p - truth.tc);
+			if (noiseRotDeg > 0.0)
+				s.Q = jointcal::Exp(jointcal::Vec3(gauss(rng), gauss(rng), gauss(rng)) * (noiseRotDeg * jointcal::kDeg)) * s.Q;
+			if (noiseTrans > 0.0) s.q += noiseTrans * jointcal::Vec3(gauss(rng), gauss(rng), gauss(rng));
+			t += 0.05;
+			s.t = t;
+			return s;
+		}
+	};
+
+	struct Tally
+	{
+		int starts = 0, jumps = 0, confirms = 0, replaces = 0, batches = 0;
+		int firstReplaceBatch = -1, firstConfirmBatch = -1;
+	};
+
+	void Feed(jointcal::JointFilter& f, Source& src, const Truth& truth, int count, Tally* tally = nullptr)
+	{
+		for (int i = 0; i < count; ++i) {
+			if (!f.Push(src.Next(truth))) continue;
+			if (!tally) continue;
+			++tally->batches;
+			const jointcal::FilterEvent ev = f.LastEvent();
+			switch (ev.kind) {
+				case jointcal::FilterEvent::Start: ++tally->starts; break;
+				case jointcal::FilterEvent::Jump: ++tally->jumps; break;
+				case jointcal::FilterEvent::MountConfirm:
+					++tally->confirms;
+					if (tally->firstConfirmBatch < 0) tally->firstConfirmBatch = tally->batches;
+					break;
+				case jointcal::FilterEvent::MountReplace:
+					++tally->replaces;
+					if (tally->firstReplaceBatch < 0) tally->firstReplaceBatch = tally->batches;
+					break;
+				default: break;
+			}
+		}
+	}
+
+	double RotErrorDeg(const jointcal::Mat3& a, const jointcal::Mat3& b)
+	{
+		return jointcal::Log(a * b.transpose()).norm() * kRadToDeg;
+	}
+
+	bool CovarianceHealthy(const jointcal::Mat12& P)
+	{
+		if (!P.allFinite()) return false;
+		if ((P - P.transpose()).cwiseAbs().maxCoeff() > 1e-12 * std::max(1.0, P.cwiseAbs().maxCoeff())) return false;
+		for (int i = 0; i < 12; ++i)
+			if (!(P(i, i) > 0)) return false;
+		Eigen::SelfAdjointEigenSolver<jointcal::Mat12> es(P);
+		return es.info() == Eigen::Success && es.eigenvalues().minCoeff() > 0.0;
+	}
+
+	jointcal::JointFilter Seeded(const Truth& truth, bool trusted)
+	{
+		jointcal::JointFilter f;
+		f.Reset();
+		f.SetMountPrior(truth.Rx, truth.x, trusted);
+		return f;
+	}
+
+	bool SameState(const jointcal::State& a, const jointcal::State& b)
+	{
+		return a.Rc == b.Rc && a.tc == b.tc && a.Rx == b.Rx && a.x == b.x;
+	}
+
+	void TestConvergence()
+	{
+		const Truth truth = DefaultTruth();
+		Source src(11);
+		jointcal::JointFilter f = Seeded(truth, true);
+		Tally tally;
+		Feed(f, src, truth, 3000, &tally);
+		CHECK(f.HasCalibration());
+		CHECK(f.Trusted());
+		CHECK(f.LastBatchOk());
+		const double rot = RotErrorDeg(f.Get().Rc, truth.Rc);
+		const double trans = (f.Get().tc - truth.tc).norm() * 1000.0;
+		const double mountRot = RotErrorDeg(f.Get().Rx, truth.Rx);
+		const double mountTrans = (f.Get().x - truth.x).norm() * 1000.0;
+		std::printf("  convergence: calibration %.3f deg / %.2f mm, mount %.3f deg / %.2f mm, %d starts, %d jumps\n", rot, trans, mountRot,
+		            mountTrans, tally.starts, tally.jumps);
+		CHECK(rot < 0.3);
+		CHECK(trans < 3.0);
+		CHECK(mountRot < 1.0);
+		CHECK(mountTrans < 3.0);
+		CHECK(tally.starts == 1);
+		CHECK(tally.jumps == 0);
+		CHECK(CovarianceHealthy(f.Covariance()));
+	}
+
+	void TestJumpDetectedAndRecovered()
+	{
+		const Truth before = DefaultTruth();
+		Truth after = before;
+		after.Rc = Eigen::AngleAxisd(9.0 * jointcal::kDeg, Eigen::Vector3d::UnitY()).toRotationMatrix() * before.Rc;
+		after.tc = before.tc + jointcal::Vec3(0.08, 0.0, -0.05);
+
+		Source src(21);
+		jointcal::JointFilter f = Seeded(before, true);
+		Tally warm;
+		Feed(f, src, before, 2000, &warm);
+		CHECK(warm.jumps == 0);
+		CHECK(RotErrorDeg(f.Get().Rc, before.Rc) < 0.3);
+
+		Tally tally;
+		Feed(f, src, after, 600, &tally);
+		const double rot = RotErrorDeg(f.Get().Rc, after.Rc);
+		const double trans = (f.Get().tc - after.tc).norm() * 1000.0;
+		std::printf("  jump: %d jump event(s), recovered to %.3f deg / %.2f mm\n", tally.jumps, rot, trans);
+		CHECK(tally.jumps >= 1);
+		CHECK(rot < 0.5);
+		CHECK(trans < 5.0);
+		CHECK(f.Trusted());
+		CHECK(CovarianceHealthy(f.Covariance()));
+	}
+
+	void TestWrongMountReplaced()
+	{
+		const Truth truth = DefaultTruth();
+		const jointcal::Mat3 flip = Eigen::AngleAxisd(EIGEN_PI, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+		Source src(31);
+		jointcal::JointFilter f;
+		f.Reset();
+		f.SetMountPrior(flip * truth.Rx, truth.x, true);
+		CHECK(f.Trusted());
+		Tally tally;
+		Feed(f, src, truth, 3840, &tally);
+		const double mountRot = RotErrorDeg(f.Get().Rx, truth.Rx);
+		const double mountTrans = (f.Get().x - truth.x).norm() * 1000.0;
+		std::printf("  wrong mount: %d replace(s) first at batch %d, %d jump(s), mount now %.3f deg / %.2f mm from the truth\n",
+		            tally.replaces, tally.firstReplaceBatch, tally.jumps, mountRot, mountTrans);
+		CHECK(tally.replaces >= 1);
+		CHECK(mountRot < 2.0);
+		CHECK(mountTrans < 6.0);
+		CHECK(RotErrorDeg(f.Get().Rc, truth.Rc) < 1.0);
+		CHECK(f.Trusted());
+		CHECK(CovarianceHealthy(f.Covariance()));
+	}
+
+	void TestIdentitySeedUntrustedUntilReplaced()
+	{
+		const Truth truth = DefaultTruth();
+		Source src(41);
+		jointcal::JointFilter f = Seeded(truth, false);
+		f.SetMountPrior(jointcal::Mat3::Identity(), jointcal::Vec3::Zero(), false);
+		CHECK(!f.Trusted());
+		Tally tally;
+		bool trustedEarly = false;
+		for (int i = 0; i < 3840; ++i) {
+			if (!f.Push(src.Next(truth))) continue;
+			++tally.batches;
+			const jointcal::FilterEvent ev = f.LastEvent();
+			if (ev.kind == jointcal::FilterEvent::MountReplace && tally.firstReplaceBatch < 0) tally.firstReplaceBatch = tally.batches;
+			if (ev.kind == jointcal::FilterEvent::MountConfirm && tally.firstConfirmBatch < 0) tally.firstConfirmBatch = tally.batches;
+			const bool decided = tally.firstReplaceBatch >= 0 || tally.firstConfirmBatch >= 0;
+			if (!decided && f.Trusted()) trustedEarly = true;
+		}
+		std::printf("  identity seed: replace at batch %d, confirm at batch %d\n", tally.firstReplaceBatch, tally.firstConfirmBatch);
+		CHECK(!trustedEarly);
+		CHECK(tally.firstReplaceBatch >= 0);
+		CHECK(f.Trusted());
+		CHECK(RotErrorDeg(f.Get().Rx, truth.Rx) < 2.0);
+		CHECK((f.Get().x - truth.x).norm() * 1000.0 < 6.0);
+	}
+
+	void TestIdentitySeedConfirmedWhenRight()
+	{
+		Truth truth = DefaultTruth();
+		truth.Rx = jointcal::Mat3::Identity();
+		truth.x = jointcal::Vec3::Zero();
+		Source src(51);
+		jointcal::JointFilter f;
+		f.Reset();
+		f.SetMountPrior(jointcal::Mat3::Identity(), jointcal::Vec3::Zero(), false);
+		CHECK(!f.Trusted());
+		Tally tally;
+		Feed(f, src, truth, 3840, &tally);
+		std::printf("  identity seed that is right: confirm at batch %d, replace at batch %d\n", tally.firstConfirmBatch,
+		            tally.firstReplaceBatch);
+		CHECK(tally.firstConfirmBatch >= 0 || tally.firstReplaceBatch >= 0);
+		CHECK(f.Trusted());
+		CHECK(RotErrorDeg(f.Get().Rx, truth.Rx) < 2.0);
+		CHECK((f.Get().x - truth.x).norm() * 1000.0 < 6.0);
+	}
+
+	void TestResetClearsTrust()
+	{
+		const Truth truth = DefaultTruth();
+		Source src(61);
+		jointcal::JointFilter f = Seeded(truth, true);
+		Feed(f, src, truth, 200);
+		CHECK(f.Trusted());
+		CHECK(f.HasCalibration());
+		f.Reset();
+		CHECK(!f.Trusted());
+		CHECK(!f.HasCalibration());
+		CHECK(!f.Armed());
+	}
+
+	void TestLockRelativeHoldsMount()
+	{
+		const Truth truth = DefaultTruth();
+		Source locked(71), free(71);
+		jointcal::JointFilter a = Seeded(truth, true), b = Seeded(truth, true);
+		a.cfg.lockRelative = true;
+		Tally ta;
+		Feed(a, locked, truth, 2000, &ta);
+		Feed(b, free, truth, 2000);
+		const jointcal::Mat6 pa = a.Covariance().block<6, 6>(6, 6);
+		const jointcal::Mat6 pb = b.Covariance().block<6, 6>(6, 6);
+		const double driftRot = RotErrorDeg(a.Get().Rx, truth.Rx);
+		const double driftTrans = (a.Get().x - truth.x).norm() * 1000.0;
+		std::printf("  lock relative: mount drift %.3f deg / %.2f mm, mount covariance trace %.3g locked vs %.3g free\n", driftRot,
+		            driftTrans, pa.trace(), pb.trace());
+		CHECK(driftRot < 0.6);
+		CHECK(driftTrans < 2.5);
+		CHECK(pa.trace() <= pb.trace());
+		CHECK(ta.replaces == 0);
+		CHECK(RotErrorDeg(a.Get().Rc, truth.Rc) < 0.3);
+		CHECK(CovarianceHealthy(a.Covariance()));
+	}
+
+	void TestNonFiniteRejected()
+	{
+		const Truth truth = DefaultTruth();
+		Source src(81);
+		jointcal::JointFilter f = Seeded(truth, true);
+		Feed(f, src, truth, 300);
+		const jointcal::State before = f.Get();
+		const jointcal::Mat12 pBefore = f.Covariance();
+
+		const double nan = std::numeric_limits<double>::quiet_NaN();
+		const double inf = std::numeric_limits<double>::infinity();
+		for (int k = 0; k < 12; ++k) {
+			jointcal::Sample bad = src.Next(truth);
+			switch (k % 6) {
+				case 0: bad.R(0, 0) = nan; break;
+				case 1: bad.p.y() = inf; break;
+				case 2: bad.Q(2, 1) = nan; break;
+				case 3: bad.q.z() = -inf; break;
+				case 4: bad.t = nan; break;
+				default: bad.q.x() = nan; break;
+			}
+			CHECK(!f.Push(bad));
+		}
+		CHECK(SameState(before, f.Get()));
+		CHECK((pBefore - f.Covariance()).cwiseAbs().maxCoeff() == 0.0);
+
+		jointcal::JointFilter g = Seeded(truth, true);
+		Source src2(82);
+		int batches = 0;
+		for (int i = 0; i < 9; ++i)
+			batches += g.Push(src2.Next(truth)) ? 1 : 0;
+		jointcal::Sample bad = src2.Next(truth);
+		bad.q.x() = nan;
+		CHECK(!g.Push(bad));
+		CHECK(!g.HasCalibration());
+		batches += g.Push(src2.Next(truth)) ? 1 : 0;
+		CHECK(batches == 1);
+		CHECK(g.HasCalibration());
+		CHECK(g.Get().Rc.allFinite());
+		CHECK(g.Get().tc.allFinite());
+		CHECK(CovarianceHealthy(g.Covariance()));
+	}
+
+	void TestLongSteadyRun()
+	{
+		const Truth truth = DefaultTruth();
+		Source src(91);
+		jointcal::JointFilter f = Seeded(truth, true);
+		bool healthy = true;
+		for (int round = 0; round < 12; ++round) {
+			Feed(f, src, truth, 500);
+			healthy = healthy && CovarianceHealthy(f.Covariance()) && jointcal::Finite(f.Get());
+		}
+		CHECK(healthy);
+		CHECK(f.LastBatchOk());
+		CHECK(RotErrorDeg(f.Get().Rc, truth.Rc) < 0.3);
+		CHECK((f.Get().tc - truth.tc).norm() * 1000.0 < 3.0);
+		std::printf("  long run: 20000 samples, covariance healthy at every 500: %d\n", healthy ? 1 : 0);
+	}
+
+	void TestStillHeadAndIdenticalSamples()
+	{
+		const Truth truth = DefaultTruth();
+		Source src(101);
+		src.noiseRotDeg = 0.0;
+		src.noiseTrans = 0.0;
+		const jointcal::Sample one = src.Next(truth);
+		jointcal::JointFilter f = Seeded(truth, true);
+		bool healthy = true;
+		for (int i = 0; i < 5000; ++i) {
+			jointcal::Sample s = one;
+			s.t = 0.05 * i;
+			f.Push(s);
+			if (i % 250 == 249) healthy = healthy && CovarianceHealthy(f.Covariance()) && jointcal::Finite(f.Get());
+		}
+		CHECK(healthy);
+		CHECK(f.Get().Rc.allFinite());
+
+		jointcal::JointFilter g = Seeded(truth, true);
+		for (int i = 0; i < 3000; ++i) {
+			jointcal::Sample s = one;
+			s.t = 7.0;
+			g.Push(s);
+		}
+		CHECK(jointcal::Finite(g.Get()));
+		CHECK(g.Covariance().allFinite());
+
+		jointcal::JointFilter h = Seeded(truth, true);
+		Source src3(103);
+		for (int i = 0; i < 2000; ++i) {
+			jointcal::Sample s = src3.Next(truth);
+			s.t = -5.0 + 0.0 * i;
+			h.Push(s);
+		}
+		CHECK(jointcal::Finite(h.Get()));
+		CHECK(h.Covariance().allFinite());
+	}
+
+	void TestHugeTranslations()
+	{
+		const Truth truth = DefaultTruth();
+		Source src(111);
+		jointcal::JointFilter f = Seeded(truth, true);
+		for (int i = 0; i < 2000; ++i) {
+			jointcal::Sample s = src.Next(truth);
+			if (i % 7 == 0) {
+				s.p *= 1.0e5;
+				s.q *= 1.0e5;
+			}
+			f.Push(s);
+		}
+		CHECK(jointcal::Finite(f.Get()));
+		CHECK(f.Covariance().allFinite());
+		Source clean(112);
+		Feed(f, clean, truth, 3000);
+		CHECK(jointcal::Finite(f.Get()));
+		CHECK(f.Covariance().allFinite());
+		std::printf("  huge translations survived: finite state, %.3f deg off after 3000 clean samples\n",
+		            RotErrorDeg(f.Get().Rc, truth.Rc));
+	}
+
+	Sample ToSample(const jointcal::Sample& s)
+	{
+		Pose ref, target;
+		ref.rot = s.R;
+		ref.trans = s.p;
+		target.rot = s.Q;
+		target.trans = s.q;
+		return Sample(ref, target, s.t);
+	}
+
+	Eigen::AffineCompact3d MountAffine(const Truth& truth)
+	{
+		Eigen::AffineCompact3d m = Eigen::AffineCompact3d::Identity();
+		m.linear() = truth.Rx;
+		m.translation() = truth.x;
+		return m;
+	}
+
+	void TestEngineUsesFilterWhenTrusted()
+	{
+		const Truth truth = DefaultTruth();
+		Source src(121);
+		CalibrationCalc calc;
+		calc.engine = ContinuousEngine::Filter;
+		calc.Clear();
+		calc.setRelativeTransformation(MountAffine(truth), true);
+		CHECK(calc.Filter().Trusted());
+
+		int applied = 0, held = 0;
+		bool sawFilterKind = false;
+		for (int i = 0; i < 600; ++i) {
+			calc.PushSample(ToSample(src.Next(truth)));
+			if (calc.SampleCount() > 100) calc.ShiftSample();
+			if (i % 5 != 0) continue;
+			bool lerp = false;
+			if (calc.ComputeIncremental(lerp, 1.5, 0.005, false)) {
+				++applied;
+				if (Metrics::calibrationApplied.last() == Metrics::AppliedSolve::Filter) sawFilterKind = true;
+			}
+			else {
+				++held;
+			}
+		}
+		const Eigen::AffineCompact3d est = calc.Transformation();
+		const double rot = RotErrorDeg(est.linear(), truth.Rc);
+		const double mm = (est.translation() - truth.tc).norm() * 1000.0;
+		std::printf("  engine: %d applied, %d held, %.3f deg / %.2f mm from the truth\n", applied, held, rot, mm);
+		CHECK(calc.isValid());
+		CHECK(calc.FilterActive());
+		CHECK(applied > 10);
+		CHECK(held > 0);
+		CHECK(sawFilterKind);
+		CHECK(rot < 0.5);
+		CHECK(mm < 5.0);
+	}
+
+	void TestEngineFallsBackToLegacyWhenUntrusted()
+	{
+		const Truth truth = DefaultTruth();
+		Source src(131);
+		CalibrationCalc calc;
+		calc.engine = ContinuousEngine::Filter;
+		calc.Clear();
+		calc.setRelativeTransformation(Eigen::AffineCompact3d::Identity(), false);
+		CHECK(!calc.Filter().Trusted());
+
+		int legacyApplied = 0;
+		bool sawFilterKindWhileUntrusted = false;
+		bool becameActive = false;
+		for (int i = 0; i < 200; ++i) {
+			calc.PushSample(ToSample(src.Next(truth)));
+			if (i % 5 != 0 || calc.SampleCount() < 50) continue;
+			const bool active = calc.FilterActive();
+			bool lerp = false;
+			const bool returned = calc.ComputeIncremental(lerp, 1.5, 0.005, false);
+			if (active) {
+				becameActive = true;
+				continue;
+			}
+			CHECK(!becameActive);
+			if (!returned) continue;
+			++legacyApplied;
+			if (Metrics::calibrationApplied.last() == Metrics::AppliedSolve::Filter) sawFilterKindWhileUntrusted = true;
+		}
+		std::printf("  untrusted fallback: %d legacy solve(s) applied before the filter earned trust\n", legacyApplied);
+		CHECK(legacyApplied > 0);
+		CHECK(!sawFilterKindWhileUntrusted);
+		CHECK(becameActive);
+		CHECK(calc.isValid());
+	}
+
+	double WorstShift(CalibrationCalc& calc, const Eigen::AffineCompact3d& from)
+	{
+		const Eigen::AffineCompact3d now = calc.Transformation();
+		const double mm = (now.translation() - from.translation()).norm() * 1000.0;
+		const double deg = Eigen::AngleAxisd(now.linear() * from.linear().transpose()).angle() * kRadToDeg;
+		return std::max(mm / 20.0, deg);
+	}
+
+	void TestEngineHoldsTransientGlitchAndFollowsRealMove()
+	{
+		const Truth truth = DefaultTruth();
+		Truth glitch = truth;
+		glitch.Rc = Eigen::AngleAxisd(44.0 * jointcal::kDeg, Eigen::Vector3d::UnitY()).toRotationMatrix() * truth.Rc;
+		glitch.tc = truth.tc + jointcal::Vec3(1.5, 0.0, 2.0);
+		Source src(171);
+		CalibrationCalc calc;
+		calc.enableStaticRecalibration = false;
+		calc.engine = ContinuousEngine::Filter;
+		calc.Clear();
+		calc.setRelativeTransformation(MountAffine(truth), true);
+
+		auto run = [&](const Truth& t, int count, bool still, double* worst, const Eigen::AffineCompact3d& base) {
+			jointcal::Sample frozen = src.Next(t);
+			for (int i = 0; i < count; ++i) {
+				jointcal::Sample s = still ? frozen : src.Next(t);
+				if (still) {
+					src.t += 0.05;
+					s.t = src.t;
+				}
+				calc.PushSample(ToSample(s));
+				if (calc.SampleCount() > 100) calc.ShiftSample();
+				if (i % 5 != 0) continue;
+				bool lerp = false;
+				calc.ComputeIncremental(lerp, 1.5, 0.005, false);
+				if (worst) *worst = std::max(*worst, WorstShift(calc, base));
+			}
+		};
+
+		Eigen::AffineCompact3d base = Eigen::AffineCompact3d::Identity();
+		base.linear() = truth.Rc;
+		base.translation() = truth.tc;
+		run(truth, 400, false, nullptr, base);
+		CHECK(WorstShift(calc, base) < 1.0);
+
+		double worst = 0.0;
+		run(glitch, 70, true, &worst, base);
+		run(truth, 300, false, &worst, base);
+		std::printf("  transient glitch: worst published shift %.3f (1.0 = 20 mm or 1 deg)\n", worst);
+		CHECK(worst < 1.0);
+
+		Truth moved = truth;
+		moved.Rc = Eigen::AngleAxisd(7.0 * jointcal::kDeg, Eigen::Vector3d::UnitY()).toRotationMatrix() * truth.Rc;
+		moved.tc = truth.tc + jointcal::Vec3(0.06, 0.0, -0.04);
+		run(moved, 600, false, nullptr, base);
+		const Eigen::AffineCompact3d est = calc.Transformation();
+		const double rot = RotErrorDeg(est.linear(), moved.Rc);
+		const double mm = (est.translation() - moved.tc).norm() * 1000.0;
+		std::printf("  real recentre followed to %.3f deg / %.2f mm\n", rot, mm);
+		CHECK(rot < 0.5);
+		CHECK(mm < 5.0);
+	}
+
+	void TestEngineLegacyIgnoresFilter()
+	{
+		const Truth truth = DefaultTruth();
+		Source src(141);
+		CalibrationCalc calc;
+		calc.engine = ContinuousEngine::Legacy;
+		calc.Clear();
+		calc.setRelativeTransformation(MountAffine(truth), true);
+		for (int i = 0; i < 200; ++i)
+			calc.PushSample(ToSample(src.Next(truth)));
+		CHECK(!calc.Filter().HasCalibration());
+		CHECK(!calc.FilterActive());
+	}
+
+	void TestClearAndLockPlumbing()
+	{
+		const Truth truth = DefaultTruth();
+		Source src(151);
+		CalibrationCalc calc;
+		calc.engine = ContinuousEngine::Filter;
+		calc.lockRelativePosition = true;
+		calc.Clear();
+		calc.setRelativeTransformation(MountAffine(truth), true);
+		CHECK(calc.Filter().cfg.lockRelative);
+		for (int i = 0; i < 100; ++i)
+			calc.PushSample(ToSample(src.Next(truth)));
+		CHECK(calc.Filter().HasCalibration());
+		calc.lockRelativePosition = false;
+		calc.Clear();
+		CHECK(!calc.Filter().HasCalibration());
+		CHECK(!calc.Filter().Trusted());
+		CHECK(!calc.Filter().cfg.lockRelative);
+		CHECK(!calc.isRelativeTransformationCalibrated());
+	}
+
+	void TestEngineSurvivesNonFiniteSample()
+	{
+		const Truth truth = DefaultTruth();
+		Source src(161);
+		CalibrationCalc calc;
+		calc.engine = ContinuousEngine::Filter;
+		calc.Clear();
+		calc.setRelativeTransformation(MountAffine(truth), true);
+		for (int i = 0; i < 300; ++i) {
+			Sample s = ToSample(src.Next(truth));
+			if (i % 40 == 7) s.target.trans.x() = std::numeric_limits<double>::quiet_NaN();
+			calc.PushSample(s);
+			if (calc.SampleCount() > 100) calc.ShiftSample();
+			if (i % 5 == 0) {
+				bool lerp = false;
+				calc.ComputeIncremental(lerp, 1.5, 0.005, false);
+			}
+		}
+		const Eigen::AffineCompact3d est = calc.Transformation();
+		CHECK(est.matrix().allFinite());
+		CHECK(calc.Filter().Get().Rc.allFinite());
+		CHECK(calc.Filter().Covariance().allFinite());
+	}
+
+	void WaitForCheck()
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	}
+
+	void TestAsyncCheckReachesTheSameMountAsSync()
+	{
+		const Truth truth = DefaultTruth();
+		Source syncSrc(181), asyncSrc(181);
+		jointcal::JointFilter sync = Seeded(truth, false), async = Seeded(truth, false);
+		sync.SetMountPrior(jointcal::Mat3::Identity(), jointcal::Vec3::Zero(), false);
+		async.SetMountPrior(jointcal::Mat3::Identity(), jointcal::Vec3::Zero(), false);
+		async.cfg.asyncCheck = true;
+		Tally ts, ta;
+		Feed(sync, syncSrc, truth, 3840, &ts);
+		for (int i = 0; i < 3840 && !async.Trusted(); ++i) {
+			if (!async.Push(asyncSrc.Next(truth))) continue;
+			++ta.batches;
+			if (ta.batches % 8 == 1) WaitForCheck();
+		}
+		for (int i = 0; i < 40 && !async.Trusted(); ++i) {
+			WaitForCheck();
+			Feed(async, asyncSrc, truth, 10, &ta);
+		}
+		std::printf("  async check: trusted %d after %d batches (sync replaced at batch %d)\n", async.Trusted() ? 1 : 0, ta.batches,
+		            ts.firstReplaceBatch);
+		CHECK(sync.Trusted());
+		CHECK(async.Trusted());
+		CHECK(RotErrorDeg(async.Get().Rx, truth.Rx) < 2.0);
+		CHECK((async.Get().x - truth.x).norm() * 1000.0 < 6.0);
+		CHECK(CovarianceHealthy(async.Covariance()));
+	}
+
+	void TestAsyncCheckDroppedOnReset()
+	{
+		const Truth truth = DefaultTruth();
+		Source src(191);
+		jointcal::JointFilter f;
+		f.Reset();
+		f.cfg.asyncCheck = true;
+		f.SetMountPrior(jointcal::Mat3::Identity(), jointcal::Vec3::Zero(), false);
+		Tally before;
+		Feed(f, src, truth, 80, &before);
+		CHECK(before.batches == 8);
+		WaitForCheck();
+		f.Reset();
+		f.cfg.asyncCheck = true;
+		f.SetMountPrior(jointcal::Mat3::Identity(), jointcal::Vec3::Zero(), false);
+		Tally after;
+		Feed(f, src, truth, 70, &after);
+		std::printf("  async reset: %d batches after the reset, %d mount decision(s), trusted %d\n", after.batches,
+		            after.replaces + after.confirms, f.Trusted() ? 1 : 0);
+		CHECK(after.batches == 7);
+		CHECK(after.replaces + after.confirms == 0);
+		CHECK(!f.Trusted());
+		WaitForCheck();
+	}
+
+	void TestAsyncCheckPoorExcitationStaysCheap()
+	{
+		const Truth truth = DefaultTruth();
+		Source src(201);
+		jointcal::JointFilter f = Seeded(truth, true);
+		f.cfg.asyncCheck = true;
+		double worstMs = 0.0;
+		for (int i = 0; i < 6000; ++i) {
+			jointcal::Sample s = src.Next(truth);
+			s.R = Eigen::AngleAxisd(0.01 * src.unit(src.rng), Eigen::Vector3d::UnitY()).toRotationMatrix();
+			s.Q = truth.Rc.transpose() * s.R * truth.Rx;
+			s.q = truth.Rc.transpose() * (s.R * truth.x + s.p - truth.tc);
+			const auto begin = std::chrono::steady_clock::now();
+			f.Push(s);
+			const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+			worstMs = std::max(worstMs, ms);
+			if (i % 40 == 39) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+		std::printf("  async check on a still head: worst Push %.2f ms\n", worstMs);
+		CHECK(worstMs < 25.0);
+		CHECK(jointcal::Finite(f.Get()));
+		CHECK(f.Covariance().allFinite());
+		WaitForCheck();
+	}
+
+	void TestPersistedMountStartsTrustedAndPublishesAtOnce()
+	{
+		const Truth truth = DefaultTruth();
+		CalibrationContext ctx;
+		Source src(211);
+		Eigen::AffineCompact3d seed;
+		CHECK(!ctx.MountSeed(true, seed));
+
+		CalibrationCalc first;
+		first.engine = ContinuousEngine::Filter;
+		first.Clear();
+		first.setRelativeTransformation(seed, false);
+		CHECK(!first.Filter().Trusted());
+		Eigen::AffineCompact3d learned;
+		bool learnedMount = false;
+		for (int i = 0; i < 4000 && !learnedMount; ++i) {
+			first.PushSample(ToSample(src.Next(truth)));
+			if (first.SampleCount() > 100) first.ShiftSample();
+			if (i % 5 != 0) continue;
+			bool lerp = false;
+			first.ComputeIncremental(lerp, 1.5, 0.005, false);
+			learnedMount = first.TrustedFilterMount(learned);
+		}
+		CHECK(learnedMount);
+		CHECK(RotErrorDeg(learned.linear(), truth.Rx) < 2.0);
+		CHECK((learned.translation() - truth.x).norm() * 1000.0 < 6.0);
+		ctx.filterMount = learned;
+		ctx.filterMountTrusted = true;
+
+		Eigen::AffineCompact3d again;
+		const bool trusted = ctx.MountSeed(true, again);
+		CHECK(trusted);
+		CalibrationCalc second;
+		second.engine = ContinuousEngine::Filter;
+		second.Clear();
+		second.setRelativeTransformation(again, trusted);
+		CHECK(second.Filter().Trusted());
+		CHECK(!second.FilterActive());
+		for (int i = 0; i < 100; ++i)
+			second.PushSample(ToSample(src.Next(truth)));
+		bool lerp = false;
+		const bool published = second.ComputeIncremental(lerp, 1.5, 0.005, false);
+		const double rot = RotErrorDeg(second.Transformation().linear(), truth.Rc);
+		const double mm = (second.Transformation().translation() - truth.tc).norm() * 1000.0;
+		std::printf("  persisted mount: trusted at the first sample, published after 100 samples, %.3f deg / %.2f mm from the truth\n", rot,
+		            mm);
+		CHECK(second.FilterActive());
+		CHECK(published);
+		CHECK(second.isValid());
+		CHECK(rot < 1.5);
+		CHECK(mm < 15.0);
+
+		Eigen::AffineCompact3d none;
+		CalibrationCalc legacy;
+		legacy.engine = ContinuousEngine::Legacy;
+		legacy.Clear();
+		legacy.setRelativeTransformation(again, true);
+		CHECK(!legacy.TrustedFilterMount(none));
+	}
+
+	void TestHoldCannotStarveTheUserForever()
+	{
+		const Truth a = DefaultTruth();
+		Truth b = a;
+		b.Rc = Eigen::AngleAxisd(35.0 * jointcal::kDeg, Eigen::Vector3d::UnitY()).toRotationMatrix() * a.Rc;
+		b.tc = a.tc + jointcal::Vec3(0.4, 0.0, -0.3);
+		Source src(221);
+		CalibrationCalc calc;
+		calc.enableStaticRecalibration = false;
+		calc.engine = ContinuousEngine::Filter;
+		calc.Clear();
+		calc.setRelativeTransformation(MountAffine(a), true);
+
+		auto step = [&](const Truth& t, int i) {
+			calc.PushSample(ToSample(src.Next(t)));
+			if (calc.SampleCount() > 100) calc.ShiftSample();
+			if (i % 5 != 0) return;
+			bool lerp = false;
+			calc.ComputeIncremental(lerp, 1.5, 0.005, false);
+		};
+		for (int i = 0; i < 400; ++i)
+			step(a, i);
+		CHECK(RotErrorDeg(calc.Transformation().linear(), a.Rc) < 0.5);
+
+		for (int i = 0; i < 3000; ++i)
+			step((i / 10) % 2 ? b : a, i);
+		CHECK(calc.Transformation().matrix().allFinite());
+		CHECK(calc.Filter().Covariance().allFinite());
+
+		for (int i = 0; i < 1500; ++i)
+			step(b, i);
+		const double rot = RotErrorDeg(calc.Transformation().linear(), b.Rc);
+		const double mm = (calc.Transformation().translation() - b.tc).norm() * 1000.0;
+		std::printf("  after a jump storm the published calibration is %.3f deg / %.2f mm from the new truth\n", rot, mm);
+		CHECK(rot < 1.0);
+		CHECK(mm < 10.0);
+	}
+
+}
+
+int main()
+{
+	Metrics::enableLogs = false;
+
+	TestConvergence();
+	TestJumpDetectedAndRecovered();
+	TestWrongMountReplaced();
+	TestIdentitySeedUntrustedUntilReplaced();
+	TestIdentitySeedConfirmedWhenRight();
+	TestResetClearsTrust();
+	TestLockRelativeHoldsMount();
+	TestNonFiniteRejected();
+	TestLongSteadyRun();
+	TestStillHeadAndIdenticalSamples();
+	TestHugeTranslations();
+	TestEngineUsesFilterWhenTrusted();
+	TestEngineFallsBackToLegacyWhenUntrusted();
+	TestEngineHoldsTransientGlitchAndFollowsRealMove();
+	TestEngineLegacyIgnoresFilter();
+	TestClearAndLockPlumbing();
+	TestEngineSurvivesNonFiniteSample();
+	TestAsyncCheckReachesTheSameMountAsSync();
+	TestAsyncCheckDroppedOnReset();
+	TestAsyncCheckPoorExcitationStaysCheap();
+	TestPersistedMountStartsTrustedAndPublishesAtOnce();
+	TestHoldCannotStarveTheUserForever();
+
+	if (failures == 0) {
+		std::printf("joint_filter_tests: all tests passed\n");
+		return 0;
+	}
+	std::printf("joint_filter_tests: %d failure(s)\n", failures);
+	return 1;
+}

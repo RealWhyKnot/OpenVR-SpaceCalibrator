@@ -138,7 +138,7 @@ namespace {
 		calByRelPoseTimeBuffer.clear();
 
 		for (auto t : Metrics::calibrationApplied.data()) {
-			if (t.second == Metrics::AppliedSolve::Full) {
+			if (t.second == Metrics::AppliedSolve::Full || t.second == Metrics::AppliedSolve::Filter) {
 				calAppliedTimeBuffer.push_back(t.first - refTime);
 			}
 			else {

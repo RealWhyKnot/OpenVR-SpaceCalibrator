@@ -58,6 +58,7 @@ namespace Metrics {
 		Full,
 		Static,
 		Lock,
+		Filter,
 	};
 
 	extern TimeSeries<AppliedSolve> calibrationApplied;

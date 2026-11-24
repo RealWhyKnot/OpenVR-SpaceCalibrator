@@ -92,9 +92,12 @@ struct CalibrationContext
 	bool smoothControllers = false;
 	bool enableStaticRecalibration;
 	bool lockRelativePosition = false;
+	bool continuousUseFilter = true;
 
 	Eigen::AffineCompact3d refToTargetPose = Eigen::AffineCompact3d::Identity();
 	bool relativePosCalibrated = false;
+	Eigen::AffineCompact3d filterMount = Eigen::AffineCompact3d::Identity();
+	bool filterMountTrusted = false;
 
 	enum Speed
 	{
@@ -134,6 +137,7 @@ struct CalibrationContext
 		continuousCalibrationOffset = Eigen::Vector3d::Zero();
 
 		enableStaticRecalibration = false;
+		continuousUseFilter = true;
 		ResetSmoothingConfig();
 	}
 
@@ -179,6 +183,18 @@ struct CalibrationContext
 		validProfile = false;
 		refToTargetPose = Eigen::AffineCompact3d::Identity();
 		relativePosCalibrated = true;
+		filterMount = Eigen::AffineCompact3d::Identity();
+		filterMountTrusted = false;
+	}
+
+	bool MountSeed(bool filterEngine, Eigen::AffineCompact3d& pose) const
+	{
+		if (filterEngine && filterMountTrusted) {
+			pose = filterMount;
+			return true;
+		}
+		pose = refToTargetPose;
+		return !filterEngine && relativePosCalibrated;
 	}
 
 	size_t SampleCount()

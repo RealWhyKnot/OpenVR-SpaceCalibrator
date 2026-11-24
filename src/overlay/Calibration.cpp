@@ -408,6 +408,7 @@ void StartCalibration()
 	CalCtx.wantedUpdateInterval = 0.0;
 	CalCtx.messages.clear();
 	CalCtx.failureReason.clear();
+	calibration.engine = ContinuousEngine::Legacy;
 	calibration.Clear();
 	Metrics::WriteLogAnnotation("StartCalibration");
 }
@@ -418,8 +419,12 @@ void StartContinuousCalibration()
 	AssignTargets();
 	StartCalibration();
 	CalCtx.state = CalibrationState::Continuous;
-	calibration.setRelativeTransformation(CalCtx.refToTargetPose, CalCtx.relativePosCalibrated);
+	calibration.engine = CalCtx.continuousUseFilter ? ContinuousEngine::Filter : ContinuousEngine::Legacy;
 	calibration.lockRelativePosition = CalCtx.lockRelativePosition;
+	calibration.asyncMountCheck = true;
+	Eigen::AffineCompact3d mount;
+	const bool calibrated = CalCtx.MountSeed(calibration.engine == ContinuousEngine::Filter, mount);
+	calibration.setRelativeTransformation(mount, calibrated);
 	if (CalCtx.lockRelativePosition) {
 		CalCtx.Log("Relative position locked");
 	}
@@ -634,13 +639,14 @@ void CalibrationTick(double time)
 	QueryPerformanceCounter(&start_time);
 
 	bool lerp = false;
+	bool solved = true;
 
 	if (CalCtx.state == CalibrationState::Continuous) {
 		CalCtx.messages.clear();
 		calibration.enableStaticRecalibration = CalCtx.enableStaticRecalibration;
 		calibration.lockRelativePosition = CalCtx.lockRelativePosition;
-		calibration.ComputeIncremental(lerp, CalCtx.continuousCalibrationThreshold, CalCtx.maxRelativeErrorThreshold,
-		                               CalCtx.ignoreOutliers);
+		solved = calibration.ComputeIncremental(lerp, CalCtx.continuousCalibrationThreshold, CalCtx.maxRelativeErrorThreshold,
+		                                        CalCtx.ignoreOutliers);
 	}
 	else {
 		calibration.enableStaticRecalibration = false;
@@ -657,13 +663,19 @@ void CalibrationTick(double time)
 		auto vrRot = VRRotationQuat(Eigen::Quaterniond(calibration.Transformation().rotation()));
 
 		ctx.validProfile = true;
-		SaveProfile(ctx);
+		const bool fresh = solved || !calibration.FilterActive();
+		Eigen::AffineCompact3d trustedMount;
+		if (calibration.TrustedFilterMount(trustedMount)) {
+			ctx.filterMount = trustedMount;
+			ctx.filterMountTrusted = true;
+		}
+		if (fresh) SaveProfile(ctx);
 
 		ScanAndApplyProfile(ctx);
 
 		CalCtx.hasAppliedCalibrationResult = true;
 
-		CalCtx.Log("Finished calibration, profile saved\n");
+		if (fresh) CalCtx.Log("Finished calibration, profile saved\n");
 	}
 	else {
 		CalCtx.Log("Calibration failed.\n");

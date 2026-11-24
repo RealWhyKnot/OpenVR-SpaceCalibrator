@@ -51,6 +51,7 @@ namespace calrec {
 	{
 		std::optional<bool> enableStatic;
 		std::optional<bool> lockRelative;
+		std::optional<ContinuousEngine> solver;
 		bool keepSamples = false;
 	};
 

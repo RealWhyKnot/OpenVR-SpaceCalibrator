@@ -161,6 +161,7 @@ namespace {
 			refToTarget["pitch"].set<double>(refToTragetRoation(2));
 			profile["relative_pos_calibrated"].set<bool>(ctx.relativePosCalibrated);
 			profile["lock_relative_position"].set<bool>(ctx.lockRelativePosition);
+			profile["continuous_use_filter"].set<bool>(ctx.continuousUseFilter);
 			profile["relative_transform"].set<picojson::object>(refToTarget);
 
 			picojson::value profileV;
@@ -356,6 +357,7 @@ namespace {
 		ctx.chaperone.playSpaceSize.v[1] = 3.25f;
 		ctx.relativePosCalibrated = true;
 		ctx.lockRelativePosition = true;
+		ctx.continuousUseFilter = false;
 		ctx.refToTargetPose = Eigen::AffineCompact3d::Identity();
 		ctx.refToTargetPose.linear() =
 		    (Eigen::AngleAxisd(0.1, Eigen::Vector3d::UnitX()) * Eigen::AngleAxisd(-0.2, Eigen::Vector3d::UnitY()) *
@@ -488,6 +490,7 @@ namespace {
 		CHECK(std::memcmp(&loaded->chaperone.standingCenter, &saved->chaperone.standingCenter, sizeof(vr::HmdMatrix34_t)) == 0);
 		CHECK(std::memcmp(&loaded->chaperone.playSpaceSize, &saved->chaperone.playSpaceSize, sizeof(vr::HmdVector2_t)) == 0);
 		CHECK(loaded->relativePosCalibrated && loaded->lockRelativePosition);
+		CHECK(!loaded->continuousUseFilter);
 		CHECK((loaded->refToTargetPose.matrix() - saved->refToTargetPose.matrix()).cwiseAbs().maxCoeff() < 1e-12);
 	}
 
@@ -554,6 +557,7 @@ namespace {
 		ctx.enableStaticRecalibration = coin(rng);
 		ctx.relativePosCalibrated = coin(rng);
 		ctx.lockRelativePosition = coin(rng);
+		ctx.continuousUseFilter = coin(rng);
 		ctx.smoothControllers = coin(rng);
 		ctx.continuousCalibrationOffset = Eigen::Vector3d(unit(rng), unit(rng), unit(rng)) * 0.1;
 		ctx.jitterThreshold = (float)(5.0 + 5.0 * unit(rng));
@@ -1460,6 +1464,129 @@ namespace {
 		CHECK(hive.Get(L"Config") == spacecal::registry_text::Utf8ToWide(Write(*ctx)));
 	}
 
+	Eigen::AffineCompact3d MountPose(double roll, double yaw, double pitch, const Eigen::Vector3d& t)
+	{
+		Eigen::AffineCompact3d pose = Eigen::AffineCompact3d::Identity();
+		pose.linear() = (Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX()) * Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()) *
+		                 Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitZ()))
+		                    .toRotationMatrix();
+		pose.translation() = t;
+		return pose;
+	}
+
+	void TestFilterMountSurvivesSaveAndLoad()
+	{
+		auto saved = Fresh();
+		Fill(*saved);
+		saved->filterMount = MountPose(0.31, -0.52, 1.1, Eigen::Vector3d(0.04, -0.21, 0.37));
+		saved->filterMountTrusted = true;
+		const std::string text = Write(*saved);
+		CHECK(IsValidJson(text));
+		CHECK(text.find("\"filter_mount\"") != std::string::npos);
+
+		auto loaded = Fresh();
+		CHECK(Parse(*loaded, text) == Outcome::Loaded);
+		CHECK(loaded->filterMountTrusted);
+		CHECK((loaded->filterMount.matrix() - saved->filterMount.matrix()).cwiseAbs().maxCoeff() < 1e-12);
+
+		auto again = Fresh();
+		CHECK(Parse(*again, Write(*loaded)) == Outcome::Loaded);
+		CHECK(again->filterMountTrusted);
+		CHECK((again->filterMount.matrix() - saved->filterMount.matrix()).cwiseAbs().maxCoeff() < 1e-12);
+	}
+
+	void TestUntrustedFilterMountIsNotWritten()
+	{
+		auto saved = Fresh();
+		Fill(*saved);
+		saved->filterMount = MountPose(0.1, 0.2, 0.3, Eigen::Vector3d(1, 2, 3));
+		saved->filterMountTrusted = false;
+		const std::string text = Write(*saved);
+		CHECK(text.find("filter_mount") == std::string::npos);
+
+		auto loaded = Fresh();
+		loaded->filterMount = MountPose(0.4, 0.5, 0.6, Eigen::Vector3d(0.1, 0.1, 0.1));
+		loaded->filterMountTrusted = true;
+		CHECK(Parse(*loaded, text) == Outcome::Loaded);
+		CHECK(!loaded->filterMountTrusted);
+		CHECK((loaded->filterMount.matrix() - Eigen::AffineCompact3d::Identity().matrix()).cwiseAbs().maxCoeff() == 0.0);
+	}
+
+	void TestBadFilterMountIsIgnoredButCalibrationLoads()
+	{
+		auto saved = Fresh();
+		Fill(*saved);
+		saved->filterMount = MountPose(0.3, 0.2, 0.1, Eigen::Vector3d(0.05, 0.1, 0.15));
+		saved->filterMountTrusted = true;
+		const std::string good = Write(*saved);
+
+		for (const char* value : {"9.5", "-9.5", "1e308", "\"left\"", "null", "true"}) {
+			const std::string text = SetAfter(good, "\"filter_mount\"", "x", value);
+			CHECK(text != good);
+			auto loaded = Fresh();
+			CHECK(Parse(*loaded, text) == Outcome::Loaded);
+			CHECK(loaded->validProfile);
+			CHECK(!loaded->filterMountTrusted);
+			CHECK(loaded->filterMount.matrix().isApprox(Eigen::AffineCompact3d::Identity().matrix(), 0.0));
+			CHECK(SameBits(loaded->calibratedTranslation, saved->calibratedTranslation));
+		}
+
+		for (const char* shape : {"7", "\"mount\"", "[1,2,3]", "{}", "{\"x\": 0.1}", "null", "true"}) {
+			std::string text = good;
+			const size_t begin = text.find("\"filter_mount\": ");
+			CHECK(begin != std::string::npos);
+			const size_t open = text.find('{', begin);
+			const size_t close = text.find('}', open);
+			text.replace(open, close - open + 1, shape);
+			auto loaded = Fresh();
+			CHECK(Parse(*loaded, text) == Outcome::Loaded);
+			CHECK(loaded->validProfile);
+			CHECK(!loaded->filterMountTrusted);
+		}
+	}
+
+	void TestMountSeedSeparatesFilterFromLegacy()
+	{
+		auto ctx = Fresh();
+		ctx->refToTargetPose = MountPose(0.1, 0.2, 0.3, Eigen::Vector3d(0.5, 0.6, 0.7));
+		ctx->relativePosCalibrated = true;
+		ctx->filterMount = MountPose(-0.3, 0.1, 0.2, Eigen::Vector3d(-0.1, 0.2, -0.3));
+		ctx->filterMountTrusted = false;
+
+		Eigen::AffineCompact3d pose;
+		CHECK(ctx->MountSeed(false, pose));
+		CHECK(pose.matrix().isApprox(ctx->refToTargetPose.matrix(), 0.0));
+		CHECK(!ctx->MountSeed(true, pose));
+		CHECK(pose.matrix().isApprox(ctx->refToTargetPose.matrix(), 0.0));
+
+		ctx->filterMountTrusted = true;
+		CHECK(ctx->MountSeed(true, pose));
+		CHECK(pose.matrix().isApprox(ctx->filterMount.matrix(), 0.0));
+		CHECK(ctx->MountSeed(false, pose));
+		CHECK(pose.matrix().isApprox(ctx->refToTargetPose.matrix(), 0.0));
+
+		ctx->relativePosCalibrated = false;
+		CHECK(!ctx->MountSeed(false, pose));
+		CHECK(ctx->MountSeed(true, pose));
+	}
+
+	void TestClearCalibrationForgetsTheFilterMountOnly()
+	{
+		auto ctx = Fresh();
+		Fill(*ctx);
+		ctx->filterMount = MountPose(0.3, 0.2, 0.1, Eigen::Vector3d(0.05, 0.1, 0.15));
+		ctx->filterMountTrusted = true;
+		ctx->Clear();
+		CHECK(!ctx->filterMountTrusted);
+		CHECK(ctx->filterMount.matrix().isApprox(Eigen::AffineCompact3d::Identity().matrix(), 0.0));
+		CHECK(ctx->relativePosCalibrated);
+		CHECK(ctx->refToTargetPose.matrix().isApprox(Eigen::AffineCompact3d::Identity().matrix(), 0.0));
+		CHECK(!ctx->validProfile);
+		Eigen::AffineCompact3d pose;
+		CHECK(!ctx->MountSeed(true, pose));
+		CHECK(Write(*ctx).find("filter_mount") == std::string::npos);
+	}
+
 }
 
 int main()
@@ -1496,6 +1623,11 @@ int main()
 	TestFirstWriteAlsoRepairsLegacyText();
 	TestEveryCorruptProfileIsBackedUp();
 	TestUnreadableProfileIsNeverOverwritten();
+	TestFilterMountSurvivesSaveAndLoad();
+	TestUntrustedFilterMountIsNotWritten();
+	TestBadFilterMountIsIgnoredButCalibrationLoads();
+	TestMountSeedSeparatesFilterFromLegacy();
+	TestClearCalibrationForgetsTheFilterMountOnly();
 
 	if (failures == 0) {
 		std::printf("profile_tests: all tests passed\n");

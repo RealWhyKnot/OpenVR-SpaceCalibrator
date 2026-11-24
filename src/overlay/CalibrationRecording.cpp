@@ -292,6 +292,7 @@ namespace calrec {
 		ReplayReport report;
 		CalibrationObserver* const observer = calc.observer;
 		calc.observer = nullptr;
+		calc.engine = options.solver.value_or(calc.engine);
 
 		std::string line;
 		size_t number = 0;

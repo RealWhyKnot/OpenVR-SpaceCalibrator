@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
+#include <string>
 #include <string_view>
 
 CalibrationContext CalCtx;
@@ -20,6 +22,22 @@ namespace {
 		if (value != '0' && value != '1') return false;
 		out = value == '1';
 		return true;
+	}
+
+	bool ParseSolver(std::string_view arg, std::optional<ContinuousEngine>& out)
+	{
+		constexpr std::string_view prefix = "--solver=";
+		if (arg.substr(0, prefix.size()) != prefix) return false;
+		const std::string_view value = arg.substr(prefix.size());
+		if (value == "legacy") {
+			out = ContinuousEngine::Legacy;
+			return true;
+		}
+		if (value == "filter") {
+			out = ContinuousEngine::Filter;
+			return true;
+		}
+		return false;
 	}
 
 	void PrintScore(const calscore::Score& score)
@@ -85,22 +103,26 @@ int main(int argc, char** argv)
 	calrec::ReplayOptions options;
 	std::optional<bool> tilt;
 	bool score = false;
+	double moveMm = 0.0;
 	int firstFile = 1;
 	for (; firstFile < argc; ++firstFile) {
 		const std::string_view arg = argv[firstFile];
 		if (arg == "--score") {
 			score = true;
 		}
+		else if (arg.substr(0, 8) == "--moves=") {
+			moveMm = std::atof(std::string(arg.substr(8)).c_str());
+		}
 		else if (!ParseSwitch(arg, "--lock=", options.lockRelative) && !ParseSwitch(arg, "--static=", options.enableStatic) &&
-		         !ParseSwitch(arg, "--tilt=", tilt)) {
+		         !ParseSwitch(arg, "--tilt=", tilt) && !ParseSolver(arg, options.solver)) {
 			break;
 		}
 	}
 	options.keepSamples = score;
 
 	if (firstFile >= argc || std::string_view(argv[firstFile]).substr(0, 2) == "--") {
-		std::fprintf(stderr,
-		             "usage: calibration_replay_tool [--lock=0|1] [--static=0|1] [--tilt=0|1] [--score] <spacecal_replay.*.txt>...\n");
+		std::fprintf(stderr, "usage: calibration_replay_tool [--lock=0|1] [--static=0|1] [--tilt=0|1] [--solver=legacy|filter] "
+		                     "[--moves=mm] [--score] <spacecal_replay.*.txt>...\n");
 		return 2;
 	}
 
@@ -134,6 +156,22 @@ int main(int argc, char** argv)
 		std::printf("%s: %zu samples, %zu solves (%zu accepted now), %zu match the recording, worst gap %.4f mm / %.4f deg\n", argv[i],
 		            report.samples, report.solves.size(), accepted, matches, worstMm, worstDeg);
 		if (firstMismatch) std::printf("  first difference on line %zu\n", firstMismatch);
+		if (moveMm > 0.0) {
+			Eigen::AffineCompact3d last = Eigen::AffineCompact3d::Identity();
+			bool have = false;
+			for (const calrec::ReplayedSolve& solve : report.solves) {
+				if (!solve.replayed.returned) continue;
+				if (have) {
+					const double mm = calrec::TranslationGapMm(last, solve.replayed.transformation);
+					const double deg = calrec::RotationGapDeg(last, solve.replayed.transformation);
+					if (mm >= moveMm) {
+						std::printf("  move at line %zu, %zu samples in: %.1f mm / %.3f deg\n", solve.line, solve.samplesBefore, mm, deg);
+					}
+				}
+				last = solve.replayed.transformation;
+				have = true;
+			}
+		}
 		if (score) {
 			const std::vector<calref::Fit> reference = BuildReference(report);
 			PrintScore(calscore::ScoreReplay(report, &reference));

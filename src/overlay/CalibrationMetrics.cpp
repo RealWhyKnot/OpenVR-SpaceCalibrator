@@ -132,6 +132,7 @@ namespace Metrics {
 				                                   case AppliedSolve::Full: s << "FULL"; break;
 				                                   case AppliedSolve::Static: s << "STATIC"; break;
 				                                   case AppliedSolve::Lock: s << "LOCK"; break;
+				                                   case AppliedSolve::Filter: s << "FILTER"; break;
 			                                   }
 		                                   }
 	                                   }}};
