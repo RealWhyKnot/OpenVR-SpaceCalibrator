@@ -25,7 +25,7 @@ Copy-Item -LiteralPath $driverDir -Destination (Join-Path $OutDir "01spacecalibr
 Get-ChildItem -LiteralPath (Join-Path $OutDir "01spacecalibrator") -Recurse -File -Filter "*.log" | Remove-Item -Force
 foreach ($name in $overlayFiles) { Copy-Item -LiteralPath (Join-Path $overlayDir $name) -Destination $OutDir }
 Copy-Item -LiteralPath (Join-Path $repo "scripts\install.ps1"), (Join-Path $repo "scripts\uninstall.ps1") -Destination $OutDir
-Copy-Item -LiteralPath (Join-Path $repo "README.md"), (Join-Path $repo "LICENSE"), (Join-Path $repo "NOTICE") -Destination $OutDir
+Copy-Item -LiteralPath (Join-Path $repo "README.md"), (Join-Path $repo "LICENSE"), (Join-Path $repo "NOTICE"), (Join-Path $repo "THIRD-PARTY-NOTICES.md") -Destination $OutDir
 Get-ChildItem -LiteralPath $OutDir -Recurse -File | ForEach-Object { Write-Host $_.FullName.Substring($OutDir.Length + 1) }
 
 $installerExcludes = @("install.ps1", "uninstall.ps1")

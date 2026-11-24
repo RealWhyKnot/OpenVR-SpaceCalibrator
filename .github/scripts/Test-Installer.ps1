@@ -61,6 +61,7 @@ $installedFiles = @(
 	"README.md",
 	"LICENSE",
 	"NOTICE",
+	"THIRD-PARTY-NOTICES.md",
 	"Uninstall.exe",
 	"01spacecalibrator\driver.vrdrivermanifest",
 	"01spacecalibrator\bin\win64\driver_01spacecalibrator.dll",

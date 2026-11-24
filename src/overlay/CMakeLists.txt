@@ -130,6 +130,13 @@ add_custom_command(
     ${CMAKE_BINARY_DIR}/artifacts/$<CONFIG>/LICENSE
 )
 
+add_custom_command(
+    TARGET SpaceCalibratorOverlay POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy
+    ${CMAKE_SOURCE_DIR}/THIRD-PARTY-NOTICES.md
+    ${CMAKE_BINARY_DIR}/artifacts/$<CONFIG>/THIRD-PARTY-NOTICES.md
+)
+
 # Copy NOTICE
 add_custom_command(
     TARGET SpaceCalibratorOverlay POST_BUILD
