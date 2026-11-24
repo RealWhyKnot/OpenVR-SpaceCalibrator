@@ -1,0 +1,37 @@
+name: Bug report
+description: Calibration, smoothing, the installer or the updater doesn't work.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Space Calibrator version
+      description: Shown on the Updates panel of the Settings page.
+    validations:
+      required: true
+
+  - type: input
+    id: setup
+    attributes:
+      label: Headset and trackers
+      placeholder: "Quest 3 over Virtual Desktop, Vive trackers"
+    validations:
+      required: false
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what you got instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: log
+    attributes:
+      label: Logs
+      description: Tick "Enable debug logs" on the Calibration page, reproduce the problem, then paste the end of the newest file in `%USERPROFILE%\AppData\LocalLow\SpaceCalibrator\Logs`. Add `update.log` for update problems.
+      render: text
+    validations:
+      required: false

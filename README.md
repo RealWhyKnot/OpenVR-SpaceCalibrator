@@ -16,7 +16,11 @@ The overlay checks GitHub when it starts and installs new versions after SteamVR
 
 ## Reporting problems
 
-Tick "Enable debug logs" on the Calibration page and reproduce the problem. Send the logs from `%USERPROFILE%\AppData\LocalLow\SpaceCalibrator\Logs`, plus `update.log` for update problems.
+Tick "Enable debug logs" on the Calibration page and reproduce the problem. Send the logs from `%USERPROFILE%\AppData\LocalLow\SpaceCalibrator\Logs`, plus `update.log` for update problems. Then [open an issue](https://github.com/RealWhyKnot/OpenVR-SpaceCalibrator/issues/new/choose).
+
+## Contributing
+
+This is solo-maintained, so please open an issue before sending a PR. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Build
 
@@ -34,4 +38,4 @@ Pushing a `vYYYY.M.D.N` tag publishes a release, and a `-beta` suffix makes it a
 
 ## License
 
-MIT. See LICENSE and NOTICE.
+MIT. See [LICENSE](LICENSE). The bundled libraries and fonts keep their own licenses, listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
