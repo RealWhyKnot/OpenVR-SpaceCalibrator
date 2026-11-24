@@ -38,7 +38,7 @@ private:
 	void ClosePipeInstance(PipeInstance* pipeInst);
 
 	static void RunThread(IPCServer* _this);
-	static BOOL CreateAndConnectInstance(LPOVERLAPPED overlap, HANDLE& pipe);
+	static bool CreateAndConnectInstance(LPOVERLAPPED overlap, HANDLE& pipe, bool& connectPending);
 	static void WINAPI CompletedReadCallback(DWORD err, DWORD bytesRead, LPOVERLAPPED overlap);
 	static void WINAPI CompletedWriteCallback(DWORD err, DWORD bytesWritten, LPOVERLAPPED overlap);
 
@@ -48,6 +48,7 @@ private:
 
 	std::set<PipeInstance*> pipes;
 	HANDLE connectEvent = nullptr;
+	HANDLE stopEvent = nullptr;
 
 	ServerTrackedDeviceProvider* driver;
 };

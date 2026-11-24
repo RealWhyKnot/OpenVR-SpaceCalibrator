@@ -19,6 +19,8 @@ public:
 	virtual bool DisableNow() = 0;
 	virtual void Destroy() = 0;
 
+	bool IsRegistered() const noexcept { return registered.load(std::memory_order_acquire); }
+
 	static bool Exists(const std::string& name);
 	static void Register(IHook* hook);
 	static void Unregister(IHook* hook);
@@ -26,6 +28,7 @@ public:
 	static void DestroyAll();
 
 private:
+	std::atomic<bool> registered{false};
 	static std::map<std::string, IHook*> hooks;
 };
 

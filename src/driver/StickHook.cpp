@@ -26,6 +26,7 @@ namespace spacecal::stick_hook {
 			vr::PropertyContainerHandle_t container = vr::k_ulInvalidPropertyContainer;
 			int hand = -1;
 			int64_t nextRoleQueryQpc = 0;
+			int roleAttempts = 0;
 			vr::IVRDriverInput* iface = nullptr;
 			math::AxisFilter filter;
 			float lastInput = 0.0f;
@@ -49,6 +50,16 @@ namespace spacecal::stick_hook {
 			vr::PropertyContainerHandle_t container;
 		};
 
+		struct QuietLog
+		{
+			vr::VRInputComponentHandle_t handle;
+			int hand;
+		};
+
+		constexpr int kRoleFastAttempts = 16;
+		constexpr int kRoleSlowAttempts = 32;
+		constexpr int kRoleMaxAttempts = 64;
+
 		using CreateScalarFn = vr::EVRInputError (*)(vr::IVRDriverInput*, vr::PropertyContainerHandle_t, const char*,
 		                                             vr::VRInputComponentHandle_t*, vr::EVRScalarType, vr::EVRScalarUnits);
 		using UpdateScalarFn = vr::EVRInputError (*)(vr::IVRDriverInput*, vr::VRInputComponentHandle_t, float, double);
@@ -60,11 +71,13 @@ namespace spacecal::stick_hook {
 		protocol::StickSmoothingConfig g_config{};
 		math::Ramp g_ramps[math::kHandCount]{math::Ramp{}, math::Ramp{}};
 		std::atomic<bool> g_faulted{false};
+		void* g_rejectedIface = nullptr;
 		std::unordered_map<vr::VRInputComponentHandle_t, AxisState> g_axes;
 		std::mutex g_axesMutex;
 		LARGE_INTEGER g_qpcFreq{};
 		std::vector<PendingUpdate> g_pumpUpdates;
 		std::vector<PendingRoleQuery> g_pumpRoleQueries;
+		std::vector<QuietLog> g_pumpQuietLogs;
 
 		const char* HandName(int hand)
 		{
@@ -89,6 +102,13 @@ namespace spacecal::stick_hook {
 			return (double)(to - from) / (double)g_qpcFreq.QuadPart;
 		}
 
+		int64_t NextRoleQueryQpc(int64_t now, int attempts)
+		{
+			if (attempts >= kRoleMaxAttempts) return INT64_MAX;
+			const int64_t seconds = attempts < kRoleFastAttempts ? 1 : (attempts < kRoleSlowAttempts ? 5 : 30);
+			return now + seconds * g_qpcFreq.QuadPart;
+		}
+
 		int ResolveHand(vr::PropertyContainerHandle_t container)
 		{
 			auto* props = vr::VRProperties();
@@ -111,11 +131,13 @@ namespace spacecal::stick_hook {
 		void RegisterAxis(vr::PropertyContainerHandle_t container, const char* path, vr::VRInputComponentHandle_t handle)
 		{
 			const int hand = ResolveHand(container);
-			std::lock_guard<std::mutex> lk(g_axesMutex);
-			AxisState& state = g_axes[handle];
-			state = AxisState{};
-			state.container = container;
-			state.hand = hand;
+			{
+				std::lock_guard<std::mutex> lk(g_axesMutex);
+				AxisState& state = g_axes[handle];
+				state = AxisState{};
+				state.container = container;
+				state.hand = hand;
+			}
 			LOG("[stick] tracking %s handle=%llu container=%llu hand=%s", path, (unsigned long long)handle, (unsigned long long)container,
 			    HandName(hand));
 		}
@@ -147,25 +169,34 @@ namespace spacecal::stick_hook {
 			if (!g_armed.load(std::memory_order_acquire)) return value;
 			const int64_t now = NowQpc();
 
-			std::lock_guard<std::mutex> lk(g_axesMutex);
-			auto it = g_axes.find(handle);
-			if (it == g_axes.end()) return value;
-			AxisState& state = it->second;
-			state.iface = iface;
-			state.lastDriverUpdateQpc = now;
-			state.lastInput = value;
-			state.configChanged = false;
-			const math::Ramp ramp = RampFor(state.hand);
-			const double dt = SecondsBetween(state.lastStepQpc, now);
-			state.lastStepQpc = now;
-			if (!state.loggedFirstUpdate) {
+			bool logFirst = false;
+			int hand = -1;
+			math::Ramp ramp;
+			float eased = value;
+			{
+				std::lock_guard<std::mutex> lk(g_axesMutex);
+				auto it = g_axes.find(handle);
+				if (it == g_axes.end()) return value;
+				AxisState& state = it->second;
+				state.iface = iface;
+				state.lastDriverUpdateQpc = now;
+				state.lastInput = value;
+				state.configChanged = false;
+				hand = state.hand;
+				ramp = RampFor(hand);
+				const double dt = SecondsBetween(state.lastStepQpc, now);
+				state.lastStepQpc = now;
+				logFirst = !state.loggedFirstUpdate;
 				state.loggedFirstUpdate = true;
+				eased = (float)math::OnDriverSample(state.filter, value, dt, ramp);
+			}
+			if (logFirst) {
 				LOG("[stick] first update handle=%llu hand=%s value=%.3f push=%.2fs held_back=%.2f delay=%.2fs release=%.2fs scale=%.2f "
 				    "limit=%.2f",
-				    (unsigned long long)handle, HandName(state.hand), value, ramp.pushSeconds, ramp.heldBack, ramp.delaySeconds,
+				    (unsigned long long)handle, HandName(hand), value, ramp.pushSeconds, ramp.heldBack, ramp.delaySeconds,
 				    ramp.releaseSeconds, ramp.scale, ramp.limit);
 			}
-			return (float)math::OnDriverSample(state.filter, value, dt, ramp);
+			return eased;
 		}
 
 		vr::EVRInputError DetourUpdateScalarComponent(vr::IVRDriverInput* _this, vr::VRInputComponentHandle_t ulComponent, float fNewValue,
@@ -194,12 +225,13 @@ namespace spacecal::stick_hook {
 			const int64_t now = NowQpc();
 			g_pumpUpdates.clear();
 			g_pumpRoleQueries.clear();
+			g_pumpQuietLogs.clear();
 			{
 				std::lock_guard<std::mutex> lk(g_axesMutex);
 				for (auto& [handle, state] : g_axes) {
 					if (state.hand < 0) {
 						if (now >= state.nextRoleQueryQpc) {
-							state.nextRoleQueryQpc = now + g_qpcFreq.QuadPart;
+							state.nextRoleQueryQpc = NextRoleQueryQpc(now, ++state.roleAttempts);
 							g_pumpRoleQueries.push_back({handle, state.container});
 						}
 						continue;
@@ -215,8 +247,7 @@ namespace spacecal::stick_hook {
 					state.lastStepQpc = now;
 					if (quiet && !state.loggedFirstPump) {
 						state.loggedFirstPump = true;
-						LOG("[stick] driver went quiet mid-ramp on handle=%llu hand=%s; easing from the frame loop",
-						    (unsigned long long)handle, HandName(state.hand));
+						g_pumpQuietLogs.push_back({handle, state.hand});
 					}
 					const double eased =
 					    resend ? math::OnDriverSample(state.filter, state.lastInput, dt, ramp) : math::Advance(state.filter, dt, ramp);
@@ -224,13 +255,20 @@ namespace spacecal::stick_hook {
 				}
 			}
 
+			for (const auto& quietLog : g_pumpQuietLogs) {
+				LOG("[stick] driver went quiet mid-ramp on handle=%llu hand=%s; easing from the frame loop",
+				    (unsigned long long)quietLog.handle, HandName(quietLog.hand));
+			}
+
 			for (const auto& query : g_pumpRoleQueries) {
 				const int hand = ResolveHand(query.container);
 				if (hand < 0) continue;
-				std::lock_guard<std::mutex> lk(g_axesMutex);
-				auto it = g_axes.find(query.handle);
-				if (it == g_axes.end()) continue;
-				it->second.hand = hand;
+				{
+					std::lock_guard<std::mutex> lk(g_axesMutex);
+					auto it = g_axes.find(query.handle);
+					if (it == g_axes.end()) continue;
+					it->second.hand = hand;
+				}
 				LOG("[stick] handle=%llu resolved to the %s hand", (unsigned long long)query.handle, HandName(hand));
 			}
 
@@ -252,8 +290,10 @@ namespace spacecal::stick_hook {
 	void Shutdown()
 	{
 		g_armed.store(false, std::memory_order_release);
-		std::lock_guard<std::mutex> lk(g_axesMutex);
-		g_axes.clear();
+		{
+			std::lock_guard<std::mutex> lk(g_axesMutex);
+			g_axes.clear();
+		}
 		LOG("%s", "[stick] Shutdown: joystick acceleration disarmed");
 	}
 
@@ -309,22 +349,28 @@ namespace spacecal::stick_hook {
 	{
 		if (!iface) return;
 
-		std::lock_guard<std::mutex> lock(hook_gate::InstallMutex());
-		if (!hook_gate::IsOpen()) return;
+		{
+			std::lock_guard<std::mutex> lock(hook_gate::InstallMutex());
+			if (!hook_gate::IsOpen()) return;
 
-		const bool createAlready = IHook::Exists(CreateScalarHook.name);
-		const bool updateAlready = IHook::Exists(UpdateScalarHook.name);
-		if (createAlready && updateAlready) return;
+			const bool createAlready = IHook::Exists(CreateScalarHook.name);
+			const bool updateAlready = IHook::Exists(UpdateScalarHook.name);
+			if (createAlready && updateAlready) return;
 
-		if (!IsDriverInputVTableSane(iface, "stick")) return;
+			if (iface == g_rejectedIface) return;
+			if (!IsDriverInputVTableSane(iface, "stick")) {
+				g_rejectedIface = iface;
+				return;
+			}
 
-		if (!createAlready) {
-			CreateScalarHook.CreateHookInObjectVTable(iface, 2, &DetourCreateScalarComponent);
-			IHook::Register(&CreateScalarHook);
-		}
-		if (!updateAlready) {
-			UpdateScalarHook.CreateHookInObjectVTable(iface, 3, &DetourUpdateScalarComponent);
-			IHook::Register(&UpdateScalarHook);
+			if (!createAlready) {
+				CreateScalarHook.CreateHookInObjectVTable(iface, 2, &DetourCreateScalarComponent);
+				IHook::Register(&CreateScalarHook);
+			}
+			if (!updateAlready) {
+				UpdateScalarHook.CreateHookInObjectVTable(iface, 3, &DetourUpdateScalarComponent);
+				IHook::Register(&UpdateScalarHook);
+			}
 		}
 
 		LOG("%s", "[stick] installed PUBLIC IVRDriverInput hooks: vtable[2]=CreateScalar, vtable[3]=UpdateScalar");

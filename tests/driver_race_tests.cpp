@@ -1,6 +1,7 @@
 #include "perf_harness.h"
 #include "driver_test_support.h"
 
+#include "HookGate.h"
 #include "Hooking.h"
 #include "InterfaceHookInjector.h"
 #include "Logging.h"
@@ -11,11 +12,14 @@
 
 #include <psapi.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -727,6 +731,182 @@ namespace {
 		RemoveDirectoryA(dir.c_str());
 	}
 
+	static_assert(alignof(spacecal::hook_gate::detail::Shard) == 64 && sizeof(spacecal::hook_gate::detail::Shard) == 64);
+	static_assert(alignof(spacecal::hook_gate::detail::OpenFlag) == 64 && sizeof(spacecal::hook_gate::detail::OpenFlag) == 64);
+
+	void TestHookGateStripedDrain()
+	{
+		namespace hg = spacecal::hook_gate;
+		hg::Reopen();
+		constexpr int kThreads = 12;
+		std::atomic<bool> stop{false};
+		std::atomic<int> started{0};
+		std::atomic<int> openInside{0};
+		std::atomic<uint64_t> enters{0};
+		std::vector<unsigned> shards((size_t)kThreads, 0u);
+		std::vector<std::thread> workers;
+		workers.reserve((size_t)kThreads);
+		for (int i = 0; i < kThreads; ++i) {
+			workers.emplace_back([&, i] {
+				shards[(size_t)i] = hg::detail::ShardIndex();
+				started.fetch_add(1);
+				while (!stop.load(std::memory_order_relaxed)) {
+					hg::Scope scope;
+					if (scope.Open()) {
+						openInside.fetch_add(1);
+						enters.fetch_add(1, std::memory_order_relaxed);
+						YieldProcessor();
+						openInside.fetch_sub(1);
+					}
+					else {
+						Sleep(0);
+					}
+				}
+			});
+		}
+		while (started.load() < kThreads)
+			Sleep(1);
+		Sleep(30);
+		PERF_CHECK(enters.load() > 0);
+
+		hg::Close();
+		PERF_CHECK(hg::Drain(2000));
+		for (int i = 0; i < 20; ++i) {
+			PERF_CHECK(openInside.load() == 0);
+			Sleep(1);
+		}
+		stop.store(true);
+		for (auto& worker : workers)
+			worker.join();
+		PERF_CHECK(hg::InFlight() == 0);
+
+		std::vector<unsigned> distinct = shards;
+		std::sort(distinct.begin(), distinct.end());
+		distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+		PERF_CHECK(distinct.size() >= 2);
+		PERF_CHECK(distinct.back() < hg::detail::kShardCount);
+
+		{
+			hg::Scope closed;
+			PERF_CHECK(!closed.Open());
+		}
+		hg::Reopen();
+		{
+			hg::Scope reopened;
+			PERF_CHECK(reopened.Open());
+			PERF_CHECK(hg::InFlight() == 1);
+		}
+		PERF_CHECK(hg::InFlight() == 0);
+	}
+
+	std::string ReadTextFile(const std::string& path)
+	{
+		std::ifstream in(path, std::ios::binary);
+		return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+	}
+
+	void TestLogConcurrentWritesAndClose()
+	{
+		char tempDir[MAX_PATH];
+		char previousDir[MAX_PATH];
+		GetTempPathA(MAX_PATH, tempDir);
+		GetCurrentDirectoryA(MAX_PATH, previousDir);
+		const std::string dir = std::string(tempDir) + UniqueName("logconcurrent");
+		PERF_CHECK(CreateDirectoryA(dir.c_str(), nullptr) != 0);
+		PERF_CHECK(SetCurrentDirectoryA(dir.c_str()) != 0);
+		const std::string logPath = dir + "\\space_calibrator_driver.log";
+		FILE* const savedLog = LogFile;
+
+		OpenLogFile();
+		constexpr int kWriters = 6;
+		std::atomic<bool> stop{false};
+		std::atomic<uint64_t> written{0};
+		std::vector<std::thread> writers;
+		writers.reserve((size_t)kWriters);
+		for (int id = 0; id < kWriters; ++id) {
+			writers.emplace_back([&, id] {
+				uint64_t n = 0;
+				while (!stop.load(std::memory_order_relaxed)) {
+					LOG("writer %d line %llu payload abcdefghijklmnopqrstuvwxyz0123456789", id, (unsigned long long)n++);
+					written.fetch_add(1, std::memory_order_relaxed);
+					Sleep(1);
+				}
+			});
+		}
+		for (int cycle = 0; cycle < 25; ++cycle) {
+			Sleep(2);
+			CloseLogFile();
+			OpenLogFile();
+		}
+		stop.store(true);
+		for (auto& writer : writers)
+			writer.join();
+		CloseLogFile();
+		PERF_CHECK(LogFile == stderr);
+
+		const std::string text = ReadTextFile(logPath);
+		size_t pos = 0;
+		uint64_t whole = 0;
+		bool wellFormed = true;
+		while (pos < text.size()) {
+			const size_t newline = text.find('\n', pos);
+			if (newline == std::string::npos) {
+				wellFormed = false;
+				break;
+			}
+			const std::string line = text.substr(pos, newline - pos);
+			if (line.size() < 12 || line[0] != '[' || line[9] != ']' || line.find(" writer ") == std::string::npos ||
+			    line.find(" payload abcdefghijklmnopqrstuvwxyz0123456789") == std::string::npos) {
+				wellFormed = false;
+			}
+			++whole;
+			pos = newline + 1;
+		}
+		PERF_CHECK(wellFormed);
+		PERF_CHECK(whole > 0);
+		PERF_CHECK(whole <= written.load());
+
+		LogFile = savedLog;
+		SetCurrentDirectoryA(previousDir);
+		DeleteFileA(logPath.c_str());
+		RemoveDirectoryA(dir.c_str());
+	}
+
+	void TestLogRotatesMidSession()
+	{
+		char tempDir[MAX_PATH];
+		char previousDir[MAX_PATH];
+		GetTempPathA(MAX_PATH, tempDir);
+		GetCurrentDirectoryA(MAX_PATH, previousDir);
+		const std::string dir = std::string(tempDir) + UniqueName("logmidrotation");
+		PERF_CHECK(CreateDirectoryA(dir.c_str(), nullptr) != 0);
+		PERF_CHECK(SetCurrentDirectoryA(dir.c_str()) != 0);
+		const std::string logPath = dir + "\\space_calibrator_driver.log";
+		const std::string oldPath = dir + "\\space_calibrator_driver.old.log";
+		const int64_t cap = 8ll * 1024 * 1024;
+		FILE* const savedLog = LogFile;
+
+		OpenLogFile();
+		const std::string filler(900, 'x');
+		for (int i = 0; i < 10000; ++i)
+			LOG("filler %d %s", i, filler.c_str());
+		Sleep(1100);
+		LOG("%s", "rotation trigger");
+		LOG("%s", "tail marker");
+		CloseLogFile();
+
+		PERF_CHECK(FileSize(oldPath) > cap);
+		const int64_t liveSize = FileSize(logPath);
+		PERF_CHECK(liveSize >= 0 && liveSize < cap);
+		PERF_CHECK(ReadTextFile(logPath).find("tail marker") != std::string::npos);
+
+		LogFile = savedLog;
+		SetCurrentDirectoryA(previousDir);
+		DeleteFileA(logPath.c_str());
+		DeleteFileA(oldPath.c_str());
+		RemoveDirectoryA(dir.c_str());
+	}
+
 	void TestGetGenericInterfaceAllocs()
 	{
 		PERF_CHECK(InitContext() == vr::VRInitError_None);
@@ -769,6 +949,9 @@ int main(int argc, char** argv)
 		TestMailboxPrototype();
 		TestGetGenericInterfaceAllocs();
 		TestLogRotation();
+		TestHookGateStripedDrain();
+		TestLogConcurrentWritesAndClose();
+		TestLogRotatesMidSession();
 		TestLateHookInstallDuringTeardown();
 		TestCleanupRace();
 		rc = perf::Finish("driver_race_tests");

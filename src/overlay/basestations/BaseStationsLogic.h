@@ -237,7 +237,10 @@ namespace spacecal::basestations {
 		IntentPhase phase = IntentPhase::Idle;
 		PowerCommand target = PowerCommand::Wake;
 		int retriesLeft = 0;
+		double lastSendSec = 0.0;
 	};
+
+	inline constexpr double kIntentRetryIntervalSec = 1.5;
 
 	inline bool IntentSatisfied(PowerCommand target, PowerState observed)
 	{
@@ -249,11 +252,12 @@ namespace spacecal::basestations {
 		return false;
 	}
 
-	inline void BeginIntent(PowerIntent& intent, PowerCommand target, int retries)
+	inline void BeginIntent(PowerIntent& intent, PowerCommand target, int retries, double nowSec)
 	{
 		intent.phase = IntentPhase::Pending;
 		intent.target = target;
 		intent.retriesLeft = retries;
+		intent.lastSendSec = nowSec;
 	}
 
 	enum class IntentAction
@@ -263,7 +267,7 @@ namespace spacecal::basestations {
 		Done
 	};
 
-	inline IntentAction TickIntent(PowerIntent& intent, PowerState observed, bool observable)
+	inline IntentAction TickIntent(PowerIntent& intent, PowerState observed, bool observable, double nowSec, bool writeInFlight)
 	{
 		if (intent.phase != IntentPhase::Pending) return IntentAction::None;
 		if (!observable) {
@@ -274,11 +278,13 @@ namespace spacecal::basestations {
 			intent.phase = IntentPhase::Confirmed;
 			return IntentAction::Done;
 		}
+		if (writeInFlight || nowSec - intent.lastSendSec < kIntentRetryIntervalSec) return IntentAction::None;
 		if (intent.retriesLeft <= 0) {
 			intent.phase = IntentPhase::Failed;
 			return IntentAction::Done;
 		}
 		--intent.retriesLeft;
+		intent.lastSendSec = nowSec;
 		return IntentAction::SendCommand;
 	}
 

@@ -185,21 +185,53 @@ namespace {
 	void TestIntents()
 	{
 		PowerIntent intent;
-		BeginIntent(intent, PowerCommand::Wake, 2);
-		CHECK(TickIntent(intent, PowerState::Sleeping, true) == IntentAction::SendCommand);
-		CHECK(TickIntent(intent, PowerState::AwakeFromSleep, true) == IntentAction::Done);
+		const double gap = kIntentRetryIntervalSec + 0.1;
+		BeginIntent(intent, PowerCommand::Wake, 2, 100.0);
+		CHECK(TickIntent(intent, PowerState::Sleeping, true, 100.0 + gap, false) == IntentAction::SendCommand);
+		CHECK(TickIntent(intent, PowerState::AwakeFromSleep, true, 100.0 + gap, false) == IntentAction::Done);
 		CHECK(intent.phase == IntentPhase::Confirmed);
 
 		PowerIntent failing;
-		BeginIntent(failing, PowerCommand::Sleep, 1);
-		CHECK(TickIntent(failing, PowerState::AwakeFromSleep, true) == IntentAction::SendCommand);
-		CHECK(TickIntent(failing, PowerState::AwakeFromSleep, true) == IntentAction::Done);
+		BeginIntent(failing, PowerCommand::Sleep, 1, 100.0);
+		CHECK(TickIntent(failing, PowerState::AwakeFromSleep, true, 100.0 + gap, false) == IntentAction::SendCommand);
+		CHECK(TickIntent(failing, PowerState::AwakeFromSleep, true, 100.0 + 2 * gap, false) == IntentAction::Done);
 		CHECK(failing.phase == IntentPhase::Failed);
 
 		PowerIntent blind;
-		BeginIntent(blind, PowerCommand::Wake, 2);
-		CHECK(TickIntent(blind, PowerState::Unknown, false) == IntentAction::Done);
+		BeginIntent(blind, PowerCommand::Wake, 2, 100.0);
+		CHECK(TickIntent(blind, PowerState::Unknown, false, 100.0, false) == IntentAction::Done);
 		CHECK(blind.phase == IntentPhase::Confirmed);
+	}
+
+	void TestIntentRetryGating()
+	{
+		PowerIntent intent;
+		BeginIntent(intent, PowerCommand::Wake, 4, 10.0);
+		for (int frame = 1; frame <= 10; ++frame) {
+			CHECK(TickIntent(intent, PowerState::Sleeping, true, 10.0 + frame / 90.0, false) == IntentAction::None);
+		}
+		CHECK(intent.retriesLeft == 4);
+
+		CHECK(TickIntent(intent, PowerState::Sleeping, true, 10.0 + kIntentRetryIntervalSec, false) == IntentAction::SendCommand);
+		CHECK(intent.retriesLeft == 3);
+		CHECK(TickIntent(intent, PowerState::Sleeping, true, 10.0 + kIntentRetryIntervalSec + 0.05, false) == IntentAction::None);
+
+		const double later = 10.0 + 3 * kIntentRetryIntervalSec;
+		CHECK(TickIntent(intent, PowerState::Sleeping, true, later, true) == IntentAction::None);
+		CHECK(intent.retriesLeft == 3);
+		CHECK(TickIntent(intent, PowerState::Sleeping, true, later, false) == IntentAction::SendCommand);
+		CHECK(intent.retriesLeft == 2);
+
+		CHECK(TickIntent(intent, PowerState::AwakeFromSleep, true, later + 0.01, true) == IntentAction::Done);
+		CHECK(intent.phase == IntentPhase::Confirmed);
+
+		PowerIntent exhausted;
+		BeginIntent(exhausted, PowerCommand::Sleep, 0, 0.0);
+		CHECK(TickIntent(exhausted, PowerState::AwakeFromSleep, true, 0.5, false) == IntentAction::None);
+		CHECK(exhausted.phase == IntentPhase::Pending);
+		CHECK(TickIntent(exhausted, PowerState::AwakeFromSleep, true, kIntentRetryIntervalSec, true) == IntentAction::None);
+		CHECK(TickIntent(exhausted, PowerState::AwakeFromSleep, true, kIntentRetryIntervalSec, false) == IntentAction::Done);
+		CHECK(exhausted.phase == IntentPhase::Failed);
 	}
 
 	void TestAutomation()
@@ -335,6 +367,7 @@ int main()
 	TestConflictsAndAssign();
 	TestNicknames();
 	TestIntents();
+	TestIntentRetryGating();
 	TestAutomation();
 	TestStartupWake();
 	TestWriteRetries();

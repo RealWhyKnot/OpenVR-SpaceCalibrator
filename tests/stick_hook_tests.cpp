@@ -83,12 +83,14 @@ namespace {
 	{
 	public:
 		std::map<vr::PropertyContainerHandle_t, int32_t> roles;
+		std::map<vr::PropertyContainerHandle_t, int> roleReads;
 
 		vr::ETrackedPropertyError ReadPropertyBatch(vr::PropertyContainerHandle_t container, vr::PropertyRead_t* batch,
 		                                            uint32_t count) override
 		{
 			for (uint32_t i = 0; i < count; ++i) {
 				vr::PropertyRead_t& read = batch[i];
+				if (read.prop == vr::Prop_ControllerRoleHint_Int32) ++roleReads[container];
 				auto it = roles.find(container);
 				if (read.prop != vr::Prop_ControllerRoleHint_Int32 || it == roles.end() || read.unBufferSize < sizeof(int32_t)) {
 					read.eError = vr::TrackedProp_UnknownProperty;
@@ -418,6 +420,37 @@ namespace {
 		CHECK(g_fakeInput.lastValue[trackerX] > -0.6f);
 	}
 
+	void TestUnresolvedRoleBacksOffAndStops()
+	{
+		constexpr vr::PropertyContainerHandle_t kSilent = 14;
+		SetStrengths(100, 100);
+		const auto silentX = Create(kSilent, "/input/joystick/x");
+		CHECK(silentX != vr::k_ulInvalidInputComponentHandle);
+		const int afterCreate = g_context.properties.roleReads[kSilent];
+		CHECK(afterCreate >= 1);
+
+		for (int second = 0; second < 2400; ++second) {
+			AdvanceMs(1000);
+			spacecal::stick_hook::Pump();
+			if (second == 20) {
+				const int early = g_context.properties.roleReads[kSilent] - afterCreate;
+				CHECK(early >= 16);
+				CHECK(early <= 20);
+			}
+		}
+		const int total = g_context.properties.roleReads[kSilent] - afterCreate;
+		CHECK(total == 64);
+
+		for (int second = 0; second < 300; ++second) {
+			AdvanceMs(1000);
+			spacecal::stick_hook::Pump();
+		}
+		CHECK(g_context.properties.roleReads[kSilent] - afterCreate == total);
+
+		g_input->UpdateScalarComponent(silentX, 0.5f, 0.0);
+		CHECK(g_fakeInput.lastValue[silentX] == 0.5f);
+	}
+
 }
 
 int main()
@@ -452,6 +485,7 @@ int main()
 	TestTurnStickCapsAtTheLockedSpeed(rightX);
 	TestOtherAxesAndUnknownDevicesPassThrough(trigger, trackerX);
 	TestLateRoleIsPickedUpByThePump(trackerX);
+	TestUnresolvedRoleBacksOffAndStops();
 
 	spacecal::stick_hook::Shutdown();
 	IHook::DestroyAll();

@@ -10,11 +10,13 @@ bool IHook::Exists(const std::string& name)
 void IHook::Register(IHook* hook)
 {
 	hooks[hook->name] = hook;
+	hook->registered.store(true, std::memory_order_release);
 }
 
 void IHook::Unregister(IHook* hook)
 {
 	hooks.erase(hook->name);
+	hook->registered.store(false, std::memory_order_release);
 }
 
 bool IHook::DisableAll()
@@ -39,6 +41,7 @@ void IHook::DestroyAll()
 {
 	for (auto& hook : hooks) {
 		hook.second->Destroy();
+		hook.second->registered.store(false, std::memory_order_release);
 	}
 	hooks.clear();
 }

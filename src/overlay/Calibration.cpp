@@ -139,12 +139,24 @@ static std::vector<KnownDevice> knownDevices;
 static bool knownDevicesLoaded = false;
 static double timeLastDeviceScan = 0.0;
 static double lastPoseReadTime[vr::k_unMaxTrackedDeviceCount] = {};
+static bool standbyWasActive = false;
+static double lastStandbyAssign = 0.0;
+
+struct CachedTrackingSystem
+{
+	vr::ETrackedDeviceClass deviceClass = vr::TrackedDeviceClass_Invalid;
+	std::string trackingSystem;
+};
+static CachedTrackingSystem trackingSystemCache[vr::k_unMaxTrackedDeviceCount];
+static double trackingSystemCacheTime = 0.0;
 
 static void RefreshPoseHealth(CalibrationContext& ctx, double time)
 {
+	const int highest = std::max(ctx.referenceID, ctx.targetID);
+	if (highest < 0) return;
+	const uint32_t count = std::min<uint32_t>((uint32_t)highest + 1, vr::k_unMaxTrackedDeviceCount);
 	vr::TrackedDevicePose_t runtimePoses[vr::k_unMaxTrackedDeviceCount] = {};
-	vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseRawAndUncalibrated, 0.0f, runtimePoses,
-	                                                vr::k_unMaxTrackedDeviceCount);
+	vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseRawAndUncalibrated, 0.0f, runtimePoses, count);
 	for (const int id : {ctx.referenceID, ctx.targetID}) {
 		if (id < 0 || id >= (int)vr::k_unMaxTrackedDeviceCount) continue;
 		vr::DriverPose_t& pose = ctx.devicePoses[id];
@@ -251,6 +263,16 @@ static void ScanAndApplyProfileImpl(CalibrationContext& ctx)
 	char* buffer = buffer_array.get();
 	ctx.enabled = ctx.validProfile;
 
+	const double cacheNow = glfwGetTime();
+	if (cacheNow - trackingSystemCacheTime >= kFullProfileApplySeconds) {
+		for (auto& entry : trackingSystemCache)
+			entry = CachedTrackingSystem{};
+		trackingSystemCacheTime = cacheNow;
+	}
+	for (uint32_t id = 0; id < vr::k_unMaxTrackedDeviceCount; ++id) {
+		if (vr::VRSystem()->GetTrackedDeviceClass(id) == vr::TrackedDeviceClass_Invalid) trackingSystemCache[id] = CachedTrackingSystem{};
+	}
+
 	protocol::Request setParamsReq(protocol::RequestSetAlignmentSpeedParams);
 	setParamsReq.setAlignmentSpeedParams = ctx.alignmentSpeedParams;
 	SendDriverState(setParamsReq);
@@ -276,15 +298,23 @@ static void ScanAndApplyProfileImpl(CalibrationContext& ctx)
 			continue;
 		}
 
-		vr::ETrackedPropertyError err = vr::TrackedProp_Success;
-		vr::VRSystem()->GetStringTrackedDeviceProperty(id, vr::Prop_TrackingSystemName_String, buffer, vr::k_unMaxPropertyStringSize, &err);
+		CachedTrackingSystem& cached = trackingSystemCache[id];
+		if (cached.deviceClass != deviceClass || cached.trackingSystem.empty()) {
+			vr::ETrackedPropertyError err = vr::TrackedProp_Success;
+			vr::VRSystem()->GetStringTrackedDeviceProperty(id, vr::Prop_TrackingSystemName_String, buffer, vr::k_unMaxPropertyStringSize,
+			                                               &err);
 
-		if (err != vr::TrackedProp_Success) {
-			ResetAndDisableOffsets(id);
-			continue;
+			if (err != vr::TrackedProp_Success) {
+				cached = CachedTrackingSystem{};
+				ResetAndDisableOffsets(id);
+				continue;
+			}
+
+			cached.deviceClass = deviceClass;
+			cached.trackingSystem = buffer;
 		}
 
-		std::string trackingSystem(buffer);
+		std::string trackingSystem = cached.trackingSystem;
 
 		if (id == vr::k_unTrackedDeviceIndex_Hmd) {
 			ApplyTrackingSystemFixups(id, deviceClass, trackingSystem);
@@ -425,6 +455,7 @@ void CalibrationTick(double time)
 	}
 
 	ctx.timeLastTick = time;
+	if (ctx.state != CalibrationState::ContinuousStandby) standbyWasActive = false;
 	calrec::SyncWithLogging(calibration);
 	MaintainKnownDevices(time);
 	shmem.ReadNewPoses([&](const protocol::DriverPoseShmem::AugmentedPose& augmented_pose) {
@@ -455,7 +486,15 @@ void CalibrationTick(double time)
 	}
 
 	if (ctx.state == CalibrationState::ContinuousStandby) {
-		if (AssignTargets()) {
+		const bool firstStandbyTick = !standbyWasActive;
+		standbyWasActive = true;
+		bool assigned = false;
+		if (firstStandbyTick || (time - lastStandbyAssign) >= 1.0) {
+			lastStandbyAssign = time;
+			assigned = AssignTargets();
+		}
+		if (assigned) {
+			standbyWasActive = false;
 			StartContinuousCalibration();
 		}
 		else {

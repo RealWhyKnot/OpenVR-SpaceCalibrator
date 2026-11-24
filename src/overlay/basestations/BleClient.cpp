@@ -41,8 +41,10 @@ namespace spacecal::basestations {
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <iterator>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 namespace spacecal::basestations {
 
@@ -258,10 +260,12 @@ namespace spacecal::basestations {
 
 			std::vector<DiscoveredAdvert> DrainAdverts() override
 			{
-				std::lock_guard<std::mutex> lock(m_shared->mutex);
-				std::vector<DiscoveredAdvert> out(m_shared->adverts.begin(), m_shared->adverts.end());
-				m_shared->adverts.clear();
-				return out;
+				std::deque<DiscoveredAdvert> drained;
+				{
+					std::lock_guard<std::mutex> lock(m_shared->mutex);
+					std::swap(drained, m_shared->adverts);
+				}
+				return std::vector<DiscoveredAdvert>(std::make_move_iterator(drained.begin()), std::make_move_iterator(drained.end()));
 			}
 
 			std::vector<BleWriteResult> DrainWriteResults() override

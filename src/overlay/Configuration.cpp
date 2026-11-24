@@ -742,8 +742,6 @@ void LoadProfile(CalibrationContext& ctx)
 
 void SaveProfile(CalibrationContext& ctx)
 {
-	std::cout << "Saving profile to registry" << '\n';
-
 	static bool warnedNonFinite = false;
 	if (ctx.validProfile && !CalibrationIsWritable(ctx) && !warnedNonFinite) {
 		std::cerr << "Calibration has non-finite values, saving settings only" << '\n';

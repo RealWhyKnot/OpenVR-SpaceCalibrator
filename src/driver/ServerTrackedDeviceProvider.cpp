@@ -25,7 +25,9 @@ vr::EVRInitError ServerTrackedDeviceProvider::Init(vr::IVRDriverContext* pDriver
 		ipcDesired[id] = DesiredTransform{};
 		ipcRejectLogged[id] = false;
 		desiredLocks[id].Write(ipcDesired[id]);
+		statsLocks[id].Write(SmoothingStatsSnapshot{});
 	}
+	fingerCfgLock.Write(protocol::FingerSmoothingConfig{});
 
 	ipcSettings = DriverSettings{};
 	auto& alignmentSpeedParams = ipcSettings.alignment;
@@ -69,6 +71,16 @@ void ServerTrackedDeviceProvider::Cleanup()
 
 namespace {
 
+
+	double QpcFrequency()
+	{
+		static const double frequency = [] {
+			LARGE_INTEGER value{};
+			QueryPerformanceFrequency(&value);
+			return (double)value.QuadPart;
+		}();
+		return frequency;
+	}
 
 	vr::HmdQuaternion_t convert(const Eigen::Quaterniond& q)
 	{
@@ -200,11 +212,10 @@ double ServerTrackedDeviceProvider::GetTransformRate(const protocol::AlignmentSp
  */
 void ServerTrackedDeviceProvider::BlendTransform(DeviceTransform& device, const IsoTransform& deviceWorldPose) const
 {
-	LARGE_INTEGER timestamp, freq;
+	LARGE_INTEGER timestamp;
 	QueryPerformanceCounter(&timestamp);
-	QueryPerformanceFrequency(&freq);
 
-	double lerp = (timestamp.QuadPart - device.lastPoll.QuadPart) / (double)freq.QuadPart;
+	double lerp = (timestamp.QuadPart - device.lastPoll.QuadPart) / QpcFrequency();
 	device.lastPoll = timestamp;
 
 	lerp *= GetTransformRate(device.settings.alignment, device.currentRate);
@@ -311,15 +322,16 @@ void ServerTrackedDeviceProvider::SetFingerSmoothingConfig(const protocol::Finge
 	}
 	clamped.fingerMask &= protocol::kAllFingersMask;
 
+	clamped._pad = 0;
+
 	const protocol::FingerSmoothingConfig previous = GetFingerSmoothingConfig();
-	const uint64_t low = spacecal::skeletal::PackFingerLow(clamped);
-	const uint64_t header = spacecal::skeletal::PackFingerHeader(clamped);
-	const bool lowChanged = fingerCfgLowPacked.exchange(low, std::memory_order_acq_rel) != low;
-	const bool headerChanged = fingerCfgHeaderPacked.exchange(header, std::memory_order_acq_rel) != header;
+	const bool changed = previous.strength != clamped.strength || previous.fingerMask != clamped.fingerMask ||
+	                     std::memcmp(previous.perFinger, clamped.perFinger, sizeof clamped.perFinger) != 0;
+	fingerCfgLock.Write(clamped);
 
 	const uint16_t reseedBits = spacecal::skeletal::ComputeFingerSmoothingReseedBits(previous, clamped);
 	spacecal::skeletal_hook::MarkFingersNeedReseed(reseedBits);
-	if (lowChanged || headerChanged) {
+	if (changed) {
 		LOG("finger smoothing strength=%u mask=0x%04x reseed=0x%04x", (unsigned)clamped.strength, (unsigned)clamped.fingerMask,
 		    (unsigned)reseedBits);
 	}
@@ -337,12 +349,31 @@ void ServerTrackedDeviceProvider::HandleGetSmoothingStats(const protocol::Smooth
 	if (request.openVRID >= vr::k_unMaxTrackedDeviceCount) {
 		return;
 	}
-	const auto& tf = transforms[request.openVRID];
-	stats.active = ipcSettings.smoothingStrength > 0 && ipcDesired[request.openVRID].smooth && tf.filter.initialized;
-	stats.lastResult = tf.lastResult;
-	stats.reseeds = tf.reseeds;
-	stats.rawJitterMm = std::sqrt(tf.rawPosJitter2) * 1000.0;
-	stats.smoothJitterMm = std::sqrt(tf.smoothPosJitter2) * 1000.0;
+	SmoothingStatsSnapshot snapshot{};
+	spacecal::ReadSeqlockConsistent(statsLocks[request.openVRID], snapshot);
+	stats.active = ipcSettings.smoothingStrength > 0 && ipcDesired[request.openVRID].smooth && snapshot.filterInitialized;
+	stats.lastResult = snapshot.lastResult;
+	stats.reseeds = snapshot.reseeds;
+	stats.rawJitterMm = std::sqrt(snapshot.rawPosJitter2) * 1000.0;
+	stats.smoothJitterMm = std::sqrt(snapshot.smoothPosJitter2) * 1000.0;
+}
+
+void ServerTrackedDeviceProvider::PublishSmoothingStats(uint32_t openVRID, DeviceTransform& device)
+{
+	SmoothingStatsSnapshot snapshot;
+	snapshot.filterInitialized = device.filter.initialized;
+	snapshot.lastResult = device.lastResult;
+	snapshot.reseeds = device.reseeds;
+	snapshot.rawPosJitter2 = device.rawPosJitter2;
+	snapshot.smoothPosJitter2 = device.smoothPosJitter2;
+	const SmoothingStatsSnapshot& published = device.publishedStats;
+	if (snapshot.filterInitialized == published.filterInitialized && snapshot.lastResult == published.lastResult &&
+	    snapshot.reseeds == published.reseeds && snapshot.rawPosJitter2 == published.rawPosJitter2 &&
+	    snapshot.smoothPosJitter2 == published.smoothPosJitter2) {
+		return;
+	}
+	device.publishedStats = snapshot;
+	statsLocks[openVRID].Write(snapshot);
 }
 
 void ServerTrackedDeviceProvider::ApplySmoothing(DeviceTransform& device, vr::DriverPose_t& devicePose)
@@ -352,10 +383,9 @@ void ServerTrackedDeviceProvider::ApplySmoothing(DeviceTransform& device, vr::Dr
 		return;
 	}
 
-	LARGE_INTEGER now, freq;
+	LARGE_INTEGER now;
 	QueryPerformanceCounter(&now);
-	QueryPerformanceFrequency(&freq);
-	const double dt = device.lastPoseQpc.QuadPart == 0 ? 0.0 : (now.QuadPart - device.lastPoseQpc.QuadPart) / (double)freq.QuadPart;
+	const double dt = device.lastPoseQpc.QuadPart == 0 ? 0.0 : (now.QuadPart - device.lastPoseQpc.QuadPart) / QpcFrequency();
 	device.lastPoseQpc = now;
 
 	const double rawPos[3] = {devicePose.vecPosition[0], devicePose.vecPosition[1], devicePose.vecPosition[2]};
@@ -437,8 +467,11 @@ bool ServerTrackedDeviceProvider::HandleDevicePoseUpdated(uint32_t openVRID, vr:
 	SyncDeviceState(openVRID, tf);
 	const DriverSettings& settings = tf.settings;
 
-	// Apply debug pose before anything else
-	if (openVRID > 0) {
+	const bool debugActive =
+	    openVRID > 0 && (settings.debugTranslation[0] != 0.0 || settings.debugTranslation[1] != 0.0 ||
+		                 settings.debugTranslation[2] != 0.0 || settings.debugRotation[0] != 1.0 || settings.debugRotation[1] != 0.0 ||
+		                 settings.debugRotation[2] != 0.0 || settings.debugRotation[3] != 0.0);
+	if (debugActive) {
 		const Eigen::Vector3d dbgPos = convert(pose.vecPosition) + convert(settings.debugTranslation);
 		const Eigen::Quaterniond dbgRot =
 		    convert(pose.qRotation) *
@@ -476,6 +509,7 @@ bool ServerTrackedDeviceProvider::HandleDevicePoseUpdated(uint32_t openVRID, vr:
 		ApplyTransform(tf, pose);
 	}
 
+	PublishSmoothingStats(openVRID, tf);
 	return true;
 }
 

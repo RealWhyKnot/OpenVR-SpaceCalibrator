@@ -216,7 +216,15 @@ void RunLoop()
 				vr::HmdVector2_t mouseScale = {(float)AppWindow.fboWidth, (float)AppWindow.fboHeight};
 
 				vr::VROverlay()->SetOverlayTexture(VRSess.overlayMainHandle, &vrTex);
-				vr::VROverlay()->SetOverlayMouseScale(VRSess.overlayMainHandle, &mouseScale);
+				static vr::VROverlayHandle_t scaledHandle = vr::k_ulOverlayHandleInvalid;
+				static float scaledWidth = 0.0f;
+				static float scaledHeight = 0.0f;
+				if (scaledHandle != VRSess.overlayMainHandle || scaledWidth != mouseScale.v[0] || scaledHeight != mouseScale.v[1]) {
+					vr::VROverlay()->SetOverlayMouseScale(VRSess.overlayMainHandle, &mouseScale);
+					scaledHandle = VRSess.overlayMainHandle;
+					scaledWidth = mouseScale.v[0];
+					scaledHeight = mouseScale.v[1];
+				}
 			}
 		}
 

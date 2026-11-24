@@ -7,6 +7,13 @@
 
 #include <memory>
 
+namespace {
+
+	constexpr DWORD kPipeRetryBackoffMs = 500;
+	std::atomic<DWORD> g_lastLoggedPipeError{0};
+
+}
+
 void IPCServer::HandleRequest(const protocol::Request& request, protocol::Response& response)
 {
 	try {
@@ -78,9 +85,16 @@ void IPCServer::Run()
 {
 	if (mainThread.joinable()) return;
 	stop = false;
-	connectEvent = CreateEvent(0, TRUE, TRUE, 0);
+	connectEvent = CreateEvent(0, TRUE, FALSE, 0);
 	if (!connectEvent) {
 		LOG("CreateEvent failed in Run. Error: %lu", GetLastError());
+		return;
+	}
+	stopEvent = CreateEvent(0, TRUE, FALSE, 0);
+	if (!stopEvent) {
+		LOG("CreateEvent failed in Run. Error: %lu", GetLastError());
+		CloseHandle(connectEvent);
+		connectEvent = nullptr;
 		return;
 	}
 	try {
@@ -90,6 +104,8 @@ void IPCServer::Run()
 		LOG("%s", "IPC server thread could not start");
 		CloseHandle(connectEvent);
 		connectEvent = nullptr;
+		CloseHandle(stopEvent);
+		stopEvent = nullptr;
 	}
 }
 
@@ -99,10 +115,12 @@ void IPCServer::Stop()
 	if (!mainThread.joinable()) return;
 
 	stop = true;
-	SetEvent(connectEvent);
+	SetEvent(stopEvent);
 	mainThread.join();
 	CloseHandle(connectEvent);
 	connectEvent = nullptr;
+	CloseHandle(stopEvent);
+	stopEvent = nullptr;
 	TRACE("IPCServer::Stop() finished");
 }
 
@@ -126,31 +144,45 @@ void IPCServer::ClosePipeInstance(PipeInstance* pipeInst)
 void IPCServer::RunThread(IPCServer* _this)
 {
 	HANDLE connectEvent = _this->connectEvent;
+	HANDLE stopEvent = _this->stopEvent;
 
 	OVERLAPPED connectOverlap{};
 	connectOverlap.hEvent = connectEvent;
 
-	HANDLE nextPipe;
-	BOOL connectPending = CreateAndConnectInstance(&connectOverlap, nextPipe);
+	HANDLE nextPipe = INVALID_HANDLE_VALUE;
+	bool connectPending = false;
+	ULONGLONG retryAtMs = 0;
 
 	while (!_this->stop) {
-		DWORD wait = WaitForSingleObjectEx(connectEvent, INFINITE, TRUE);
+		if (nextPipe == INVALID_HANDLE_VALUE && GetTickCount64() >= retryAtMs) {
+			if (!CreateAndConnectInstance(&connectOverlap, nextPipe, connectPending)) {
+				retryAtMs = GetTickCount64() + kPipeRetryBackoffMs;
+			}
+		}
 
-		if (_this->stop) {
+		const bool waitingForClient = nextPipe != INVALID_HANDLE_VALUE;
+		const HANDLE handles[2] = {stopEvent, connectEvent};
+		DWORD timeout = INFINITE;
+		if (!waitingForClient) {
+			const ULONGLONG nowMs = GetTickCount64();
+			timeout = retryAtMs > nowMs ? (DWORD)(retryAtMs - nowMs) : 0;
+		}
+		const DWORD wait = WaitForMultipleObjectsEx(waitingForClient ? 2 : 1, handles, FALSE, timeout, TRUE);
+
+		if (_this->stop || wait == WAIT_OBJECT_0) {
 			break;
 		}
-		else if (wait == 0) {
-			// When connectPending is false, the last call to CreateAndConnectInstance
-			// picked up a connected client and triggered this event, so we can simply
-			// create a new pipe instance for it. If true, the client was still pending
-			// connection when CreateAndConnectInstance returned, so this event was triggered
-			// internally and we need to flush out the result, or something like that.
+		else if (wait == WAIT_OBJECT_0 + 1) {
 			if (connectPending) {
 				DWORD bytesConnect;
 				BOOL success = GetOverlappedResult(nextPipe, &connectOverlap, &bytesConnect, FALSE);
 				if (!success) {
 					LOG("GetOverlappedResult failed in RunThread. Error: %lu", GetLastError());
-					break;
+					CloseHandle(nextPipe);
+					nextPipe = INVALID_HANDLE_VALUE;
+					ResetEvent(connectEvent);
+					retryAtMs = GetTickCount64() + kPipeRetryBackoffMs;
+					continue;
 				}
 			}
 
@@ -165,15 +197,26 @@ void IPCServer::RunThread(IPCServer* _this)
 				DisconnectNamedPipe(nextPipe);
 				CloseHandle(nextPipe);
 			}
+			nextPipe = INVALID_HANDLE_VALUE;
+			ResetEvent(connectEvent);
+			retryAtMs = 0;
 			if (pipeInst) {
 				CompletedWriteCallback(0, sizeof(protocol::Response), (LPOVERLAPPED)pipeInst);
 			}
-
-			connectPending = CreateAndConnectInstance(&connectOverlap, nextPipe);
 		}
-		else if (wait != WAIT_IO_COMPLETION) {
-			LOG("WaitForSingleObjectEx failed in RunThread. Error: %lu", GetLastError());
-			break;
+		else if (wait == WAIT_IO_COMPLETION || wait == WAIT_TIMEOUT) {
+			continue;
+		}
+		else {
+			LOG("WaitForMultipleObjectsEx failed in RunThread. Error: %lu", GetLastError());
+			retryAtMs = GetTickCount64() + kPipeRetryBackoffMs;
+			if (nextPipe != INVALID_HANDLE_VALUE) {
+				CloseHandle(nextPipe);
+				nextPipe = INVALID_HANDLE_VALUE;
+			}
+			const DWORD stopWait = WaitForSingleObject(stopEvent, kPipeRetryBackoffMs);
+			if (stopWait == WAIT_OBJECT_0) break;
+			if (stopWait == WAIT_FAILED) Sleep(kPipeRetryBackoffMs);
 		}
 	}
 
@@ -185,32 +228,48 @@ void IPCServer::RunThread(IPCServer* _this)
 	}
 }
 
-BOOL IPCServer::CreateAndConnectInstance(LPOVERLAPPED overlap, HANDLE& pipe)
+bool IPCServer::CreateAndConnectInstance(LPOVERLAPPED overlap, HANDLE& pipe, bool& connectPending)
 {
+	connectPending = false;
+	ResetEvent(overlap->hEvent);
 	pipe = CreateNamedPipe(TEXT(OPENVR_SPACECALIBRATOR_PIPE_NAME), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
 	                       PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES, sizeof(protocol::Request),
 	                       sizeof(protocol::Response), 1000, 0);
 
 	if (pipe == INVALID_HANDLE_VALUE) {
-		LOG("CreateNamedPipe failed. Error: %lu", GetLastError());
-		return FALSE;
+		const DWORD error = GetLastError();
+		if (g_lastLoggedPipeError.exchange(error) != error) {
+			LOG("CreateNamedPipe failed. Error: %lu", error);
+		}
+		return false;
 	}
 
 	ConnectNamedPipe(pipe, overlap);
+	const DWORD connectError = GetLastError();
 
-	switch (GetLastError()) {
+	switch (connectError) {
 		case ERROR_IO_PENDING:
-			// Mark a pending connection by returning true, and when the connection
-			// completes an event will trigger automatically.
-			return TRUE;
+			g_lastLoggedPipeError.store(0);
+			connectPending = true;
+			return true;
 
 		case ERROR_PIPE_CONNECTED:
-			// Signal the event loop that a client is connected.
-			if (SetEvent(overlap->hEvent)) return FALSE;
+			if (SetEvent(overlap->hEvent)) {
+				g_lastLoggedPipeError.store(0);
+				return true;
+			}
+			break;
+
+		default: break;
 	}
 
-	LOG("ConnectNamedPipe failed. Error: %lu", GetLastError());
-	return FALSE;
+	if (g_lastLoggedPipeError.exchange(connectError) != connectError) {
+		LOG("ConnectNamedPipe failed. Error: %lu", connectError);
+	}
+	CloseHandle(pipe);
+	pipe = INVALID_HANDLE_VALUE;
+	ResetEvent(overlap->hEvent);
+	return false;
 }
 
 void IPCServer::CompletedReadCallback(DWORD err, DWORD bytesRead, LPOVERLAPPED overlap)

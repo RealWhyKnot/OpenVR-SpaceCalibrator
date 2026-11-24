@@ -12,6 +12,8 @@
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -23,6 +25,17 @@ namespace spacecal::skeletal_hook {
 		namespace math = spacecal::skeletal;
 
 		ServerTrackedDeviceProvider* g_driver = nullptr;
+
+		int64_t QpcFrequency()
+		{
+			static const int64_t frequency = [] {
+				LARGE_INTEGER value{};
+				QueryPerformanceFrequency(&value);
+				return (int64_t)value.QuadPart;
+			}();
+			return frequency;
+		}
+
 		std::atomic<bool> g_skeletalFaulted{false};
 
 		struct HandState
@@ -54,7 +67,10 @@ namespace spacecal::skeletal_hook {
 		std::atomic<int64_t> g_lastStatsLogQpc{0};
 		std::atomic<int64_t> g_lastDeepStateLogQpc{0};
 		std::atomic<int64_t> g_subsystemInitQpc{0};
-		LARGE_INTEGER g_qpcFreq{};
+		std::atomic<uint64_t> g_disabledPassthroughCalls{0};
+		constexpr int kDisabledFullPathCalls = 256;
+		std::atomic<int> g_disabledFullPathBudget{kDisabledFullPathCalls};
+		std::atomic<bool> g_lastGlobalSmoothing{false};
 		constexpr double kStatsLogIntervalSec = 30.0;
 		constexpr double kDeepStateLogIntervalSec = 60.0;
 
@@ -64,6 +80,14 @@ namespace spacecal::skeletal_hook {
 		std::atomic<bool> g_firstUnknownHandleLogged{false};
 		std::atomic<bool> g_firstCreateSkeletonLogged{false};
 		std::atomic<bool> g_lastAnySmoothing[2] = {{false}, {false}};
+		void* g_rejectedIface = nullptr;
+
+		Hook<vr::EVRInputError (*)(vr::IVRDriverInput*, vr::VRInputComponentHandle_t, vr::EVRSkeletalMotionRange,
+		                           const vr::VRBoneTransform_t*, uint32_t)>
+		    PublicUpdateSkeletonHook("IVRDriverInput::UpdateSkeletonComponent");
+		Hook<vr::EVRInputError (*)(vr::IVRDriverInput*, vr::PropertyContainerHandle_t, const char*, const char*, const char*,
+		                           vr::EVRSkeletalTrackingLevel, const vr::VRBoneTransform_t*, uint32_t, vr::VRInputComponentHandle_t*)>
+		    PublicCreateSkeletonHook("IVRDriverInput::CreateSkeletonComponent");
 
 		void SkeletalContainmentFault(const char* what)
 		{
@@ -74,13 +98,17 @@ namespace spacecal::skeletal_hook {
 
 		void DumpHandleMap(const char* callerTag)
 		{
-			std::shared_lock<std::shared_mutex> lk(g_handednessMutex);
-			if (g_handleToHandedness.empty()) {
+			std::vector<std::pair<vr::VRInputComponentHandle_t, int>> entries;
+			{
+				std::shared_lock<std::shared_mutex> lk(g_handednessMutex);
+				entries.assign(g_handleToHandedness.begin(), g_handleToHandedness.end());
+			}
+			if (entries.empty()) {
 				LOG("[skeletal]   handle_map(%s): EMPTY -- CreateSkeleton never matched /left or /right", callerTag);
 				return;
 			}
-			LOG("[skeletal]   handle_map(%s): %zu entries:", callerTag, g_handleToHandedness.size());
-			for (const auto& kv : g_handleToHandedness) {
+			LOG("[skeletal]   handle_map(%s): %zu entries:", callerTag, entries.size());
+			for (const auto& kv : entries) {
 				LOG("[skeletal]     handle=%llu -> %s", (unsigned long long)kv.first,
 				    kv.second == 0 ? "left" : (kv.second == 1 ? "right" : "?"));
 			}
@@ -88,7 +116,8 @@ namespace spacecal::skeletal_hook {
 
 		void MaybeLogStats(const char* callerTag)
 		{
-			if (g_qpcFreq.QuadPart == 0) return;
+			const int64_t qpcFreq = QpcFrequency();
+			if (qpcFreq == 0) return;
 			LARGE_INTEGER now;
 			QueryPerformanceCounter(&now);
 			int64_t last = g_lastStatsLogQpc.load(std::memory_order_relaxed);
@@ -96,7 +125,7 @@ namespace spacecal::skeletal_hook {
 				g_lastStatsLogQpc.compare_exchange_strong(last, now.QuadPart);
 				return;
 			}
-			double elapsedSec = (double)(now.QuadPart - last) / (double)g_qpcFreq.QuadPart;
+			double elapsedSec = (double)(now.QuadPart - last) / (double)qpcFreq;
 			if (elapsedSec < kStatsLogIntervalSec) return;
 			if (!g_lastStatsLogQpc.compare_exchange_strong(last, now.QuadPart)) return;
 
@@ -112,6 +141,10 @@ namespace spacecal::skeletal_hook {
 			    callerTag, elapsedSec, (unsigned long long)l_total, (unsigned long long)l_smooth, (unsigned long long)l_pass,
 			    (unsigned long long)r_total, (unsigned long long)r_smooth, (unsigned long long)r_pass,
 			    (unsigned long long)g_unknownHandleCalls.load(), (unsigned long long)g_invalidTransformCalls.load());
+			const uint64_t disabledCalls = g_disabledPassthroughCalls.load(std::memory_order_relaxed);
+			if (disabledCalls != 0) {
+				LOG("[skeletal] stats(%s) smoothing_off_passthrough=%llu", callerTag, (unsigned long long)disabledCalls);
+			}
 
 			float l_posDelta, r_posDelta, l_quatDot, r_quatDot;
 			int l_posBone, r_posBone, l_quatBone, r_quatBone;
@@ -139,7 +172,8 @@ namespace spacecal::skeletal_hook {
 
 		void MaybeLogDeepState(const char* callerTag)
 		{
-			if (g_qpcFreq.QuadPart == 0) return;
+			const int64_t qpcFreq = QpcFrequency();
+			if (qpcFreq == 0) return;
 			LARGE_INTEGER now;
 			QueryPerformanceCounter(&now);
 			int64_t last = g_lastDeepStateLogQpc.load(std::memory_order_relaxed);
@@ -147,18 +181,17 @@ namespace spacecal::skeletal_hook {
 				g_lastDeepStateLogQpc.compare_exchange_strong(last, now.QuadPart);
 				return;
 			}
-			double elapsedSec = (double)(now.QuadPart - last) / (double)g_qpcFreq.QuadPart;
+			double elapsedSec = (double)(now.QuadPart - last) / (double)qpcFreq;
 			if (elapsedSec < kDeepStateLogIntervalSec) return;
 			if (!g_lastDeepStateLogQpc.compare_exchange_strong(last, now.QuadPart)) return;
 
 			uint64_t l_total = g_stats[0].totalCalls.load();
 			uint64_t r_total = g_stats[1].totalCalls.load();
 			const int64_t initQpc = g_subsystemInitQpc.load(std::memory_order_relaxed);
-			const double sinceInitSec = initQpc != 0 ? (double)(now.QuadPart - initQpc) / (double)g_qpcFreq.QuadPart : 0.0;
+			const double sinceInitSec = initQpc != 0 ? (double)(now.QuadPart - initQpc) / (double)qpcFreq : 0.0;
 
 			LOG("[skeletal] deep_state(%s, %.1fs window): hooks create=%d update=%d L=%llu(%.1fHz) R=%llu(%.1fHz)", callerTag, elapsedSec,
-			    (int)IHook::Exists("IVRDriverInput::CreateSkeletonComponent"),
-			    (int)IHook::Exists("IVRDriverInput::UpdateSkeletonComponent"), (unsigned long long)l_total,
+			    (int)PublicCreateSkeletonHook.IsRegistered(), (int)PublicUpdateSkeletonHook.IsRegistered(), (unsigned long long)l_total,
 			    math::ComputeRateHz(l_total, sinceInitSec), (unsigned long long)r_total, math::ComputeRateHz(r_total, sinceInitSec));
 
 			if (g_driver) {
@@ -168,13 +201,6 @@ namespace spacecal::skeletal_hook {
 
 			DumpHandleMap("deep_state");
 		}
-
-		Hook<vr::EVRInputError (*)(vr::IVRDriverInput*, vr::VRInputComponentHandle_t, vr::EVRSkeletalMotionRange,
-		                           const vr::VRBoneTransform_t*, uint32_t)>
-		    PublicUpdateSkeletonHook("IVRDriverInput::UpdateSkeletonComponent");
-		Hook<vr::EVRInputError (*)(vr::IVRDriverInput*, vr::PropertyContainerHandle_t, const char*, const char*, const char*,
-		                           vr::EVRSkeletalTrackingLevel, const vr::VRBoneTransform_t*, uint32_t, vr::VRInputComponentHandle_t*)>
-		    PublicCreateSkeletonHook("IVRDriverInput::CreateSkeletonComponent");
 
 		void MapCreatedSkeleton(vr::EVRInputError result, const char* pchSkeletonPath, const vr::VRInputComponentHandle_t* pHandle)
 		{
@@ -191,30 +217,49 @@ namespace spacecal::skeletal_hook {
 				else if (std::strstr(pchSkeletonPath, "/right"))
 					handedness = 1;
 				if (handedness >= 0) {
-					std::unique_lock<std::shared_mutex> hlk(g_handednessMutex);
-					std::lock_guard<std::mutex> slk(g_handStateMutex);
-
 					size_t evicted = 0;
-					for (auto it = g_handleToHandedness.begin(); it != g_handleToHandedness.end();) {
-						if (it->second == handedness && it->first != *pHandle) {
-							it = g_handleToHandedness.erase(it);
-							++evicted;
-						}
-						else {
-							++it;
-						}
-					}
+					size_t mapSize = 0;
+					{
+						std::unique_lock<std::shared_mutex> hlk(g_handednessMutex);
+						std::lock_guard<std::mutex> slk(g_handStateMutex);
 
-					g_handleToHandedness[*pHandle] = handedness;
-					for (int range = 0; range < math::kMotionRangeCount; ++range) {
-						g_handState[handedness].frame[range].initialized = false;
+						for (auto it = g_handleToHandedness.begin(); it != g_handleToHandedness.end();) {
+							if (it->second == handedness && it->first != *pHandle) {
+								it = g_handleToHandedness.erase(it);
+								++evicted;
+							}
+							else {
+								++it;
+							}
+						}
+
+						g_handleToHandedness[*pHandle] = handedness;
+						for (int range = 0; range < math::kMotionRangeCount; ++range) {
+							g_handState[handedness].frame[range].initialized = false;
+						}
+						g_verboseCallsRemaining[handedness].store(kVerboseFirstCalls);
+						mapSize = g_handleToHandedness.size();
 					}
-					g_verboseCallsRemaining[handedness].store(kVerboseFirstCalls);
 					LOG("[skeletal] CreateSkeleton MAPPED handle=%llu -> %s (path=%s evicted=%zu map_size_now=%zu)",
-					    (unsigned long long)*pHandle, handedness == 0 ? "left" : "right", pchSkeletonPath, evicted,
-					    g_handleToHandedness.size());
+					    (unsigned long long)*pHandle, handedness == 0 ? "left" : "right", pchSkeletonPath, evicted, mapSize);
 				}
 			}
+		}
+
+		void ResetHandsAfterDisable()
+		{
+			{
+				std::lock_guard<std::mutex> lk(g_handStateMutex);
+				for (int h = 0; h < 2; ++h) {
+					for (int range = 0; range < math::kMotionRangeCount; ++range) {
+						g_handState[h].frame[range].initialized = false;
+					}
+				}
+			}
+			for (int h = 0; h < 2; ++h) {
+				g_lastAnySmoothing[h].store(false, std::memory_order_relaxed);
+			}
+			LOG("%s", "[skeletal] smoothing disabled on every finger; hand state reset, passing fingers through");
 		}
 
 		vr::EVRInputError DetourPublicCreateSkeletonComponent(vr::IVRDriverInput* _this, vr::PropertyContainerHandle_t ulContainer,
@@ -250,7 +295,28 @@ namespace spacecal::skeletal_hook {
 				}
 				return PublicUpdateSkeletonHook.Original()(_this, ulComponent, eMotionRange, pTransforms, unTransformCount);
 			}
-			auto cfg = g_driver->GetFingerSmoothingConfig();
+			const auto cfg = g_driver->GetFingerSmoothingConfig();
+
+			bool globalSmoothing = false;
+			for (int f = 0; f < math::kFingersPerHand * 2 && !globalSmoothing; ++f) {
+				const uint8_t s = cfg.perFinger[f] != 0 ? cfg.perFinger[f] : cfg.strength;
+				globalSmoothing = s != 0 && ((cfg.fingerMask >> f) & 1u) != 0;
+			}
+			if (!globalSmoothing) {
+				if (g_lastGlobalSmoothing.exchange(false, std::memory_order_relaxed)) {
+					ResetHandsAfterDisable();
+				}
+				const bool fullPath = g_disabledFullPathBudget.load(std::memory_order_relaxed) > 0 &&
+				                      g_disabledFullPathBudget.fetch_sub(1, std::memory_order_relaxed) > 0;
+				if (!fullPath) {
+					g_disabledPassthroughCalls.fetch_add(1, std::memory_order_relaxed);
+					return PublicUpdateSkeletonHook.Original()(_this, ulComponent, eMotionRange, pTransforms, unTransformCount);
+				}
+			}
+			else if (!g_lastGlobalSmoothing.load(std::memory_order_relaxed)) {
+				g_lastGlobalSmoothing.store(true, std::memory_order_relaxed);
+				g_disabledFullPathBudget.store(kDisabledFullPathCalls, std::memory_order_relaxed);
+			}
 
 			int handedness = -1;
 			{
@@ -275,13 +341,17 @@ namespace spacecal::skeletal_hook {
 			g_stats[handedness].totalCalls.fetch_add(1, std::memory_order_relaxed);
 
 			bool expected = false;
-			if (g_stats[handedness].firstCallLogged.compare_exchange_strong(expected, true)) {
+			if (!g_stats[handedness].firstCallLogged.load(std::memory_order_relaxed) &&
+			    g_stats[handedness].firstCallLogged.compare_exchange_strong(expected, true)) {
 				LOG("[skeletal] first UpdateSkeleton on %s hand: handle=%llu count=%u motionRange=%d cfg{strength=%u mask=0x%04x}",
 				    handedness == 0 ? "left" : "right", (unsigned long long)ulComponent, unTransformCount, (int)eMotionRange,
 				    (unsigned)cfg.strength, (unsigned)cfg.fingerMask);
 			}
 
-			int verboseRem = g_verboseCallsRemaining[handedness].fetch_sub(1, std::memory_order_relaxed);
+			int verboseRem = 0;
+			if (g_verboseCallsRemaining[handedness].load(std::memory_order_relaxed) > 0) {
+				verboseRem = g_verboseCallsRemaining[handedness].fetch_sub(1, std::memory_order_relaxed);
+			}
 			if (verboseRem > 0) {
 				const auto& bone1 = pTransforms[1];
 				LOG("[skeletal] verbose %s call %d/%d: handle=%llu motion=%d bone1.pos=(%.4f,%.4f,%.4f)", handedness == 0 ? "L" : "R",
@@ -312,16 +382,12 @@ namespace spacecal::skeletal_hook {
 
 			vr::VRBoneTransform_t smoothed[math::kFingerBoneCount];
 
+			bool initializedAtEnable = false;
 			{
 				std::lock_guard<std::mutex> lk(g_handStateMutex);
 				HandState& state = g_handState[handedness];
 				const int rangeIdx = math::MotionRangeIndex((int)eMotionRange);
-
-				if (!prevAnySmoothing) {
-					LOG("[skeletal] enable transition on %s hand: alpha=[%.3f %.3f %.3f %.3f %.3f] init=%d",
-					    handedness == 0 ? "left" : "right", alphaPerFinger[0], alphaPerFinger[1], alphaPerFinger[2], alphaPerFinger[3],
-					    alphaPerFinger[4], (int)state.frame[rangeIdx].initialized);
-				}
+				initializedAtEnable = state.frame[rangeIdx].initialized;
 
 				const auto frameResult = math::SmoothFingerFrame(state.frame[rangeIdx], pTransforms, unTransformCount, handBase,
 				                                                 cfg.fingerMask, alphaPerFinger, smoothed);
@@ -333,6 +399,12 @@ namespace spacecal::skeletal_hook {
 					state.windowMinQuatDot = frameResult.minQuatDot;
 					state.windowMinQuatDotBone = frameResult.minQuatDotBone;
 				}
+			}
+
+			if (!prevAnySmoothing) {
+				LOG("[skeletal] enable transition on %s hand: alpha=[%.3f %.3f %.3f %.3f %.3f] init=%d", handedness == 0 ? "left" : "right",
+				    alphaPerFinger[0], alphaPerFinger[1], alphaPerFinger[2], alphaPerFinger[3], alphaPerFinger[4],
+				    (int)initializedAtEnable);
 			}
 
 			g_stats[handedness].smoothedCalls.fetch_add(1, std::memory_order_relaxed);
@@ -365,7 +437,8 @@ namespace spacecal::skeletal_hook {
 	void Init(ServerTrackedDeviceProvider* driver)
 	{
 		g_driver = driver;
-		QueryPerformanceFrequency(&g_qpcFreq);
+		g_lastGlobalSmoothing.store(false, std::memory_order_relaxed);
+		g_disabledFullPathBudget.store(kDisabledFullPathCalls, std::memory_order_relaxed);
 		{
 			LARGE_INTEGER initNow;
 			QueryPerformanceCounter(&initNow);
@@ -387,6 +460,8 @@ namespace spacecal::skeletal_hook {
 				g_lastAnySmoothing[h].store(false, std::memory_order_relaxed);
 			}
 		}
+		g_lastGlobalSmoothing.store(false, std::memory_order_relaxed);
+		g_disabledFullPathBudget.store(kDisabledFullPathCalls, std::memory_order_relaxed);
 		LOG("[skeletal] Shutdown: subsystem disarmed");
 	}
 
@@ -409,22 +484,28 @@ namespace spacecal::skeletal_hook {
 	{
 		if (!iface) return;
 
-		std::lock_guard<std::mutex> lock(hook_gate::InstallMutex());
-		if (!hook_gate::IsOpen()) return;
+		{
+			std::lock_guard<std::mutex> lock(hook_gate::InstallMutex());
+			if (!hook_gate::IsOpen()) return;
 
-		bool createAlready = IHook::Exists(PublicCreateSkeletonHook.name);
-		bool updateAlready = IHook::Exists(PublicUpdateSkeletonHook.name);
-		if (createAlready && updateAlready) return;
+			bool createAlready = IHook::Exists(PublicCreateSkeletonHook.name);
+			bool updateAlready = IHook::Exists(PublicUpdateSkeletonHook.name);
+			if (createAlready && updateAlready) return;
 
-		if (!IsDriverInputVTableSane(iface, "skeletal")) return;
+			if (iface == g_rejectedIface) return;
+			if (!IsDriverInputVTableSane(iface, "skeletal")) {
+				g_rejectedIface = iface;
+				return;
+			}
 
-		if (!createAlready) {
-			PublicCreateSkeletonHook.CreateHookInObjectVTable(iface, 5, &DetourPublicCreateSkeletonComponent);
-			IHook::Register(&PublicCreateSkeletonHook);
-		}
-		if (!updateAlready) {
-			PublicUpdateSkeletonHook.CreateHookInObjectVTable(iface, 6, &DetourPublicUpdateSkeletonComponent);
-			IHook::Register(&PublicUpdateSkeletonHook);
+			if (!createAlready) {
+				PublicCreateSkeletonHook.CreateHookInObjectVTable(iface, 5, &DetourPublicCreateSkeletonComponent);
+				IHook::Register(&PublicCreateSkeletonHook);
+			}
+			if (!updateAlready) {
+				PublicUpdateSkeletonHook.CreateHookInObjectVTable(iface, 6, &DetourPublicUpdateSkeletonComponent);
+				IHook::Register(&PublicUpdateSkeletonHook);
+			}
 		}
 
 		LOG("[skeletal] installed PUBLIC IVRDriverInput hooks: vtable[5]=Create, vtable[6]=Update");

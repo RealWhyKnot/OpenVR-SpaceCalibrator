@@ -185,13 +185,26 @@ namespace spacecal::basestations {
 		}
 	}
 
+	static std::string PowerLabel(const Station& station)
+	{
+		return (station.kind == StationKind::V2 ? "power:" : "power_v1:") + station.serial;
+	}
+
+	static double SteadyNowSec()
+	{
+		return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	}
+
 	void BaseStationsController::TickIntents()
 	{
+		const double nowSec = SteadyNowSec();
 		for (const Station& station : stations_) {
 			auto it = intents_.find(station.serial);
 			if (it == intents_.end()) continue;
 			const bool observable = station.kind == StationKind::V2 && station.seenByBle;
-			if (TickIntent(it->second, station.powerState, observable) == IntentAction::SendCommand) {
+			const auto flying = inFlight_.find(PowerLabel(station));
+			const bool writeInFlight = flying != inFlight_.end() && flying->second > 0;
+			if (TickIntent(it->second, station.powerState, observable, nowSec, writeInFlight) == IntentAction::SendCommand) {
 				SendPowerWrite(station, it->second.target);
 			}
 		}
@@ -200,7 +213,7 @@ namespace spacecal::basestations {
 	void BaseStationsController::RequestPower(const Station& station, PowerCommand command)
 	{
 		if (!station.seenByBle || !client_) return;
-		BeginIntent(intents_[station.serial], command, kCommandRetries);
+		BeginIntent(intents_[station.serial], command, kCommandRetries, SteadyNowSec());
 		SendPowerWrite(station, command);
 	}
 
@@ -266,6 +279,7 @@ namespace spacecal::basestations {
 	void BaseStationsController::Enqueue(BleWriteRequest request)
 	{
 		++pendingWrites_;
+		++inFlight_[request.label];
 		client_->EnqueueWrite(std::move(request));
 	}
 
@@ -273,6 +287,8 @@ namespace spacecal::basestations {
 	{
 		for (const BleWriteResult& result : client_->DrainWriteResults()) {
 			--pendingWrites_;
+			const auto flying = inFlight_.find(result.label);
+			if (flying != inFlight_.end() && --flying->second <= 0) inFlight_.erase(flying);
 			if (!result.ok) {
 				fprintf(stderr, "basestations: command '%s' failed after retries\n", result.label.c_str());
 			}

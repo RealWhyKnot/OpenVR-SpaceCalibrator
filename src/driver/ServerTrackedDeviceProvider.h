@@ -14,6 +14,21 @@
 #include <openvr_driver.h>
 
 #include <atomic>
+#include <cstdint>
+
+namespace spacecal {
+
+	template <class T> bool ReadSeqlockConsistent(const Seqlock<T>& lock, T& out)
+	{
+		uint32_t seen = UINT32_MAX;
+		for (int attempt = 0; attempt < 1024; ++attempt) {
+			if (lock.ReadIfChanged(out, seen)) return true;
+			YieldProcessor();
+		}
+		return false;
+	}
+
+}
 
 
 class ServerTrackedDeviceProvider : public vr::IServerTrackedDeviceProvider
@@ -57,9 +72,9 @@ public:
 
 	protocol::FingerSmoothingConfig GetFingerSmoothingConfig() const
 	{
-		const uint64_t header = fingerCfgHeaderPacked.load(std::memory_order_acquire);
-		const uint64_t low = fingerCfgLowPacked.load(std::memory_order_acquire);
-		return spacecal::skeletal::UnpackFingerSmoothing(header, low);
+		protocol::FingerSmoothingConfig config{};
+		spacecal::ReadSeqlockConsistent(fingerCfgLock, config);
+		return config;
 	}
 
 private:
@@ -83,6 +98,15 @@ private:
 		double scale = 1.0;
 		uint32_t snapTranslationGen = 0;
 		uint32_t snapRotationGen = 0;
+	};
+
+	struct SmoothingStatsSnapshot
+	{
+		bool filterInitialized = false;
+		uint8_t lastResult = 0;
+		uint32_t reseeds = 0;
+		double rawPosJitter2 = 0.0;
+		double smoothPosJitter2 = 0.0;
 	};
 
 	struct DriverSettings
@@ -116,6 +140,7 @@ private:
 		uint32_t settingsSeen = 0;
 		uint32_t snapTranslationGen = 0;
 		uint32_t snapRotationGen = 0;
+		SmoothingStatsSnapshot publishedStats;
 		DesiredTransform desired;
 		DriverSettings settings;
 	};
@@ -130,11 +155,12 @@ private:
 	DriverSettings ipcSettings;
 	spacecal::Seqlock<DriverSettings> settingsLock;
 
-	mutable std::atomic<uint64_t> fingerCfgHeaderPacked{0};
-	mutable std::atomic<uint64_t> fingerCfgLowPacked{0};
+	spacecal::Seqlock<SmoothingStatsSnapshot> statsLocks[vr::k_unMaxTrackedDeviceCount];
+	spacecal::Seqlock<protocol::FingerSmoothingConfig> fingerCfgLock;
 
 	void SyncDeviceState(uint32_t openVRID, DeviceTransform& device);
 	void ApplySmoothing(DeviceTransform& device, vr::DriverPose_t& devicePose);
+	void PublishSmoothingStats(uint32_t openVRID, DeviceTransform& device);
 
 	DeltaSize GetTransformDeltaSize(const protocol::AlignmentSpeedParams& params, DeltaSize prior_delta,
 	                                const IsoTransform& deviceWorldPose, const IsoTransform& src, const IsoTransform& target) const;

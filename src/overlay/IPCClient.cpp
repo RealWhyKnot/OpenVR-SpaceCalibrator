@@ -12,6 +12,9 @@ std::string WStringToString(const std::wstring& wstr)
 	return str_to;
 }
 
+static constexpr DWORD kPipeIoTimeoutMs = 400;
+static constexpr DWORD kPipeWaitTimeoutMs = 150;
+
 static std::string LastErrorString(DWORD lastError)
 {
 	LPWSTR buffer = nullptr;
@@ -40,8 +43,8 @@ void IPCClient::Connect()
 	lastOutcome = spacecal::HandshakeOutcome::Unavailable;
 	loadedBuildId.clear();
 
-	WaitNamedPipe(pipeName, 1000);
-	pipe = CreateFile(pipeName, GENERIC_READ | GENERIC_WRITE, 0, 0, OPEN_EXISTING, 0, 0);
+	WaitNamedPipe(pipeName, kPipeWaitTimeoutMs);
+	pipe = CreateFile(pipeName, GENERIC_READ | GENERIC_WRITE, 0, 0, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, 0);
 
 	if (pipe == INVALID_HANDLE_VALUE) {
 		throw std::runtime_error("Space Calibrator driver unavailable. Make sure SteamVR is running, and the Space Calibrator addon is "
@@ -96,13 +99,44 @@ protocol::Response IPCClient::SendBlocking(const protocol::Request& request)
 	return Receive();
 }
 
+static DWORD RunPipeIo(HANDLE pipe, const void* writeBuffer, void* readBuffer, DWORD size, DWORD& transferred, bool& timedOut)
+{
+	transferred = 0;
+	timedOut = false;
+	OVERLAPPED overlapped = {};
+	overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	if (!overlapped.hEvent) return GetLastError();
+
+	BOOL ok =
+	    writeBuffer ? WriteFile(pipe, writeBuffer, size, nullptr, &overlapped) : ReadFile(pipe, readBuffer, size, nullptr, &overlapped);
+	DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+	if (!ok && error == ERROR_IO_PENDING) {
+		if (WaitForSingleObject(overlapped.hEvent, kPipeIoTimeoutMs) != WAIT_OBJECT_0) {
+			timedOut = true;
+			CancelIoEx(pipe, &overlapped);
+			GetOverlappedResult(pipe, &overlapped, &transferred, TRUE);
+			CloseHandle(overlapped.hEvent);
+			return WAIT_TIMEOUT;
+		}
+		ok = GetOverlappedResult(pipe, &overlapped, &transferred, FALSE);
+		error = ok ? ERROR_SUCCESS : GetLastError();
+	}
+	else {
+		GetOverlappedResult(pipe, &overlapped, &transferred, FALSE);
+	}
+	CloseHandle(overlapped.hEvent);
+	return error;
+}
+
 void IPCClient::Send(const protocol::Request& request)
 {
-	DWORD bytesWritten;
-	BOOL success = WriteFile(pipe, &request, sizeof request, &bytesWritten, 0);
-	if (!success) {
-		DWORD lastError = GetLastError();
-		throw std::runtime_error("Error writing IPC request. Error " + std::to_string(lastError) + ": " + LastErrorString(lastError));
+	DWORD bytesWritten = 0;
+	bool timedOut = false;
+	DWORD error = RunPipeIo(pipe, &request, nullptr, sizeof request, bytesWritten, timedOut);
+	if (error != ERROR_SUCCESS) {
+		Disconnect();
+		if (timedOut) throw std::runtime_error("The Space Calibrator driver did not accept an IPC request in time.");
+		throw std::runtime_error("Error writing IPC request. Error " + std::to_string(error) + ": " + LastErrorString(error));
 	}
 }
 
@@ -112,11 +146,13 @@ protocol::Response IPCClient::ReceiveRaw(DWORD& bytesRead, bool& moreData)
 	bytesRead = 0;
 	moreData = false;
 
-	BOOL success = ReadFile(pipe, &response, sizeof response, &bytesRead, 0);
-	if (!success) {
-		DWORD lastError = GetLastError();
-		if (lastError != ERROR_MORE_DATA) {
-			throw std::runtime_error("Error reading IPC response. Error " + std::to_string(lastError) + ": " + LastErrorString(lastError));
+	bool timedOut = false;
+	DWORD error = RunPipeIo(pipe, nullptr, &response, sizeof response, bytesRead, timedOut);
+	if (error != ERROR_SUCCESS) {
+		if (error != ERROR_MORE_DATA) {
+			Disconnect();
+			if (timedOut) throw std::runtime_error("The Space Calibrator driver did not answer in time.");
+			throw std::runtime_error("Error reading IPC response. Error " + std::to_string(error) + ": " + LastErrorString(error));
 		}
 		moreData = true;
 	}

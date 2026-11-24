@@ -54,6 +54,7 @@ namespace spacecal::basestations {
 		bool prevVrConnected_ = false;
 		bool stationsDirty_ = true;
 		int pendingWrites_ = 0;
+		std::map<std::string, int> inFlight_;
 		std::chrono::steady_clock::time_point lastOpenVrRefresh_{};
 	};
 
