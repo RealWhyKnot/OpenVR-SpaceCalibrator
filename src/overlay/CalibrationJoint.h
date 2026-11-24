@@ -1,0 +1,370 @@
+#pragma once
+
+#include <Eigen/Dense>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <iterator>
+#include <vector>
+
+namespace jointcal {
+
+	using Mat3 = Eigen::Matrix3d;
+	using Vec3 = Eigen::Vector3d;
+	using Mat6 = Eigen::Matrix<double, 6, 6>;
+	using Vec6 = Eigen::Matrix<double, 6, 1>;
+	using Mat12 = Eigen::Matrix<double, 12, 12>;
+	using Vec12 = Eigen::Matrix<double, 12, 1>;
+	using Mat6x12 = Eigen::Matrix<double, 6, 12>;
+	using Mat3x12 = Eigen::Matrix<double, 3, 12>;
+
+	constexpr double kDeg = 3.14159265358979323846 / 180.0;
+	constexpr double kDefaultHuberK = 1.345 * 1.7320508075688772;
+
+	struct Sample
+	{
+		Mat3 R = Mat3::Identity();
+		Vec3 p = Vec3::Zero();
+		Mat3 Q = Mat3::Identity();
+		Vec3 q = Vec3::Zero();
+		double t = 0;
+	};
+
+	struct State
+	{
+		Mat3 Rc = Mat3::Identity();
+		Vec3 tc = Vec3::Zero();
+		Mat3 Rx = Mat3::Identity();
+		Vec3 x = Vec3::Zero();
+	};
+
+	inline Mat3 Hat(const Vec3& v)
+	{
+		Mat3 m = Mat3::Zero();
+		m << 0, -v.z(), v.y(), v.z(), 0, -v.x(), -v.y(), v.x(), 0;
+		return m;
+	}
+
+	inline Mat3 Exp(const Vec3& w)
+	{
+		const double th = w.norm();
+		const double a = th < 1e-8 ? 1.0 - th * th / 6.0 : std::sin(th) / th;
+		const double b = th < 1e-8 ? 0.5 - th * th / 24.0 : (1.0 - std::cos(th)) / (th * th);
+		const Mat3 K = Hat(w);
+		return Mat3::Identity() + a * K + b * K * K;
+	}
+
+	inline Vec3 Log(const Mat3& R)
+	{
+		Eigen::Quaterniond q(R);
+		if (q.w() < 0) q.coeffs() = -q.coeffs();
+		const Vec3 v = q.vec();
+		const double n = v.norm();
+		if (n < 1e-12) return 2.0 * v;
+		return v * (2.0 * std::atan2(n, q.w()) / n);
+	}
+
+	inline Mat3 ProjectSO3(const Mat3& M)
+	{
+		Eigen::JacobiSVD<Mat3> svd(M, Eigen::ComputeFullU | Eigen::ComputeFullV);
+		Mat3 D = Mat3::Identity();
+		D(2, 2) = (svd.matrixU() * svd.matrixV().transpose()).determinant() < 0 ? -1.0 : 1.0;
+		return svd.matrixU() * D * svd.matrixV().transpose();
+	}
+
+	inline bool Finite(const State& s)
+	{
+		return s.Rc.allFinite() && s.tc.allFinite() && s.Rx.allFinite() && s.x.allFinite();
+	}
+
+	inline bool Finite(const Sample& s)
+	{
+		return s.R.allFinite() && s.p.allFinite() && s.Q.allFinite() && s.q.allFinite() && std::isfinite(s.t);
+	}
+
+	inline void Residual(const Sample& s, const State& st, Vec3& er, Vec3& et)
+	{
+		er = Log(st.Rx.transpose() * s.R.transpose() * st.Rc * s.Q);
+		et = s.R.transpose() * (st.Rc * s.q + st.tc - s.p) - st.x;
+	}
+
+	inline void Retract(State& st, const Vec12& d)
+	{
+		st.Rc = Exp(d.segment<3>(0)) * st.Rc;
+		st.tc += d.segment<3>(3);
+		st.Rx = st.Rx * Exp(d.segment<3>(6));
+		st.x += d.segment<3>(9);
+	}
+
+	inline Vec12 Minus(const State& a, const State& b)
+	{
+		Vec12 d = Vec12::Zero();
+		d.segment<3>(0) = Log(a.Rc * b.Rc.transpose());
+		d.segment<3>(3) = a.tc - b.tc;
+		d.segment<3>(6) = Log(b.Rx.transpose() * a.Rx);
+		d.segment<3>(9) = a.x - b.x;
+		return d;
+	}
+
+	inline double HuberWeight(double r, double k)
+	{
+		return (k <= 0 || r <= k) ? 1.0 : k / r;
+	}
+
+	inline double HuberRho(double r, double k)
+	{
+		return (k <= 0 || r <= k) ? 0.5 * r * r : k * r - 0.5 * k * k;
+	}
+
+	struct Weights
+	{
+		double sigR = 1, sigT = 1, scaleR = 1, scaleT = 1, huberK = 0;
+	};
+
+	inline double AddSample(const Sample& s, const State& st, const Weights& w, double mult, Mat12& H, Vec12& g)
+	{
+		const Mat3 Rt = s.R.transpose();
+		const Mat3 RcQ = st.Rc * s.Q;
+		const Mat3 E = st.Rx.transpose() * Rt * RcQ;
+		const Vec3 er = Log(E);
+		const Vec3 u = st.Rc * s.q;
+		const Vec3 et = Rt * (u + st.tc - s.p) - st.x;
+		const double nr = er.norm() / w.sigR, nt = et.norm() / w.sigT;
+		const double wr = mult * w.scaleR * HuberWeight(nr, w.huberK) / (w.sigR * w.sigR);
+		const double wt = mult * w.scaleT * HuberWeight(nt, w.huberK) / (w.sigT * w.sigT);
+		Mat3x12 Jr = Mat3x12::Zero(), Jt = Mat3x12::Zero();
+		Jr.block<3, 3>(0, 0) = RcQ.transpose();
+		Jr.block<3, 3>(0, 6) = -E.transpose();
+		Jt.block<3, 3>(0, 0) = -Rt * Hat(u);
+		Jt.block<3, 3>(0, 3) = Rt;
+		Jt.block<3, 3>(0, 9) = -Mat3::Identity();
+		H.noalias() += wr * Jr.transpose() * Jr + wt * Jt.transpose() * Jt;
+		g.noalias() += wr * Jr.transpose() * er + wt * Jt.transpose() * et;
+		return mult * (w.scaleR * HuberRho(nr, w.huberK) + w.scaleT * HuberRho(nt, w.huberK));
+	}
+
+	template <typename It> double Accumulate(It first, It last, int stride, const State& st, const Weights& w, Mat12& H, Vec12& g)
+	{
+		H.setZero();
+		g.setZero();
+		double cost = 0;
+		int i = 0;
+		for (It it = first; it != last; ++it, ++i) {
+			if (i % stride) continue;
+			cost += AddSample(*it, st, w, static_cast<double>(stride), H, g);
+		}
+		return cost;
+	}
+
+	template <typename It> double Cost(It first, It last, int stride, const State& st, const Weights& w)
+	{
+		double cost = 0;
+		int i = 0;
+		Vec3 er = Vec3::Zero(), et = Vec3::Zero();
+		for (It it = first; it != last; ++it, ++i) {
+			if (i % stride) continue;
+			Residual(*it, st, er, et);
+			cost += stride * (w.scaleR * HuberRho(er.norm() / w.sigR, w.huberK) + w.scaleT * HuberRho(et.norm() / w.sigT, w.huberK));
+		}
+		return cost;
+	}
+
+	inline double Median(std::vector<double>& v)
+	{
+		if (v.empty()) return 0;
+		const std::ptrdiff_t m = static_cast<std::ptrdiff_t>(v.size() / 2);
+		std::nth_element(v.begin(), v.begin() + m, v.end());
+		const double hi = v[static_cast<std::size_t>(m)];
+		if (v.size() % 2) return hi;
+		return 0.5 * (hi + *std::max_element(v.begin(), v.begin() + m));
+	}
+
+	template <typename It> void RobustScale(It first, It last, int stride, const State& st, double& sigR, double& sigT)
+	{
+		std::vector<double> nr, nt;
+		const std::size_t count = static_cast<std::size_t>(std::distance(first, last));
+		nr.reserve(count);
+		nt.reserve(count);
+		int i = 0;
+		Vec3 er = Vec3::Zero(), et = Vec3::Zero();
+		for (It it = first; it != last; ++it, ++i) {
+			if (i % stride) continue;
+			Residual(*it, st, er, et);
+			nr.push_back(er.norm());
+			nt.push_back(et.norm());
+		}
+		sigR = std::max(Median(nr) / 1.5382, 1e-5);
+		sigT = std::max(Median(nt) / 1.5382, 1e-5);
+	}
+
+	template <typename It> void StaticInit(It first, It last, State& st)
+	{
+		Mat3 M = Mat3::Zero();
+		for (It it = first; it != last; ++it)
+			M += it->R * st.Rx * it->Q.transpose();
+		st.Rc = ProjectSO3(M);
+		const std::size_t count = static_cast<std::size_t>(std::distance(first, last));
+		std::array<std::vector<double>, 3> c;
+		for (std::vector<double>& axis : c)
+			axis.reserve(count);
+		for (It it = first; it != last; ++it) {
+			const Vec3 d = it->p + it->R * st.x - st.Rc * it->q;
+			for (std::size_t a = 0; a < 3; ++a)
+				c[a].push_back(d[static_cast<Eigen::Index>(a)]);
+		}
+		for (std::size_t a = 0; a < 3; ++a)
+			st.tc[static_cast<Eigen::Index>(a)] = Median(c[a]);
+	}
+
+	template <typename It> bool GlobalInit(It first, It last, int stride, State& st)
+	{
+		Mat3 MR = Mat3::Zero(), MQ = Mat3::Zero();
+		int n = 0, i = 0;
+		for (It it = first; it != last; ++it, ++i) {
+			if (i % stride) continue;
+			MR += it->R;
+			MQ += it->Q;
+			++n;
+		}
+		if (n < 8) return false;
+		const Mat3 Rbar = ProjectSO3(MR), Qbar = ProjectSO3(MQ);
+		Mat3 M = Mat3::Zero();
+		i = 0;
+		for (It it = first; it != last; ++it, ++i) {
+			if (i % stride) continue;
+			M += Log(it->R * Rbar.transpose()) * Log(it->Q * Qbar.transpose()).transpose();
+		}
+		Eigen::JacobiSVD<Mat3> svd(M, Eigen::ComputeFullU | Eigen::ComputeFullV);
+		if (!(svd.singularValues()(1) > 1e-12 * n)) return false;
+		Mat3 D = Mat3::Identity();
+		D(2, 2) = (svd.matrixU() * svd.matrixV().transpose()).determinant() < 0 ? -1.0 : 1.0;
+		st.Rc = svd.matrixU() * D * svd.matrixV().transpose();
+		Mat3 MX = Mat3::Zero(), SR = Mat3::Zero();
+		Vec3 sd = Vec3::Zero(), sRd = Vec3::Zero();
+		i = 0;
+		for (It it = first; it != last; ++it, ++i) {
+			if (i % stride) continue;
+			MX += it->R.transpose() * st.Rc * it->Q;
+			const Vec3 d = it->p - st.Rc * it->q;
+			SR += it->R;
+			sd += d;
+			sRd += it->R.transpose() * d;
+		}
+		st.Rx = ProjectSO3(MX);
+		Mat6 A = Mat6::Zero();
+		A.block<3, 3>(0, 0) = n * Mat3::Identity();
+		A.block<3, 3>(0, 3) = -SR;
+		A.block<3, 3>(3, 0) = -SR.transpose();
+		A.block<3, 3>(3, 3) = n * Mat3::Identity();
+		Vec6 b = Vec6::Zero();
+		b.head<3>() = sd;
+		b.tail<3>() = -sRd;
+		const Vec6 sol = A.completeOrthogonalDecomposition().solve(b);
+		st.tc = sol.head<3>();
+		st.x = sol.tail<3>();
+		return Finite(st);
+	}
+
+	struct SolveResult
+	{
+		bool ok = false;
+		bool converged = false;
+		int iterations = 0;
+		State state;
+		double sigR = 0, sigT = 0;
+		double cost = 0;
+	};
+
+	template <typename It>
+	bool Minimize(It first, It last, int stride, State& st, const Weights& w, int maxIter, int& iters, double& costOut)
+	{
+		Mat12 H = Mat12::Zero();
+		Vec12 g = Vec12::Zero();
+		double cost = Accumulate(first, last, stride, st, w, H, g);
+		double lambda = 1e-4;
+		bool converged = false;
+		for (; iters < maxIter;) {
+			++iters;
+			Mat12 Hd = H;
+			Hd.diagonal() += lambda * H.diagonal();
+			Eigen::LLT<Mat12> llt(Hd);
+			if (llt.info() != Eigen::Success || !Hd.allFinite()) {
+				lambda *= 10;
+				if (lambda > 1e8) break;
+				continue;
+			}
+			const Vec12 d = -llt.solve(g);
+			if (!d.allFinite()) break;
+			State cand = st;
+			Retract(cand, d);
+			const double c2 = Cost(first, last, stride, cand, w);
+			if (c2 <= cost) {
+				st = cand;
+				const bool stepTiny = d.segment<3>(0).norm() < 1e-8 && d.segment<3>(3).norm() < 1e-8 && d.segment<3>(6).norm() < 1e-8 &&
+				                      d.segment<3>(9).norm() < 1e-8;
+				const bool flat = cost - c2 <= 1e-12 * std::max(cost, 1e-300);
+				cost = Accumulate(first, last, stride, st, w, H, g);
+				lambda = std::max(lambda * 0.1, 1e-10);
+				if (stepTiny || flat) {
+					converged = true;
+					break;
+				}
+			}
+			else {
+				lambda *= 10;
+				if (lambda > 1e8) break;
+			}
+		}
+		costOut = cost;
+		return converged;
+	}
+
+	template <typename It> bool ValidSamples(It first, It last)
+	{
+		for (It it = first; it != last; ++it)
+			if (!Finite(*it)) return false;
+		return true;
+	}
+
+	inline bool ValidState(const State& s)
+	{
+		return Finite(s) && s.Rc.determinant() > 0 && s.Rx.determinant() > 0;
+	}
+
+	template <typename It> SolveResult JointSolve(It first, It last, int stride, const State* init, bool robust, double huberK)
+	{
+		SolveResult r;
+		if (stride < 1) return r;
+		if (!ValidSamples(first, last)) return r;
+		if (init)
+			r.state = *init;
+		else if (!GlobalInit(first, last, stride, r.state))
+			return r;
+		if (!Finite(r.state)) return r;
+		Weights w;
+		bool conv = Minimize(first, last, stride, r.state, w, 20, r.iterations, r.cost);
+		RobustScale(first, last, stride, r.state, r.sigR, r.sigT);
+		if (robust) {
+			for (int round = 0; round < 2; ++round) {
+				w.sigR = r.sigR;
+				w.sigT = r.sigT;
+				w.huberK = huberK;
+				int it = 0;
+				conv = Minimize(first, last, stride, r.state, w, 20, it, r.cost);
+				r.iterations += it;
+				RobustScale(first, last, stride, r.state, r.sigR, r.sigT);
+			}
+		}
+		r.converged = conv;
+		r.ok = conv && ValidState(r.state) && std::isfinite(r.cost) && std::isfinite(r.sigR) && std::isfinite(r.sigT);
+		return r;
+	}
+
+	inline SolveResult JointSolve(const std::vector<Sample>& samples, bool robust = true, double huberK = kDefaultHuberK)
+	{
+		return JointSolve(samples.begin(), samples.end(), 1, nullptr, robust, huberK);
+	}
+
+}

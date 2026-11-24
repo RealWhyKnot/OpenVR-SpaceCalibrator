@@ -1,5 +1,6 @@
 #include "CalibrationCalc.h"
 #include "Calibration.h"
+#include "CalibrationJoint.h"
 #include "CalibrationMath.h"
 #include "CalibrationMetrics.h"
 #include "Protocol.h"
@@ -305,8 +306,52 @@ bool CalibrationCalc::CalibrateByRelPose(Eigen::AffineCompact3d& out) const
 	return true;
 }
 
+bool CalibrationCalc::TryJointOneshot()
+{
+	if (!solveTilt || m_samples.size() < 8) return false;
+
+	std::vector<jointcal::Sample> jsamples;
+	jsamples.reserve(m_samples.size());
+	for (const Sample& sample : m_samples) {
+		if (!sample.valid) continue;
+		jointcal::Sample js;
+		js.R = sample.ref.rot;
+		js.p = sample.ref.trans;
+		js.Q = sample.target.rot;
+		js.q = sample.target.trans;
+		js.t = sample.timestamp;
+		jsamples.push_back(js);
+	}
+	if (jsamples.size() < 8) return false;
+
+	const jointcal::SolveResult res = jointcal::JointSolve(jsamples);
+	if (!res.ok) return false;
+
+	Eigen::AffineCompact3d calibration = Eigen::AffineCompact3d::Identity();
+	calibration.linear() = res.state.Rc;
+	calibration.translation() = res.state.tc;
+	if (!calibration.matrix().allFinite()) return false;
+	if (!ValidateCalibration(calibration)) return false;
+
+	const double axisVariance = ComputeAxisVariance()(1);
+	if (!std::isfinite(axisVariance)) return false;
+
+	Eigen::AffineCompact3d relative = Eigen::AffineCompact3d::Identity();
+	relative.linear() = res.state.Rx;
+	relative.translation() = res.state.x;
+
+	m_estimatedTransformation = calibration;
+	m_refToTargetPose = relative;
+	m_relativePosCalibrated = true;
+	m_axisVariance = axisVariance;
+	m_isValid = true;
+	return true;
+}
+
 bool CalibrationCalc::ComputeOneshotImpl(const bool ignoreOutliers)
 {
+	if (TryJointOneshot()) return true;
+
 	auto calibration = ComputeCalibration(ignoreOutliers);
 
 	bool valid = ValidateCalibration(calibration);

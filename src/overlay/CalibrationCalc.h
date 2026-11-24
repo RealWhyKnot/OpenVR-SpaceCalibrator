@@ -184,6 +184,7 @@ private:
 	std::deque<Sample> m_samples;
 	SolveRejection m_lastRejection = SolveRejection::None;
 
+	bool TryJointOneshot();
 	bool ComputeOneshotImpl(const bool ignoreOutliers);
 	bool ComputeIncrementalImpl(bool& lerp, double threshold, double relPoseMaxError, const bool ignoreOutliers);
 	void NoteRejection(SolveRejection reason, double value, double other);
