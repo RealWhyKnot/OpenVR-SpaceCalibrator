@@ -444,6 +444,12 @@ namespace stubs {
 	int applySmoothing = 0;
 	int smoothingQueries = 0;
 	int redraws = 0;
+	int startContinuous = 0;
+	int endContinuous = 0;
+	int startHeadLock = 0;
+	int stopHeadLock = 0;
+	int setMode = 0;
+	spacecal::HeadLockReport headLock;
 	std::vector<KnownDevice> knownDevices;
 }
 
@@ -458,8 +464,41 @@ const std::vector<KnownDevice>& GetKnownDevices()
 }
 
 void StartCalibration() {}
-void StartContinuousCalibration() {}
-void EndContinuousCalibration() {}
+void StartContinuousCalibration()
+{
+	++stubs::startContinuous;
+}
+
+void EndContinuousCalibration()
+{
+	++stubs::endContinuous;
+}
+
+void SetCalibrationMode(spacecal::CalibrationMode mode)
+{
+	++stubs::setMode;
+	CalCtx.calibrationMode = mode;
+}
+
+spacecal::CalibrationMode GetCalibrationMode()
+{
+	return CalCtx.calibrationMode;
+}
+
+void StartHeadLock()
+{
+	++stubs::startHeadLock;
+}
+
+void StopHeadLock()
+{
+	++stubs::stopHeadLock;
+}
+
+spacecal::HeadLockReport GetHeadLockReport()
+{
+	return stubs::headLock;
+}
 void LoadChaperoneBounds() {}
 void ApplyChaperoneBounds() {}
 void DebugApplyRandomOffset() {}
@@ -1595,7 +1634,7 @@ namespace {
 		CalCtx.targetID = 6;
 		CalCtx.targetStandby = {"lighthouse", fakevr::devices[6].model, fakevr::devices[6].serial};
 		MainFrame();
-		ClickItem("Continuous calibration", MainFrame);
+		ClickItem("Continuous calibration###StartContinuous", MainFrame);
 		const bool externalChangeFollowed =
 		    CalCtx.targetID == 6 && SameStandbyDevice(CalCtx.targetStandby, fakevr::devices[6]) && CalCtx.referenceID == 1;
 		std::printf("INFO device pickers: live profile kept while picking %s (%d saves), picked spaces and devices copied on Start %s, "
@@ -1790,6 +1829,126 @@ namespace {
 		PERF_CHECK(missingHidesRetry);
 		fakevr::devices[8] = fakevr::Device{};
 		InvalidateVRStateCache();
+		ResetCalibration();
+	}
+
+	std::string MainFrameText()
+	{
+		BeginFrame();
+		ImGui::LogBegin(ImGuiLogFlags_OutputBuffer, 0);
+		BuildMainWindow(true);
+		std::string text = GImGui->LogBuffer.c_str();
+		ImGui::LogFinish();
+		ImGui::Render();
+		return text;
+	}
+
+	bool PageShows(const char* text)
+	{
+		MainFrame();
+		return MainFrameText().find(text) != std::string::npos;
+	}
+
+	ImGuiID ItemId(const char* label)
+	{
+		GImGui->TestEngineHookItems = true;
+		MainFrame();
+		const items::Item* found = items::Find(label);
+		GImGui->TestEngineHookItems = false;
+		return found ? found->id : 0;
+	}
+
+	void TestCalibrationModeSelector()
+	{
+		Connect();
+		ResetCalibration();
+		ui::SetPage(ui::Page::Calibration);
+		stubs::startContinuous = stubs::endContinuous = stubs::startHeadLock = stubs::stopHeadLock = stubs::setMode = 0;
+		stubs::headLock = spacecal::HeadLockReport();
+		stubs::headLock.mode = spacecal::CalibrationMode::HeadLock;
+		stubs::headLock.stage = spacecal::HeadLockStage::LearningMount;
+		stubs::headLock.stageSeconds = 5.0;
+		stubs::headLock.driverStatusValid = true;
+		const char* learning = "Learning how the tracker sits on your headset. Look around.";
+		for (int i = 0; i < 3; ++i)
+			MainFrame();
+
+		const char* startContinuous = "Continuous calibration###StartContinuous";
+		const char* startHeadLock = "Start Head-Lock###StartContinuous";
+		const char* cancelContinuous = "Cancel continuous calibration###StopContinuous";
+		const char* stopHeadLock = "Stop Head-Lock###StopContinuous";
+
+		const bool defaultContinuous = GetCalibrationMode() == spacecal::CalibrationMode::Continuous;
+		const bool selectorShown = PageShows("Calibration mode");
+		const ImGuiID startId = ItemId(startContinuous);
+		const bool continuousStartLabel = startId != 0 && ItemId(startHeadLock) == 0;
+		ClickItem(startContinuous, MainFrame);
+		const bool continuousStart = stubs::startContinuous == 1 && stubs::startHeadLock == 0;
+
+		ClickItem("Head-Lock", MainFrame);
+		const bool picked = stubs::setMode == 1 && GetCalibrationMode() == spacecal::CalibrationMode::HeadLock;
+		const bool idleHidden = !PageShows(learning);
+		const bool headLockStartLabel = ItemId(startHeadLock) == startId && ItemId(startContinuous) == 0 && PageShows("Start Head-Lock");
+		ClickItem(startHeadLock, MainFrame);
+		const bool headLockStart = stubs::startHeadLock == 1 && stubs::startContinuous == 1;
+
+		CalCtx.state = CalibrationState::Continuous;
+		const bool runningShown = PageShows(learning);
+		const bool selectorWhileRunning = PageShows("Calibration mode");
+		const ImGuiID stopId = ItemId(stopHeadLock);
+		const bool headLockStopLabel = stopId != 0 && ItemId(cancelContinuous) == 0 && PageShows("Stop Head-Lock");
+		stubs::headLock.stage = spacecal::HeadLockStage::RelockHold;
+		stubs::headLock.relockWaitSeconds = 239.2;
+		const bool countdown = PageShows("The mount moved. Using Continuous, locking again in 240 s.");
+		CalCtx.state = CalibrationState::ContinuousStandby;
+		const bool standbyShown = PageShows("locking again in 240 s.");
+		CalCtx.state = CalibrationState::Continuous;
+		ClickItem(stopHeadLock, MainFrame);
+		const bool headLockStop = stubs::stopHeadLock == 1 && stubs::endContinuous == 0;
+
+		ClickItem("Continuous", MainFrame);
+		const bool switchedWhileRunning = stubs::setMode == 2 && GetCalibrationMode() == spacecal::CalibrationMode::Continuous;
+		const bool continuousStopLabel = ItemId(cancelContinuous) == stopId && ItemId(stopHeadLock) == 0;
+		stubs::headLock.mode = spacecal::CalibrationMode::Continuous;
+		stubs::headLock.phase = spacecal::HeadLockPhase::Handback;
+		stubs::headLock.stage = spacecal::HeadLockStage::Handback;
+		const bool handbackShown = PageShows("Switching back to Continuous.");
+		stubs::headLock.phase = spacecal::HeadLockPhase::Off;
+		stubs::headLock.stage = spacecal::HeadLockStage::Off;
+		const bool continuousHidden = !PageShows("Switching back to Continuous.") && !PageShows("locking again in");
+		ClickItem(cancelContinuous, MainFrame);
+		const bool continuousStop = stubs::endContinuous == 1 && stubs::stopHeadLock == 1;
+
+		std::printf("INFO calibration mode: default Continuous %s, selector shown idle %s and running %s, Continuous starts continuous %s, "
+		            "Head-Lock picked %s, Head-Lock starts head-lock %s, Cancel stops head-lock %s, switch while running %s, "
+		            "Cancel stops continuous %s, status hidden idle %s, shown running %s and in standby %s, countdown %s, "
+		            "handback shown in Continuous %s, hidden once off %s, labels follow mode with stable ids %s %s %s %s\n",
+		            defaultContinuous ? "yes" : "NO", selectorShown ? "yes" : "NO", selectorWhileRunning ? "yes" : "NO",
+		            continuousStart ? "yes" : "NO", picked ? "yes" : "NO", headLockStart ? "yes" : "NO", headLockStop ? "yes" : "NO",
+		            switchedWhileRunning ? "yes" : "NO", continuousStop ? "yes" : "NO", idleHidden ? "yes" : "NO",
+		            runningShown ? "yes" : "NO", standbyShown ? "yes" : "NO", countdown ? "yes" : "NO", handbackShown ? "yes" : "NO",
+		            continuousHidden ? "yes" : "NO", continuousStartLabel ? "yes" : "NO", headLockStartLabel ? "yes" : "NO",
+		            headLockStopLabel ? "yes" : "NO", continuousStopLabel ? "yes" : "NO");
+		PERF_CHECK(defaultContinuous);
+		PERF_CHECK(selectorShown);
+		PERF_CHECK(selectorWhileRunning);
+		PERF_CHECK(continuousStart);
+		PERF_CHECK(picked);
+		PERF_CHECK(headLockStart);
+		PERF_CHECK(headLockStop);
+		PERF_CHECK(switchedWhileRunning);
+		PERF_CHECK(continuousStop);
+		PERF_CHECK(idleHidden);
+		PERF_CHECK(runningShown);
+		PERF_CHECK(standbyShown);
+		PERF_CHECK(countdown);
+		PERF_CHECK(handbackShown);
+		PERF_CHECK(continuousHidden);
+		PERF_CHECK(continuousStartLabel);
+		PERF_CHECK(headLockStartLabel);
+		PERF_CHECK(headLockStopLabel);
+		PERF_CHECK(continuousStopLabel);
+		stubs::headLock = spacecal::HeadLockReport();
 		ResetCalibration();
 	}
 
@@ -2288,6 +2447,7 @@ int main()
 	TestIdentifyPulses();
 	TestCancelRestoresSelection();
 	TestCloseAfterFailureRestoresSelection();
+	TestCalibrationModeSelector();
 	TestSuccessKeepsSelection();
 	TestChaperoneCopyKeepsSavedBounds();
 	TestUpdatePromptWaitsForOtherPopups();

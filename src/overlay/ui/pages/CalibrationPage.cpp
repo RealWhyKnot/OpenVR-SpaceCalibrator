@@ -5,6 +5,7 @@
 #include "Calibration.h"
 #include "CalibrationMetrics.h"
 #include "Configuration.h"
+#include "HeadLockStatus.h"
 #include "VRSession.h"
 
 #include <imgui/imgui.h>
@@ -100,6 +101,40 @@ static void DeviceStatusCell(bool found, bool tracking)
 	ImGui::Text("Status: %s", status);
 }
 
+static void DrawCalibrationModeRow()
+{
+	const spacecal::CalibrationMode mode = GetCalibrationMode();
+
+	ImGui::Columns(4, nullptr, false);
+	ImGui::AlignTextToFramePadding();
+	ImGui::Text("Calibration mode");
+
+	ImGui::NextColumn();
+	if (ImGui::RadioButton("Continuous", mode == spacecal::CalibrationMode::Continuous))
+		SetCalibrationMode(spacecal::CalibrationMode::Continuous);
+
+	ImGui::NextColumn();
+	if (ImGui::RadioButton("Head-Lock", mode == spacecal::CalibrationMode::HeadLock))
+		SetCalibrationMode(spacecal::CalibrationMode::HeadLock);
+	ui::Tooltip("Head-Lock keeps your headset pinned to its tracker once the mount is learned.");
+
+	ImGui::Columns(1);
+}
+
+static bool HeadLockSelected()
+{
+	return GetCalibrationMode() == spacecal::CalibrationMode::HeadLock;
+}
+
+static void DrawHeadLockStatus()
+{
+	const bool running = CalCtx.state == CalibrationState::Continuous || CalCtx.state == CalibrationState::ContinuousStandby;
+	const spacecal::HeadLockStatusLine line = spacecal::HeadLockStatusFor(GetHeadLockReport(), running);
+	if (line.text.empty()) return;
+	ui::Note("headlock_status", line.tone == spacecal::HeadLockStatusTone::Ok ? ui::NoteTone::Ok : ui::NoteTone::Pending,
+	         line.text.c_str());
+}
+
 void CCal_BasicInfo()
 {
 	if (ImGui::BeginTable("DeviceInfo", 2, ImGuiTableFlags_PadOuterX | ImGuiTableFlags_BordersInnerV)) {
@@ -131,8 +166,12 @@ void CCal_BasicInfo()
 	if (ImGui::BeginTable("##CCal_Cancel", Metrics::enableLogs ? 3 : 1, 0, ImVec2(width * scale, ImGui::GetTextLineHeight() * 2))) {
 		ImGui::TableNextRow();
 		ImGui::TableSetColumnIndex(0);
-		if (ImGui::Button("Cancel continuous calibration", ImVec2(-FLT_MIN, 0.0f))) {
-			EndContinuousCalibration();
+		const char* cancelLabel = HeadLockSelected() ? "Stop Head-Lock###StopContinuous" : "Cancel continuous calibration###StopContinuous";
+		if (ImGui::Button(cancelLabel, ImVec2(-FLT_MIN, 0.0f))) {
+			if (HeadLockSelected())
+				StopHeadLock();
+			else
+				EndContinuousCalibration();
 		}
 
 		if (Metrics::enableLogs) {
@@ -149,6 +188,9 @@ void CCal_BasicInfo()
 
 		ImGui::EndTable();
 	}
+
+	DrawCalibrationModeRow();
+	DrawHeadLockStatus();
 
 	ImGui::Checkbox("Hide tracker", &CalCtx.quashTargetInContinuous);
 	ui::Tooltip("Moves the target tracker far above the play area during continuous calibration, so games don't see it.");
@@ -318,9 +360,13 @@ void BuildMenu(bool runningInOverlay)
 		}
 
 		ImGui::SameLine();
-		if (ImGui::Button("Continuous calibration", ImVec2(mainWidth, ImGui::GetTextLineHeight() * 2))) {
+		const char* startLabel = HeadLockSelected() ? "Start Head-Lock###StartContinuous" : "Continuous calibration###StartContinuous";
+		if (ImGui::Button(startLabel, ImVec2(mainWidth, ImGui::GetTextLineHeight() * 2))) {
 			CommitDeviceSelection();
-			StartContinuousCalibration();
+			if (HeadLockSelected())
+				StartHeadLock();
+			else
+				StartContinuousCalibration();
 		}
 
 		if (CalCtx.validProfile) {
@@ -371,6 +417,8 @@ void BuildMenu(bool runningInOverlay)
 		}
 
 		ImGui::Text("");
+		DrawCalibrationModeRow();
+
 		auto speed = CalCtx.calibrationSpeed;
 
 		ImGui::Columns(4, nullptr, false);
