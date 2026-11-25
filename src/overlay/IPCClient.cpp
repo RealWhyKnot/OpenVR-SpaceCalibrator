@@ -72,7 +72,7 @@ void IPCClient::Connect()
 		std::string detail = wholeResponse ? "it speaks protocol " + std::to_string(response.protocol.version)
 		                                   : "it answered with " + std::to_string(bytesRead) + (moreData ? "+" : "") + " bytes where " +
 		                                         std::to_string(sizeof response) + " were expected";
-		throw std::runtime_error("A different version of the Space Calibrator driver is answering SteamVR. This build speaks protocol " +
+		throw std::runtime_error("SteamVR is running a different Space Calibrator driver version. This app uses protocol " +
 		                         std::to_string(protocol::Version) + " and " + detail + ".");
 	}
 	lastOutcome = spacecal::HandshakeOutcome::Ok;

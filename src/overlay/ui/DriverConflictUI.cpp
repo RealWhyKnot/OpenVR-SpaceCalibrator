@@ -50,8 +50,8 @@ namespace {
 			const spacecal::RivalDriver& rival = ctx.report.rivals[i];
 			DisabledWrapped(rival.path);
 			if (rival.kind == spacecal::RivalKind::RuntimeFolder) {
-				ui::TextWrapped("SteamVR loads that one because of where it sits, so it can't be unregistered. Remove or rename the "
-				                "folder, or use the removal panel on the Settings page to delete it.");
+				ui::TextWrapped("SteamVR loads this one from its folder, so it can't be unregistered. Remove or rename the folder, or "
+				                "delete it from Settings.");
 				ImGui::PushID(static_cast<int>(i));
 				if (ImGui::Button("Open folder")) {
 					OpenInExplorer(rival.path);
@@ -103,8 +103,8 @@ void DrawDriverConflictPanel()
 	ImGui::PopStyleColor();
 
 	if (blocking && ctx.report.ownDriverStale) {
-		ui::TextWrapped("SteamVR is running this install's own driver, but it's from a different build than this app. Close SteamVR "
-		                "and reinstall Space Calibrator. If you built it from source, run install.ps1 again instead.");
+		ui::TextWrapped("SteamVR's driver is from a different build than this app. Close SteamVR and reinstall, or rerun install.ps1 "
+		                "if you built from source.");
 		const std::string dll = ctx.OwnDriverDllPath();
 		if (!dll.empty()) {
 			const std::string stamp = ctx.OwnDriverDllStamp();
@@ -118,13 +118,13 @@ void DrawDriverConflictPanel()
 		ui::TextWrapped("A different Space Calibrator driver is registered with SteamVR and answered first, so calibration can't run.");
 		DrawRivals(ctx);
 		if (!ctx.report.ownRegistered) {
-			ui::TextWrapped("This copy isn't registered with SteamVR either. Once the other driver is gone, reinstall Space "
-			                "Calibrator. If you built it from source, run install.ps1 instead.");
+			ui::TextWrapped("This copy isn't registered either. After the other driver is gone, reinstall, or run install.ps1 if you "
+			                "built from source.");
 		}
 	}
 	else {
-		ui::TextWrapped("A second Space Calibrator driver is registered with SteamVR. Calibration works right now, but either driver "
-		                "can answer on any reconnect, and the wrong one breaks it.");
+		ui::TextWrapped("A second Space Calibrator driver is registered with SteamVR. It works now, but if the other driver answers "
+		                "after a reconnect, calibration breaks.");
 		DrawRivals(ctx);
 	}
 

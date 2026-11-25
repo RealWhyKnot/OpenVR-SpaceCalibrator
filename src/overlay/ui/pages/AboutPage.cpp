@@ -10,8 +10,7 @@ void DrawAboutPage()
 	ui::TextHeading("Space Calibrator");
 	ImGui::Text("Version v" SPACECAL_VERSION_STRING " (" SPACECAL_CHANNEL ")");
 	ImGui::Spacing();
-	ui::TextWrapped("Aligns multiple VR tracking systems so mixed hardware works together in one play space, with "
-	                "continuous drift correction and tracker smoothing.");
+	ui::TextWrapped("Lines up mixed VR tracking systems in one play space, with drift correction and tracker smoothing.");
 	ImGui::Spacing();
 	ImGui::Separator();
 	ImGui::Spacing();

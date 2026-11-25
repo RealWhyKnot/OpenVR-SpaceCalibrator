@@ -21,7 +21,7 @@ static std::string UpdateFailureNote(const std::string& error)
 	const std::string helper = "could not start the update helper: ";
 	if (error.rfind(helper, 0) == 0) {
 		return "The update installer couldn't start (error " + error.substr(helper.size()) +
-		       "). Press Check now to try again, or get the setup from the GitHub releases page.";
+		       "). Press Check now to retry, or download it from GitHub releases.";
 	}
 	const std::string write = "could not write ";
 	if (error.rfind(write, 0) == 0) {

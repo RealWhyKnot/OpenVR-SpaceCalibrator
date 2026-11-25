@@ -56,9 +56,9 @@ void DrawSmoothingPanel(ImVec2 panel_size)
 	int strength = CalCtx.smoothingParams.strength;
 	ImGui::SliderInt("Smoothing", &strength, 0, 100, strength > 0 ? "%d%%" : "off", ImGuiSliderFlags_AlwaysClamp);
 	bool changed = ImGui::IsItemDeactivatedAfterEdit();
-	SmoothingTooltip("Steadies every tracker in the calibrated target space, in place. No extra devices are created.\n"
-	                 "0 turns it off. Higher is calmer when the tracker is still; fast movement stays responsive at any setting.\n"
-	                 "Takes effect immediately and is saved with the profile.");
+	ui::Tooltip("Steadies trackers in the calibrated space. 0 is off. Higher is calmer at rest; fast movement stays responsive. "
+	            "Applies now and saves with the profile.",
+	            ImGuiHoveredFlags_AllowWhenDisabled);
 	CalCtx.smoothingParams.strength = (uint8_t)strength;
 
 	changed |= ImGui::Checkbox("Also smooth controllers", &CalCtx.smoothControllers);

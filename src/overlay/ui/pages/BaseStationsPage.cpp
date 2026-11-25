@@ -245,8 +245,8 @@ namespace {
 
 		if (automation.powerManagement && SteamVrNativePowerManagementLooksActive()) {
 			ui::Note("power_conflict", ui::NoteTone::Pending,
-			         "SteamVR is also managing station power, so the two can fight. Turn off Enable power automation here, or turn "
-			         "off base station power management in SteamVR settings.");
+			         "SteamVR also manages station power. Turn off Enable power automation here, or base station power management in "
+			         "SteamVR.");
 		}
 	}
 
@@ -262,8 +262,7 @@ void DrawBaseStationsPage()
 	const bool bluetoothFailed = ctl.BluetoothFailed();
 	if (bluetoothFailed) {
 		ui::Note("bluetooth_failed", ui::NoteTone::Error,
-		         "Bluetooth LE isn't available, so stations can't be controlled. Turn Bluetooth on in Windows or plug in an adapter, "
-		         "then restart Space Calibrator.");
+		         "Bluetooth LE is off or missing. Turn it on in Windows or plug in an adapter, then restart Space Calibrator.");
 		ImGui::Spacing();
 	}
 
@@ -290,8 +289,7 @@ void DrawBaseStationsPage()
 	if (!conflicts.empty()) {
 		bool fixClicked = false;
 		if (ui::BeginNote("channel_conflict", ui::NoteTone::Error)) {
-			ui::TextWrapped("Two or more 2.0 stations share a channel, so they can't both track. Fix channels moves the extras to "
-			                "free channels.");
+			ui::TextWrapped("Some 2.0 stations share a channel and can't both track. Fix channels moves them to free ones.");
 			fixClicked = ImGui::Button("Fix channels");
 			ui::EndNote();
 		}

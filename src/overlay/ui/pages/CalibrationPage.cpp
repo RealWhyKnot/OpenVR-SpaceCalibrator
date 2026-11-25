@@ -26,8 +26,8 @@ void DrawSteamVRWarning()
 		ImGui::BeginGroupPanel("Space Calibrator driver not loaded", panel_size);
 		ImGui::PopStyleColor();
 		ui::TextWrapped("SteamVR is running, but the Space Calibrator driver isn't answering.");
-		ui::TextWrapped("Make sure the Space Calibrator add-on is on in SteamVR settings, then restart SteamVR. If it's already on, "
-		                "reinstall Space Calibrator.");
+		ui::TextWrapped("Turn on the Space Calibrator add-on in SteamVR settings and restart SteamVR. If it's on, reinstall "
+		                "Space Calibrator.");
 		ImGui::TextDisabled("Space Calibrator tries again every 2 seconds.");
 		ImGui::EndGroupPanel();
 		return;
@@ -77,8 +77,7 @@ void DrawAutoDetectCard()
 	if (!detect.Active()) return;
 
 	ImGui::BeginGroupPanel("Looking for your tracker", panel_size);
-	ui::TextWrapped("No calibration profile yet, so Space Calibrator is watching for a device pair moving together. Hold "
-	                "your tracker firmly against a controller and wave them around.");
+	ui::TextWrapped("No profile yet. Hold a tracker firmly against a controller and wave them around to pick the pair.");
 	ImGui::ProgressBar((float)detect.Progress(), ImVec2(-FLT_MIN, 0.0f));
 	if (ImGui::Button("Stop watching")) {
 		detect.Cancel();
@@ -238,8 +237,8 @@ void CCal_BasicInfo()
 	ui::Tooltip("Moves the target tracker far above the play area during continuous calibration, so games don't see it.");
 	ImGui::SameLine();
 	ImGui::Checkbox("Static recalibration", &CalCtx.enableStaticRecalibration);
-	ui::Tooltip("Also recalibrates from the saved offset between reference and target, which works while you stand still. Uses "
-	            "Recalibration threshold and Max relative error threshold from Settings.");
+	ui::Tooltip("Also recalibrates from the saved reference-to-target offset, even while you stand still. Uses both thresholds "
+	            "from Settings.");
 	ImGui::SameLine();
 	ui::BeginDisabledLook(Metrics::LogsForcedOn());
 	ImGui::Checkbox("Enable debug logs", &Metrics::enableLogs);

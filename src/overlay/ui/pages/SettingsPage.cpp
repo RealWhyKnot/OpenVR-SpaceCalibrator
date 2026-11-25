@@ -300,8 +300,7 @@ void CCal_DrawSettings()
 			ImGui::SliderFloat("##recalibration_threshold_slider", &CalCtx.continuousCalibrationThreshold, 1.01f, 10.0f, "%.2fx",
 			                   ImGuiSliderFlags_AlwaysClamp);
 			save |= ImGui::IsItemDeactivatedAfterEdit();
-			ui::Tooltip("A new result replaces the current calibration only if its error is this many times lower. Higher values "
-			            "recalibrate less often.");
+			ui::Tooltip("A new result is used only if its error is this many times lower. Higher means fewer recalibrations.");
 			ImGui::PopID();
 
 			ImGui::AlignTextToFramePadding();
