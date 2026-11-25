@@ -54,7 +54,7 @@ void DrawUpdatePrompt()
 	ImGui::Text("Space Calibrator %s", UpdaterCtx.available.tag.c_str());
 	ImGui::TextDisabled("Installed: v" SPACECAL_VERSION_STRING " (" SPACECAL_CHANNEL ")");
 	ImGui::Spacing();
-	ImGui::TextWrapped("The update downloads now and installs itself the next time SteamVR closes.");
+	ui::TextWrapped("The update downloads now and installs itself the next time SteamVR closes.");
 	ImGui::Spacing();
 	ImGui::Separator();
 	ImGui::Spacing();

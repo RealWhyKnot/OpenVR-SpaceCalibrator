@@ -214,7 +214,7 @@ namespace {
 void DrawRawPosePanel(ImVec2 panel_size)
 {
 	ImGui::BeginGroupPanel("Device poses", panel_size);
-	const bool open = ImGui::TreeNodeEx("Show raw poses", ImGuiTreeNodeFlags_SpanAvailWidth);
+	const bool open = ui::TreeNode("Show raw poses", ImGuiTreeNodeFlags_SpanAvailWidth);
 	ui::Tooltip("What each device's driver reports, before smoothing and before this app's offset. Use it to see why calibration "
 	            "skips a tracker.");
 	if (open) {

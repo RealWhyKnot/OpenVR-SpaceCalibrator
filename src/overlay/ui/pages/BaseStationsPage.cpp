@@ -99,7 +99,7 @@ namespace {
 
 	void DrawChannelGrid(BaseStationsController& ctl, const Station& station, const std::map<uint8_t, std::string>& occupancy)
 	{
-		ImGui::Spacing();
+		ui::GroupGap();
 		ImGui::TextUnformatted("Channel");
 		Tooltip("Every 2.0 station in the room needs its own channel.");
 		ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, kChannelButtonSize * 0.5f);
@@ -143,7 +143,7 @@ namespace {
 
 	void DrawNicknameRow(BaseStationsController& ctl, const Station& station)
 	{
-		ImGui::Spacing();
+		ui::GroupGap();
 		if (nickEditSerial != station.serial) {
 			if (ImGui::Button(ICON_MI_EDIT " Edit name")) {
 				nickEditSerial = station.serial;
@@ -169,7 +169,7 @@ namespace {
 		if (ui::BeginCard("station")) {
 			const std::string title = station.nickname.empty() ? station.serial : station.nickname;
 			ImGui::PushFont(ui::fontHeading);
-			ImGui::TextUnformatted(title.c_str());
+			ui::TextFit(title.c_str(), ImGui::GetContentRegionAvail().x);
 			ImGui::PopFont();
 
 			ui::PillText(station.kind == StationKind::V1   ? "1.0"
@@ -231,7 +231,7 @@ namespace {
 		changed |= ImGui::Checkbox("Enable power automation", &automation.powerManagement);
 		Tooltip("Turns on the options below. Not recommended if other SteamVR PCs share these stations.");
 		if (automation.powerManagement) {
-			ImGui::Indent();
+			ImGui::Indent(ui::CheckboxLabelIndent());
 			changed |= ImGui::Checkbox("Wake on SteamVR start", &automation.wakeOnStart);
 			Tooltip("Wakes every station seen over Bluetooth during the first minute after Space Calibrator connects to SteamVR.");
 			changed |= ImGui::Checkbox("Power down on SteamVR exit", &automation.sleepOnExit);
@@ -239,7 +239,7 @@ namespace {
 			changed |= ImGui::Checkbox("Use standby instead of sleep", &automation.useStandby);
 			Tooltip("Power down and Sleep all use standby. Standby wakes faster but needs 2.0 stations on current firmware; others "
 			        "fall back to sleep.");
-			ImGui::Unindent();
+			ImGui::Unindent(ui::CheckboxLabelIndent());
 		}
 		if (changed) ctl.SaveSettings();
 
@@ -290,8 +290,8 @@ void DrawBaseStationsPage()
 	if (!conflicts.empty()) {
 		bool fixClicked = false;
 		if (ui::BeginNote("channel_conflict", ui::NoteTone::Error)) {
-			ImGui::TextWrapped("Two or more 2.0 stations share a channel, so they can't both track. Fix channels moves the extras to "
-			                   "free channels.");
+			ui::TextWrapped("Two or more 2.0 stations share a channel, so they can't both track. Fix channels moves the extras to "
+			                "free channels.");
 			fixClicked = ImGui::Button("Fix channels");
 			ui::EndNote();
 		}

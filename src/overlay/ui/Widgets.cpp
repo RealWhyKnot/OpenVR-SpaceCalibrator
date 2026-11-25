@@ -4,9 +4,20 @@
 
 #include <imgui/imgui_internal.h>
 
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
 #include <string>
 
 namespace ui {
+
+	namespace {
+		constexpr ImVec2 kNotePadding(10.0f, 6.0f);
+		constexpr float kProseEms = 34.0f;
+		constexpr std::string_view kEllipsis = "...";
+		std::string fitStorage;
+		std::string fitLabel;
+	}
 
 	const char* const kCalibrationSpeedTips[3] = {
 	    "Collects 100 samples, which takes at least 5 seconds. Continuous calibration works from the latest 100.",
@@ -18,7 +29,7 @@ namespace ui {
 	{
 		ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.12f, 0.14f, 0.16f, 1.0f));
 		ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.0f);
-		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 10.0f));
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ImGui::GetStyle().FramePadding.x, 10.0f));
 		bool open = ImGui::BeginChild(id, ImVec2(0, 0),
 		                              ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
 		ImGui::PopStyleVar();
@@ -49,7 +60,8 @@ namespace ui {
 		ImDrawList* drawList = ImGui::GetWindowDrawList();
 		drawList->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), ImGui::GetColorU32(ImVec4(color.x, color.y, color.z, 0.25f)),
 		                        size.y * 0.5f);
-		drawList->AddText(ImVec2(pos.x + padX, pos.y + padY), ImGui::GetColorU32(color), text);
+		const ImVec4 label(ImLerp(color.x, 1.0f, 0.3f), ImLerp(color.y, 1.0f, 0.3f), ImLerp(color.z, 1.0f, 0.3f), color.w);
+		drawList->AddText(ImVec2(pos.x + padX, pos.y + padY), ImGui::GetColorU32(label), text);
 		ImGui::Dummy(size);
 	}
 
@@ -59,14 +71,19 @@ namespace ui {
 		return ImGui::Button(text.c_str(), size);
 	}
 
+	float CheckboxLabelIndent()
+	{
+		return ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x;
+	}
+
 	bool CheckboxWithDescription(const char* label, const char* description, bool* value)
 	{
 		bool changed = ImGui::Checkbox(label, value);
 		if (description && description[0]) {
-			const float indent = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x;
+			const float indent = CheckboxLabelIndent();
 			ImGui::Indent(indent);
 			ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-			ImGui::TextWrapped("%s", description);
+			TextWrapped("%s", description);
 			ImGui::PopStyleColor();
 			ImGui::Unindent(indent);
 		}
@@ -104,11 +121,30 @@ namespace ui {
 	{
 		if (!ImGui::IsItemHovered(flags)) return;
 		if (ImGui::BeginTooltip()) {
+			ImGui::PushFont(nullptr);
 			ImGui::PushTextWrapPos(ImGui::GetFontSize() * 20.0f);
 			ImGui::TextUnformatted(text);
 			ImGui::PopTextWrapPos();
+			ImGui::PopFont();
 			ImGui::EndTooltip();
 		}
+	}
+
+	float ProseWidth(float availWidth)
+	{
+		const float measure = ImGui::GetFontSize() * kProseEms;
+		if (!(availWidth < measure)) return measure;
+		return std::max(availWidth, 1.0f);
+	}
+
+	void TextWrapped(const char* fmt, ...)
+	{
+		va_list args;
+		va_start(args, fmt);
+		ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ProseWidth(ImGui::GetContentRegionAvail().x));
+		ImGui::TextV(fmt, args);
+		ImGui::PopTextWrapPos();
+		va_end(args);
 	}
 
 	ImVec4 NoteTint(NoteTone tone)
@@ -120,14 +156,15 @@ namespace ui {
 		}
 	}
 
-	bool BeginNote(const char* id, NoteTone tone)
+	bool BeginNote(const char* id, NoteTone tone, float minTextHeight)
 	{
-		ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(10.0f, 6.0f));
+		ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, kNotePadding);
 		if (!ImGui::BeginTable(id, 1, ImGuiTableFlags_None)) {
 			ImGui::PopStyleVar();
 			return false;
 		}
-		ImGui::TableNextRow();
+		const float minRowHeight = minTextHeight > 0.0f ? minTextHeight + ImGui::GetStyle().CellPadding.y * 2.0f : 0.0f;
+		ImGui::TableNextRow(ImGuiTableRowFlags_None, minRowHeight);
 		ImGui::TableSetColumnIndex(0);
 		ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, ImGui::GetColorU32(NoteTint(tone)));
 		return true;
@@ -139,10 +176,16 @@ namespace ui {
 		ImGui::PopStyleVar();
 	}
 
-	void Note(const char* id, NoteTone tone, const char* text)
+	void Note(const char* id, NoteTone tone, const char* text, std::span<const std::string> reserveFor)
 	{
-		if (BeginNote(id, tone)) {
-			ImGui::TextWrapped("%s", text);
+		const float wrapWidth = ProseWidth(ImGui::GetContentRegionAvail().x - kNotePadding.x * 2.0f);
+		const float textHeight = ImGui::CalcTextSize(text, nullptr, false, wrapWidth).y;
+		const float reserved = std::max(textHeight, TallestWrapped(reserveFor, wrapWidth));
+		if (BeginNote(id, tone, reserveFor.empty() ? 0.0f : reserved)) {
+			if (reserved > textHeight) ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::floor((reserved - textHeight) * 0.5f));
+			ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrapWidth);
+			ImGui::TextUnformatted(text);
+			ImGui::PopTextWrapPos();
 			EndNote();
 		}
 	}
@@ -179,5 +222,138 @@ namespace ui {
 			ImGui::PopStyleVar(2);
 		}
 		disabledLookStack.pop_back();
+	}
+
+	std::string_view FitText(std::string_view text, float maxWidth, std::string& storage)
+	{
+		if (text.empty() || std::isnan(maxWidth)) return text;
+		ImFont* font = ImGui::GetFont();
+		const float scale = ImGui::GetFontSize() / font->FontSize;
+		const float room = maxWidth - ImGui::CalcTextSize(kEllipsis.data(), kEllipsis.data() + kEllipsis.size()).x;
+		const char* const begin = text.data();
+		const char* const end = begin + text.size();
+		const char* fit = begin;
+		float width = 0.0f;
+		bool cut = false;
+		for (const char* p = begin; p < end;) {
+			unsigned int c = 0;
+			const int length = std::max(1, ImTextCharFromUtf8(&c, p, end));
+			if (c == '\n' || c == 0) {
+				cut = true;
+				break;
+			}
+			if (c != '\r') width += font->GetCharAdvance((ImWchar)c) * scale;
+			if (width > maxWidth) {
+				cut = true;
+				break;
+			}
+			p += length;
+			if (width <= room) fit = p;
+		}
+		if (!cut) return text;
+		while (fit > begin && fit[-1] == ' ')
+			--fit;
+		storage.assign(begin, fit);
+		storage += kEllipsis;
+		return storage;
+	}
+
+	float TallestWrapped(std::span<const std::string> texts, float wrapWidth)
+	{
+		const float wrap = std::isfinite(wrapWidth) && wrapWidth > 0.0f ? wrapWidth : -1.0f;
+		float tallest = 0.0f;
+		for (const std::string& text : texts) {
+			tallest = std::max(tallest, ImGui::CalcTextSize(text.data(), text.data() + text.size(), false, wrap).y);
+		}
+		return tallest;
+	}
+
+	int FittingColumns(int count, float cellWidth, float availWidth)
+	{
+		const float spacing = ImGui::GetStyle().ItemSpacing.x;
+		for (int columns = count; columns > 1; --columns) {
+			if (count % columns != 0) continue;
+			const float cell = (availWidth - (float)(columns - 1) * spacing) / (float)columns;
+			if (cell >= cellWidth) return columns;
+		}
+		return 1;
+	}
+
+	int FittingColumns(std::initializer_list<const char*> labels, float availWidth)
+	{
+		float widest = 0.0f;
+		for (const char* label : labels) {
+			if (label) widest = std::max(widest, ImGui::CalcTextSize(label, nullptr, true).x);
+		}
+		return FittingColumns((int)labels.size(), widest + ImGui::GetStyle().FramePadding.x * 2.0f, availWidth);
+	}
+
+	void TextFit(const char* text, float maxWidth)
+	{
+		const std::string_view shown = FitText(text, maxWidth, fitStorage);
+		ImGui::TextUnformatted(shown.data(), shown.data() + shown.size());
+		if (shown.data() != text) Tooltip(text, ImGuiHoveredFlags_AllowWhenDisabled);
+	}
+
+	bool SelectableFit(const char* label, bool selected, ImGuiSelectableFlags flags)
+	{
+		const std::string_view shown = FitText(label, ImGui::GetContentRegionAvail().x, fitStorage);
+		fitLabel.assign(shown);
+		fitLabel += "###fit";
+		ImGui::PushID(label);
+		const bool pressed = ImGui::Selectable(fitLabel.c_str(), selected, flags);
+		ImGui::PopID();
+		if (shown.data() != label) Tooltip(label, ImGuiHoveredFlags_AllowWhenDisabled);
+		return pressed;
+	}
+
+	bool BeginComboFit(const char* id, const char* preview, ImGuiComboFlags flags)
+	{
+		const float arrow = (flags & ImGuiComboFlags_NoArrowButton) ? 0.0f : ImGui::GetFrameHeight();
+		const float room = ImGui::CalcItemWidth() - arrow - ImGui::GetStyle().FramePadding.x * 2.0f;
+		const std::string_view shown = FitText(preview, room, fitStorage);
+		const bool open = ImGui::BeginCombo(id, shown.data(), flags);
+		if (!open && shown.data() != preview) Tooltip(preview);
+		return open;
+	}
+
+	bool ComboFit(const char* id, int* current, std::span<const char* const> items)
+	{
+		const bool valid = *current >= 0 && *current < (int)items.size();
+		if (!BeginComboFit(id, valid ? items[*current] : "")) return false;
+		bool changed = false;
+		for (int i = 0; i < (int)items.size(); ++i) {
+			ImGui::PushID(i);
+			const bool selected = i == *current;
+			if (SelectableFit(items[i], selected) && !selected) {
+				*current = i;
+				changed = true;
+			}
+			if (selected) ImGui::SetItemDefaultFocus();
+			ImGui::PopID();
+		}
+		ImGui::EndCombo();
+		return changed;
+	}
+
+	void SameLineAt(float screenX)
+	{
+		ImGui::SameLine();
+		ImGui::SetCursorScreenPos(ImVec2(screenX, ImGui::GetCursorScreenPos().y));
+	}
+
+	void GroupGap()
+	{
+		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y));
+	}
+
+	bool TreeNode(const char* label, ImGuiTreeNodeFlags flags)
+	{
+		const ImGuiStyle& style = ImGui::GetStyle();
+		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+		                    ImVec2(style.FramePadding.y + style.ItemInnerSpacing.x * 0.5f, style.FramePadding.y));
+		const bool open = ImGui::TreeNodeEx(label, flags);
+		ImGui::PopStyleVar();
+		return open;
 	}
 }

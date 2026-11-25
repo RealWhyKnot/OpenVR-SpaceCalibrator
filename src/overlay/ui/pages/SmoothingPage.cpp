@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "ui/UiCommon.h"
+#include "ui/Widgets.h"
 #include "Calibration.h"
 #include "PoseFilter.h"
 #include "StickSettings.h"
@@ -75,7 +76,7 @@ void DrawSmoothingPanel(ImVec2 panel_size)
 		}
 		if (rows.empty()) {
 			ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-			ImGui::TextWrapped("No smoothed devices yet. Smoothing follows the calibrated target space, so a profile must be active.");
+			ui::TextWrapped("No smoothed devices yet. Smoothing follows the calibrated target space, so a profile must be active.");
 			ImGui::PopStyleColor();
 		}
 		else if (ImGui::BeginTable("SmoothingStats", 4, ImGuiTableFlags_SizingStretchProp)) {
@@ -203,7 +204,7 @@ void DrawStickSmoothingPanel(ImVec2 panel_size)
 	ImGui::BeginGroupPanel("Joystick acceleration", panel_size);
 
 	ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-	ImGui::TextWrapped("Speed eases in and out instead of jumping. Locked also caps it at a speed you set. Useful for filming.");
+	ui::TextWrapped("Speed eases in and out instead of jumping. Locked also caps it at a speed you set. Useful for filming.");
 	ImGui::PopStyleColor();
 
 	bool dirty = false;
@@ -242,7 +243,8 @@ void DrawStickSmoothingPanel(ImVec2 panel_size)
 		ImGui::EndTable();
 	}
 
-	if (ImGui::TreeNodeEx("Fine-tune", ImGuiTreeNodeFlags_SpanAvailWidth)) {
+	ui::GroupGap();
+	if (ui::TreeNode("Fine-tune", ImGuiTreeNodeFlags_SpanAvailWidth)) {
 		if (ImGui::BeginTable("stick_fine", 4, ImGuiTableFlags_SizingStretchProp)) {
 			ImGui::TableSetupColumn("Stick", ImGuiTableColumnFlags_WidthFixed);
 			ImGui::TableSetupColumn("Start speed", ImGuiTableColumnFlags_WidthStretch, 1.0f);
@@ -300,7 +302,7 @@ void DrawFingerSmoothingPanel(ImVec2 panel_size)
 	ImGui::BeginGroupPanel("Finger smoothing", panel_size);
 
 	ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-	ImGui::TextWrapped("Valve Index controllers only. Finger movement is smoothed before it reaches the game.");
+	ui::TextWrapped("Valve Index controllers only. Finger movement is smoothed before it reaches the game.");
 	ImGui::PopStyleColor();
 
 	bool dirty = false;
@@ -314,7 +316,8 @@ void DrawFingerSmoothingPanel(ImVec2 panel_size)
 	                 "Applied to every enabled finger below; per-finger values override it.");
 	CalCtx.fingerSmoothing.strength = (uint8_t)strength;
 
-	if (ImGui::TreeNodeEx("Per finger", ImGuiTreeNodeFlags_SpanAvailWidth)) {
+	ui::GroupGap();
+	if (ui::TreeNode("Per finger", ImGuiTreeNodeFlags_SpanAvailWidth)) {
 		if (ImGui::BeginTable("fingers_grid", 6, ImGuiTableFlags_SizingStretchProp)) {
 			ImGui::TableSetupColumn("Hand", ImGuiTableColumnFlags_WidthFixed);
 			for (int f = 0; f < 5; ++f) {

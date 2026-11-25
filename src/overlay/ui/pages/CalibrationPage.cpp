@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <string>
 #include <string_view>
+#include <vector>
 
 void DrawSteamVRWarning()
 {
@@ -24,9 +25,9 @@ void DrawSteamVRWarning()
 		ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.75f, 0.3f, 1.0f));
 		ImGui::BeginGroupPanel("Space Calibrator driver not loaded", panel_size);
 		ImGui::PopStyleColor();
-		ImGui::TextWrapped("SteamVR is running, but the Space Calibrator driver isn't answering.");
-		ImGui::TextWrapped("Make sure the Space Calibrator add-on is on in SteamVR settings, then restart SteamVR. If it's already on, "
-		                   "reinstall Space Calibrator.");
+		ui::TextWrapped("SteamVR is running, but the Space Calibrator driver isn't answering.");
+		ui::TextWrapped("Make sure the Space Calibrator add-on is on in SteamVR settings, then restart SteamVR. If it's already on, "
+		                "reinstall Space Calibrator.");
 		ImGui::TextDisabled("Space Calibrator tries again every 2 seconds.");
 		ImGui::EndGroupPanel();
 		return;
@@ -36,18 +37,18 @@ void DrawSteamVRWarning()
 	ImGui::BeginGroupPanel("SteamVR not connected", panel_size);
 	ImGui::PopStyleColor();
 	switch (VRSess.lastInitError) {
-		case vr::VRInitError_None: ImGui::TextWrapped("Connecting to SteamVR..."); break;
+		case vr::VRInitError_None: ui::TextWrapped("Connecting to SteamVR..."); break;
 		case vr::VRInitError_Init_NoServerForBackgroundApp:
-			ImGui::TextWrapped("SteamVR isn't running. Settings are saved and apply once it starts.");
+			ui::TextWrapped("SteamVR isn't running. Settings are saved and apply once it starts.");
 			break;
 		case vr::VRInitError_Init_HmdNotFound:
 		case vr::VRInitError_Init_HmdNotFoundPresenceFailed:
-			ImGui::TextWrapped("SteamVR can't find your headset. Connect it, then start SteamVR.");
+			ui::TextWrapped("SteamVR can't find your headset. Connect it, then start SteamVR.");
 			break;
-		default: ImGui::TextWrapped("%s", VRSess.statusText.c_str()); break;
+		default: ui::TextWrapped("%s", VRSess.statusText.c_str()); break;
 	}
 	if (VRSess.state == VRConnectionState::Connecting && !VRSess.statusText.empty()) {
-		ImGui::TextWrapped("%s", VRSess.statusText.c_str());
+		ui::TextWrapped("%s", VRSess.statusText.c_str());
 	}
 	ImGui::TextDisabled("Space Calibrator connects automatically when SteamVR is ready.");
 	ImGui::EndGroupPanel();
@@ -60,8 +61,8 @@ void DrawAutoDetectCard()
 
 	if (detect.HasResult()) {
 		ImGui::BeginGroupPanel("Tracker auto-detected", panel_size);
-		ImGui::TextWrapped("Selected %s as the target and %s as the reference.", detect.ResultTargetLabel().c_str(),
-		                   detect.ResultReferenceLabel().c_str());
+		ui::TextWrapped("Selected %s as the target and %s as the reference.", detect.ResultTargetLabel().c_str(),
+		                detect.ResultReferenceLabel().c_str());
 		if (ImGui::Button("Undo auto-selection")) {
 			detect.Undo();
 		}
@@ -76,8 +77,8 @@ void DrawAutoDetectCard()
 	if (!detect.Active()) return;
 
 	ImGui::BeginGroupPanel("Looking for your tracker", panel_size);
-	ImGui::TextWrapped("No calibration profile yet, so Space Calibrator is watching for a device pair moving together. Hold "
-	                   "your tracker firmly against a controller and wave them around.");
+	ui::TextWrapped("No calibration profile yet, so Space Calibrator is watching for a device pair moving together. Hold "
+	                "your tracker firmly against a controller and wave them around.");
 	ImGui::ProgressBar((float)detect.Progress(), ImVec2(-FLT_MIN, 0.0f));
 	if (ImGui::Button("Stop watching")) {
 		detect.Cancel();
@@ -112,6 +113,7 @@ static void DrawCalibrationModeRow()
 	ImGui::NextColumn();
 	if (ImGui::RadioButton("Continuous", mode == spacecal::CalibrationMode::Continuous))
 		SetCalibrationMode(spacecal::CalibrationMode::Continuous);
+	ui::Tooltip("Continuous keeps correcting drift for the whole session.");
 
 	ImGui::NextColumn();
 	if (ImGui::RadioButton("Head-Lock", mode == spacecal::CalibrationMode::HeadLock))
@@ -126,17 +128,51 @@ static bool HeadLockSelected()
 	return GetCalibrationMode() == spacecal::CalibrationMode::HeadLock;
 }
 
+static const std::vector<std::string>& HeadLockStatusCases()
+{
+	static const std::vector<std::string> cases = [] {
+		std::vector<std::string> texts;
+		constexpr spacecal::HeadLockStage stages[] = {spacecal::HeadLockStage::LearningMount, spacecal::HeadLockStage::Settling,
+		                                              spacecal::HeadLockStage::RelockHold, spacecal::HeadLockStage::Locked,
+		                                              spacecal::HeadLockStage::Handback};
+		for (const spacecal::HeadLockStage stage : stages) {
+			for (const double stageSeconds : {0.0, spacecal::kHeadLockSlowLearnSeconds + 1.0}) {
+				for (const double relockWait : {0.0, spacecal::HeadLockController::kRelockMaxSeconds}) {
+					for (const bool driverValid : {false, true}) {
+						for (const uint8_t holdReason : {protocol::HeadLockReasonNone, protocol::HeadLockReasonTrackerLost}) {
+							spacecal::HeadLockReport report;
+							report.stage = stage;
+							report.stageSeconds = stageSeconds;
+							report.relockWaitSeconds = relockWait;
+							report.driverStatusValid = driverValid;
+							report.driverState =
+							    holdReason == protocol::HeadLockReasonNone ? protocol::HeadLockOff : protocol::HeadLockHolding;
+							report.holdReason = holdReason;
+							std::string text = spacecal::HeadLockStatusFor(report, true).text;
+							if (!text.empty() && std::find(texts.begin(), texts.end(), text) == texts.end())
+								texts.push_back(std::move(text));
+						}
+					}
+				}
+			}
+		}
+		return texts;
+	}();
+	return cases;
+}
+
 static void DrawHeadLockStatus()
 {
 	const bool running = CalCtx.state == CalibrationState::Continuous || CalCtx.state == CalibrationState::ContinuousStandby;
 	const spacecal::HeadLockStatusLine line = spacecal::HeadLockStatusFor(GetHeadLockReport(), running);
 	if (line.text.empty()) return;
-	ui::Note("headlock_status", line.tone == spacecal::HeadLockStatusTone::Ok ? ui::NoteTone::Ok : ui::NoteTone::Pending,
-	         line.text.c_str());
+	ui::Note("headlock_status", line.tone == spacecal::HeadLockStatusTone::Ok ? ui::NoteTone::Ok : ui::NoteTone::Pending, line.text.c_str(),
+	         HeadLockStatusCases());
 }
 
 void CCal_BasicInfo()
 {
+	ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(ImGui::GetStyle().FramePadding.x, ImGui::GetStyle().CellPadding.y));
 	if (ImGui::BeginTable("DeviceInfo", 2, ImGuiTableFlags_PadOuterX | ImGuiTableFlags_BordersInnerV)) {
 		ImGui::TableSetupColumn("Reference device");
 		ImGui::TableSetupColumn("Target device");
@@ -144,22 +180,28 @@ void CCal_BasicInfo()
 
 		const char* refTrackingSystem = GetPrettyTrackingSystemName(CalCtx.referenceStandby.trackingSystem);
 		const char* targetTrackingSystem = GetPrettyTrackingSystemName(CalCtx.targetStandby.trackingSystem);
+		char device[512];
 
 		ImGui::TableNextRow();
 		ImGui::TableSetColumnIndex(0);
 		ImGui::BeginGroup();
-		ImGui::Text("%s / %s / %s", refTrackingSystem, CalCtx.referenceStandby.model.c_str(), CalCtx.referenceStandby.serial.c_str());
+		snprintf(device, sizeof device, "%s / %s / %s", refTrackingSystem, CalCtx.referenceStandby.model.c_str(),
+		         CalCtx.referenceStandby.serial.c_str());
+		ui::TextFit(device, ImGui::GetContentRegionAvail().x);
 		DeviceStatusCell(CalCtx.referenceID >= 0, CalCtx.ReferencePoseIsValidSimple());
 		ImGui::EndGroup();
 
 		ImGui::TableSetColumnIndex(1);
 		ImGui::BeginGroup();
-		ImGui::Text("%s / %s / %s", targetTrackingSystem, CalCtx.targetStandby.model.c_str(), CalCtx.targetStandby.serial.c_str());
+		snprintf(device, sizeof device, "%s / %s / %s", targetTrackingSystem, CalCtx.targetStandby.model.c_str(),
+		         CalCtx.targetStandby.serial.c_str());
+		ui::TextFit(device, ImGui::GetContentRegionAvail().x);
 		DeviceStatusCell(CalCtx.targetID >= 0, CalCtx.TargetPoseIsValidSimple());
 		ImGui::EndGroup();
 
 		ImGui::EndTable();
 	}
+	ImGui::PopStyleVar();
 
 	float width = ImGui::GetWindowContentRegionWidth(), scale = 1.0f;
 
@@ -222,7 +264,7 @@ void CCal_BasicInfo()
 
 	for (const auto& msg : CalCtx.messages) {
 		if (msg.type == CalibrationContext::Message::String) {
-			ImGui::TextWrapped("> %s", msg.str.c_str());
+			ui::TextWrapped("> %s", msg.str.c_str());
 		}
 	}
 
@@ -286,7 +328,7 @@ namespace {
 			ImGui::Spacing();
 			if (CalCtx.state != CalibrationState::None) {
 				const std::string_view status = LastLogLine();
-				ImGui::TextWrapped("Hold both devices firmly together and draw slow figure eights until the bar fills.");
+				ui::TextWrapped("Hold both devices firmly together and draw slow figure eights until the bar fills.");
 				ImGui::Spacing();
 				ImGui::ProgressBar(LastProgressFraction(), ImVec2(-FLT_MIN, buttonHeight));
 				ImGui::TextDisabled("%.*s", (int)status.size(), status.data());
@@ -298,7 +340,7 @@ namespace {
 				}
 			}
 			else if (CalCtx.failureReason.empty()) {
-				ImGui::TextWrapped("Calibration finished and the profile is saved.");
+				ui::TextWrapped("Calibration finished and the profile is saved.");
 				ImGui::Spacing();
 				if (ImGui::Button("Close", ImVec2(-FLT_MIN, buttonHeight))) {
 					CalCtx.KeepCommittedSelection();
@@ -308,7 +350,7 @@ namespace {
 			else {
 				ImGui::TextUnformatted("Calibration didn't finish");
 				ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-				ImGui::TextWrapped("%s", CalCtx.failureReason.c_str());
+				ui::TextWrapped("%s", CalCtx.failureReason.c_str());
 				ImGui::PopStyleColor();
 				ImGui::Spacing();
 				const bool canRetry = CalCtx.failureReason != kFailureMissingDevice;
@@ -348,20 +390,28 @@ void BuildMenu(bool runningInOverlay)
 		}
 
 		const float avail = ImGui::GetContentRegionAvail().x;
-		const int mainCount = CalCtx.validProfile ? 4 : 2;
-		const float mainWidth = (avail - (mainCount - 1) * style.ItemSpacing.x) / mainCount;
+		const float buttonHeight = ImGui::GetTextLineHeight() * 2;
+		const char* startLabel = HeadLockSelected() ? "Start Head-Lock###StartContinuous" : "Continuous calibration###StartContinuous";
+		const int mainColumns =
+		    CalCtx.validProfile
+		        ? ui::FittingColumns({"Start calibration", "Continuous calibration", "Edit calibration", "Clear calibration"}, avail)
+		        : ui::FittingColumns({"Start calibration", "Continuous calibration"}, avail);
+		const float mainWidth = (avail - (mainColumns - 1) * style.ItemSpacing.x) / mainColumns;
+		int mainIndex = 0;
+		const auto nextMainCell = [&] {
+			if (mainIndex++ % mainColumns != 0) ImGui::SameLine();
+			return ImVec2(mainWidth, buttonHeight);
+		};
 
 		ui::BeginDisabledLook(VRSess.state != VRConnectionState::Connected);
 
-		if (ImGui::Button("Start calibration", ImVec2(mainWidth, ImGui::GetTextLineHeight() * 2))) {
+		if (ImGui::Button("Start calibration", nextMainCell())) {
 			CommitDeviceSelection();
 			ImGui::OpenPopup("Calibration progress");
 			StartCalibration();
 		}
 
-		ImGui::SameLine();
-		const char* startLabel = HeadLockSelected() ? "Start Head-Lock###StartContinuous" : "Continuous calibration###StartContinuous";
-		if (ImGui::Button(startLabel, ImVec2(mainWidth, ImGui::GetTextLineHeight() * 2))) {
+		if (ImGui::Button(startLabel, nextMainCell())) {
 			CommitDeviceSelection();
 			if (HeadLockSelected())
 				StartHeadLock();
@@ -370,30 +420,29 @@ void BuildMenu(bool runningInOverlay)
 		}
 
 		if (CalCtx.validProfile) {
-			ImGui::SameLine();
-			if (ImGui::Button("Edit calibration", ImVec2(mainWidth, ImGui::GetTextLineHeight() * 2))) {
+			if (ImGui::Button("Edit calibration", nextMainCell())) {
 				editSnapshot = {CalCtx.calibratedRotation, CalCtx.calibratedTranslation, CalCtx.calibratedScale};
 				CalCtx.state = CalibrationState::Editing;
 			}
 
-			ImGui::SameLine();
-			if (ImGui::Button("Clear calibration", ImVec2(mainWidth, ImGui::GetTextLineHeight() * 2))) {
+			if (ImGui::Button("Clear calibration", nextMainCell())) {
 				ImGui::OpenPopup("Clear calibration?");
 			}
 		}
 
-		const int chaperoneCount = CalCtx.chaperone.valid ? 2 : 1;
-		const float chaperoneWidth = (avail - (chaperoneCount - 1) * style.ItemSpacing.x) / chaperoneCount;
+		const int chaperoneColumns =
+		    CalCtx.chaperone.valid ? ui::FittingColumns({"Copy chaperone bounds to profile", "Paste chaperone bounds"}, avail) : 1;
+		const float chaperoneWidth = (avail - (chaperoneColumns - 1) * style.ItemSpacing.x) / chaperoneColumns;
 
 		ImGui::Text("");
-		if (ImGui::Button("Copy chaperone bounds to profile", ImVec2(chaperoneWidth, ImGui::GetTextLineHeight() * 2))) {
+		if (ImGui::Button("Copy chaperone bounds to profile", ImVec2(chaperoneWidth, buttonHeight))) {
 			LoadChaperoneBounds();
 			SaveProfile(CalCtx);
 		}
 
 		if (CalCtx.chaperone.valid) {
-			ImGui::SameLine();
-			if (ImGui::Button("Paste chaperone bounds", ImVec2(chaperoneWidth, ImGui::GetTextLineHeight() * 2))) {
+			if (chaperoneColumns > 1) ImGui::SameLine();
+			if (ImGui::Button("Paste chaperone bounds", ImVec2(chaperoneWidth, buttonHeight))) {
 				ImGui::OpenPopup("Paste chaperone bounds?");
 			}
 		}
@@ -445,6 +494,7 @@ void BuildMenu(bool runningInOverlay)
 		DrawSmoothingPanel(ImVec2(ImGui::GetWindowContentRegionWidth(), 0));
 	}
 	else if (CalCtx.state == CalibrationState::Editing) {
+		ui::GroupGap();
 		BuildProfileEditor();
 
 		const ImVec2 buttonSize((ImGui::GetContentRegionAvail().x - style.ItemSpacing.x) * 0.5f, ImGui::GetTextLineHeight() * 2);

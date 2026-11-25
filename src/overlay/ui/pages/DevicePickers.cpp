@@ -9,6 +9,7 @@
 #include "imgui_extensions.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -94,7 +95,7 @@ namespace {
 	void PlaceholderCombo(const char* id, const char* preview)
 	{
 		ImGui::BeginDisabled();
-		if (ImGui::BeginCombo(id, preview)) ImGui::EndCombo();
+		if (ui::BeginComboFit(id, preview)) ImGui::EndCombo();
 		ImGui::EndDisabled();
 	}
 
@@ -132,7 +133,7 @@ void BuildSystemSelection(const VRState& state)
 	DeviceSelection& selection = PendingSelection();
 
 	ImGuiStyle& style = ImGui::GetStyle();
-	float paneWidth = ImGui::GetWindowContentRegionWidth() / 2 - style.FramePadding.x;
+	float paneWidth = (ImGui::GetWindowContentRegionWidth() - style.ItemSpacing.x) * 0.5f;
 
 	TextWithWidth("ReferenceSystemLabel", "Reference space", paneWidth);
 	ImGui::SameLine();
@@ -179,7 +180,7 @@ void BuildSystemSelection(const VRState& state)
 	}
 
 	ImGui::PushItemWidth(paneWidth);
-	ImGui::Combo("##ReferenceTrackingSystem", &currentReferenceSystem, &referenceSystemsUi[0], (int)referenceSystemsUi.size());
+	ui::ComboFit("##ReferenceTrackingSystem", &currentReferenceSystem, referenceSystemsUi);
 
 	if (currentReferenceSystem != -1 && currentReferenceSystem < (int)referenceSystems.size()) {
 		AssignIfDifferent(selection.referenceTrackingSystem, referenceSystems[currentReferenceSystem]);
@@ -212,7 +213,7 @@ void BuildSystemSelection(const VRState& state)
 
 	ImGui::SameLine();
 	if (!targetSystemsUi.empty()) {
-		ImGui::Combo("##TargetTrackingSystem", &currentTargetSystem, targetSystemsUi.data(), (int)targetSystemsUi.size());
+		ui::ComboFit("##TargetTrackingSystem", &currentTargetSystem, targetSystemsUi);
 	}
 	else {
 		PlaceholderCombo("##TargetTrackingSystem", "No second tracking system");
@@ -235,13 +236,16 @@ static void BuildDeviceSelection(const VRState& state, int& initialSelected, con
 	int selected = initialSelected;
 	if (system.empty()) {
 		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-		ImGui::TextWrapped(state.trackingSystems.empty()
-		                       ? "Turn on your headset, controllers and trackers."
-							   : "Turn on the trackers you want to line up. Only one tracking system is connected.");
+		ui::TextWrapped(state.trackingSystems.empty() ? "Turn on your headset, controllers and trackers."
+		                                              : "Turn on the trackers you want to line up. Only one tracking system is connected.");
 		ImGui::PopStyleColor();
 		return;
 	}
-	ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1), "Devices from: %s", GetPrettyTrackingSystemName(system));
+	char header[256];
+	snprintf(header, sizeof header, "Devices from: %s", GetPrettyTrackingSystemName(system));
+	ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.5f, 0.5f, 1));
+	ui::TextFit(header, ImGui::GetContentRegionAvail().x);
+	ImGui::PopStyleColor();
 
 	if (selected != -1) {
 		bool matched = false;
@@ -298,7 +302,7 @@ static void BuildDeviceSelection(const VRState& state, int& initialSelected, con
 
 		if (!present) {
 			ImGui::PushID("standby");
-			ImGui::Selectable(StandbyLabel(standbyDevice), true);
+			ui::SelectableFit(StandbyLabel(standbyDevice), true);
 			ImGui::PopID();
 		}
 	}
@@ -312,10 +316,10 @@ static void BuildDeviceSelection(const VRState& state, int& initialSelected, con
 			ImGui::PushStyleColor(ImGuiCol_Text, VRSess.state == VRConnectionState::Connected
 			                                         ? ImVec4(0.9f, 0.35f, 0.35f, 1.0f)
 													 : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-			ImGui::Selectable(DeviceLabel(device, true), device.id >= 0 && selected == device.id, ImGuiSelectableFlags_Disabled);
+			ui::SelectableFit(DeviceLabel(device, true), device.id >= 0 && selected == device.id, ImGuiSelectableFlags_Disabled);
 			ImGui::PopStyleColor();
 		}
-		else if (ImGui::Selectable(DeviceLabel(device, false), selected == device.id)) {
+		else if (ui::SelectableFit(DeviceLabel(device, false), selected == device.id)) {
 			selected = device.id;
 		}
 		ImGui::PopID();
@@ -337,16 +341,21 @@ void BuildDeviceSelections(const VRState& state)
 	DeviceSelection& selection = PendingSelection();
 
 	ImGuiStyle& style = ImGui::GetStyle();
-	ImVec2 paneSize(ImGui::GetWindowContentRegionWidth() / 2 - style.FramePadding.x,
+	ImVec2 paneSize((ImGui::GetWindowContentRegionWidth() - style.ItemSpacing.x) * 0.5f,
 	                ImGui::GetTextLineHeightWithSpacing() * 5 + style.ItemSpacing.y * 4);
 
+	const ImVec2 panePadding(style.FramePadding.x, style.WindowPadding.y);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, panePadding);
 	ImGui::BeginChild("left device pane", paneSize, ImGuiChildFlags_Borders);
+	ImGui::PopStyleVar();
 	BuildDeviceSelection(state, selection.referenceID, selection.referenceTrackingSystem, selection.referenceStandby);
 	ImGui::EndChild();
 
 	ImGui::SameLine();
 
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, panePadding);
 	ImGui::BeginChild("right device pane", paneSize, ImGuiChildFlags_Borders);
+	ImGui::PopStyleVar();
 	BuildDeviceSelection(state, selection.targetID, selection.targetTrackingSystem, selection.targetStandby);
 	ImGui::EndChild();
 

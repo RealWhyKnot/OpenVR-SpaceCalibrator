@@ -1,5 +1,6 @@
 #include "stdafx.h"
 
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -7,6 +8,7 @@
 #include "CalibrationCalc.h"
 #include "CalibrationMetrics.h"
 #include "UserInterface.h"
+#include "ui/Widgets.h"
 // ImPlotPoint (*ImPlotGetter)(int idx, void* user_data);
 namespace {
 	double refTime;
@@ -184,6 +186,9 @@ namespace {
 	void SetupXAxis()
 	{
 		ImPlot::SetupAxisLimits(ImAxis_X1, -Metrics::TimeSpan, 0, ImGuiCond_Always);
+		const double step = Metrics::TimeSpan > 20.0 ? 10.0 : 5.0;
+		const int ticks = (int)std::floor(Metrics::TimeSpan / step) + 1;
+		if (ticks >= 2) ImPlot::SetupAxisTicks(ImAxis_X1, -step * (ticks - 1), 0.0, ticks);
 	}
 
 	void G_PosOffset_RawComputed()
@@ -413,10 +418,12 @@ void ShowCalibrationDebug(int rows, int cols)
 	ImGui::PushStyleColor(ImGuiCol_TableRowBg, bgCol);
 	ImGui::PushStyleColor(ImGuiCol_TableRowBgAlt, bgCol);
 	ImPlot::PushStyleColor(ImPlotCol_FrameBg, ImVec4(0, 0, 0, 0));
+	ImPlot::PushStyleVar(ImPlotStyleVar_LabelPadding, ImVec2(ImPlot::GetStyle().LabelPadding.x, std::ceil(ImGui::GetFontSize() * 0.5f)));
 
 	if (!ImGui::BeginChild("##CalibrationDebug", ImVec2(avail.x, 0.0f), ImGuiChildFlags_AutoResizeY,
 	                       ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoTitleBar)) {
 		ImGui::EndChild();
+		ImPlot::PopStyleVar(1);
 		ImPlot::PopStyleColor(1);
 		ImGui::PopStyleColor(2);
 		return;
@@ -424,6 +431,7 @@ void ShowCalibrationDebug(int rows, int cols)
 
 	if (!ImGui::BeginTable("##CalibrationDebug", cols, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchSame)) {
 		ImGui::EndChild();
+		ImPlot::PopStyleVar(1);
 		ImPlot::PopStyleColor(1);
 		ImGui::PopStyleColor(2);
 		return;
@@ -441,7 +449,7 @@ void ShowCalibrationDebug(int rows, int cols)
 			ImGui::PushID(i);
 
 			ImGui::SetNextItemWidth(ImGui::GetColumnWidth());
-			if (ImGui::BeginCombo("", graphs[curIndexes[i]].name, 0)) {
+			if (ui::BeginComboFit("", graphs[curIndexes[i]].name)) {
 				for (int j = 0; j < N_GRAPHS; j++) {
 					bool isSelected = j == curIndexes[i];
 					if (ImGui::Selectable(graphs[j].name, isSelected)) {
@@ -463,6 +471,7 @@ void ShowCalibrationDebug(int rows, int cols)
 	ImGui::EndTable();
 	ImGui::EndChild();
 
+	ImPlot::PopStyleVar(1);
 	ImPlot::PopStyleColor(1);
 	ImGui::PopStyleColor(2);
 

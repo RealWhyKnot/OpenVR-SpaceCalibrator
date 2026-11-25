@@ -29,7 +29,7 @@ namespace {
 	void DisabledWrapped(const std::string& text)
 	{
 		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-		ImGui::TextWrapped("%s", text.c_str());
+		ui::TextWrapped("%s", text.c_str());
 		ImGui::PopStyleColor();
 	}
 
@@ -50,8 +50,8 @@ namespace {
 			const spacecal::RivalDriver& rival = ctx.report.rivals[i];
 			DisabledWrapped(rival.path);
 			if (rival.kind == spacecal::RivalKind::RuntimeFolder) {
-				ImGui::TextWrapped("SteamVR loads that one because of where it sits, so it can't be unregistered. Remove or rename the "
-				                   "folder, or use the removal panel on the Settings page to delete it.");
+				ui::TextWrapped("SteamVR loads that one because of where it sits, so it can't be unregistered. Remove or rename the "
+				                "folder, or use the removal panel on the Settings page to delete it.");
 				ImGui::PushID(static_cast<int>(i));
 				if (ImGui::Button("Open folder")) {
 					OpenInExplorer(rival.path);
@@ -103,8 +103,8 @@ void DrawDriverConflictPanel()
 	ImGui::PopStyleColor();
 
 	if (blocking && ctx.report.ownDriverStale) {
-		ImGui::TextWrapped("SteamVR is running this install's own driver, but it's from a different build than this app. Close SteamVR "
-		                   "and reinstall Space Calibrator. If you built it from source, run install.ps1 again instead.");
+		ui::TextWrapped("SteamVR is running this install's own driver, but it's from a different build than this app. Close SteamVR "
+		                "and reinstall Space Calibrator. If you built it from source, run install.ps1 again instead.");
 		const std::string dll = ctx.OwnDriverDllPath();
 		if (!dll.empty()) {
 			const std::string stamp = ctx.OwnDriverDllStamp();
@@ -115,16 +115,16 @@ void DrawDriverConflictPanel()
 		}
 	}
 	else if (blocking) {
-		ImGui::TextWrapped("A different Space Calibrator driver is registered with SteamVR and answered first, so calibration can't run.");
+		ui::TextWrapped("A different Space Calibrator driver is registered with SteamVR and answered first, so calibration can't run.");
 		DrawRivals(ctx);
 		if (!ctx.report.ownRegistered) {
-			ImGui::TextWrapped("This copy isn't registered with SteamVR either. Once the other driver is gone, reinstall Space "
-			                   "Calibrator. If you built it from source, run install.ps1 instead.");
+			ui::TextWrapped("This copy isn't registered with SteamVR either. Once the other driver is gone, reinstall Space "
+			                "Calibrator. If you built it from source, run install.ps1 instead.");
 		}
 	}
 	else {
-		ImGui::TextWrapped("A second Space Calibrator driver is registered with SteamVR. Calibration works right now, but either driver "
-		                   "can answer on any reconnect, and the wrong one breaks it.");
+		ui::TextWrapped("A second Space Calibrator driver is registered with SteamVR. Calibration works right now, but either driver "
+		                "can answer on any reconnect, and the wrong one breaks it.");
 		DrawRivals(ctx);
 	}
 
@@ -133,7 +133,7 @@ void DrawDriverConflictPanel()
 	}
 
 	if (ctx.fixQueued) {
-		ImGui::TextWrapped("Queued. The other driver is unregistered once SteamVR closes.");
+		ui::TextWrapped("Queued. The other driver is unregistered once SteamVR closes.");
 	}
 	else if (ctx.report.CanUnregister()) {
 		if (ImGui::Button("Unregister the other driver")) {
@@ -153,7 +153,7 @@ void DrawDriverConflictPanel()
 
 	if (!ctx.fixError.empty()) {
 		ImGui::PushStyleColor(ImGuiCol_Text, blockingColor);
-		ImGui::TextWrapped("%s", ctx.fixError.c_str());
+		ui::TextWrapped("%s", ctx.fixError.c_str());
 		ImGui::PopStyleColor();
 	}
 

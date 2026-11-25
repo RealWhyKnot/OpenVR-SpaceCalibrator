@@ -16,6 +16,7 @@
 #include "DriverRequestCache.h"
 #include "StickSettings.h"
 #include "EmbeddedFonts.h"
+#include "HeadLockStatus.h"
 #include "LegacyInstall.h"
 #include "Updater.h"
 #include "UserInterface.h"
@@ -27,6 +28,7 @@
 #include "ui/Sidebar.h"
 #include "ui/Style.h"
 #include "ui/UiCommon.h"
+#include "ui/Widgets.h"
 
 #include <algorithm>
 #include <chrono>
@@ -39,8 +41,10 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <span>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -585,7 +589,8 @@ namespace items {
 	const Item* Find(const char* label, int occurrence = 0)
 	{
 		for (const Item& item : list) {
-			if (item.label == label && occurrence-- == 0) return &item;
+			const std::string_view shown = std::string_view(item.label).substr(0, item.label.find("###"));
+			if ((item.label == label || shown == label) && occurrence-- == 0) return &item;
 		}
 		return nullptr;
 	}
@@ -858,12 +863,13 @@ namespace candidate {
 namespace {
 
 	constexpr int kFramesPerSecond = 90;
+	float displayWidth = 1200.0f;
 	float displayHeight = 800.0f;
 
 	void BeginFrame()
 	{
 		ImGuiIO& io = ImGui::GetIO();
-		io.DisplaySize = ImVec2(1200.0f, displayHeight);
+		io.DisplaySize = ImVec2(displayWidth, displayHeight);
 		io.DeltaTime = 1.0f / kFramesPerSecond;
 		if (GImGui->TestEngineHookItems) {
 			items::rects.clear();
@@ -2426,6 +2432,370 @@ namespace {
 		DriverConflictCtx.report = spacecal::ConflictReport{};
 	}
 
+	bool KeepsUtf8Prefix(std::string_view whole, std::string_view shown)
+	{
+		std::string_view kept = shown;
+		if (shown.size() != whole.size() && kept.ends_with("...")) kept.remove_suffix(3);
+		if (!whole.starts_with(kept)) return false;
+		return kept.size() == whole.size() || ((unsigned char)whole[kept.size()] & 0xC0) != 0x80;
+	}
+
+	float TextWidth(std::string_view text)
+	{
+		return ImGui::CalcTextSize(text.data(), text.data() + text.size()).x;
+	}
+
+	void TestFitText()
+	{
+		const float nan = std::numeric_limits<float>::quiet_NaN();
+		const float inf = std::numeric_limits<float>::infinity();
+		bool emptyKept = false, shortKept = false, longFits = false, longEllipsis = false, utf8Safe = true, utf8Fits = true;
+		bool nanKept = false, infKept = false, tinyEllipsis = false, newlineCut = false, spacesTrimmed = false;
+		ContentFrame([&] {
+			std::string storage;
+			emptyKept = ui::FitText("", 100.0f, storage).empty() && ui::FitText(std::string_view(), nan, storage).empty();
+			const char* shortText = "Tundra Tracker";
+			const std::string_view shortOut = ui::FitText(shortText, 1000.0f, storage);
+			shortKept = shortOut.data() == shortText && shortOut.size() == std::strlen(shortText);
+			const std::string longText(400, 'W');
+			const std::string_view longOut = ui::FitText(longText, 200.0f, storage);
+			longFits = TextWidth(longOut) <= 201.0f;
+			longEllipsis = longOut.size() > 3 && longOut.size() < longText.size() && longOut.ends_with("...");
+			std::string multi;
+			for (int i = 0; i < 40; ++i)
+				multi += "Tr\xC3\xA4"
+				         "\xE8\xBF\xBD"
+				         "\xF0\x9F\x98\x80 ";
+			const float ellipsis = TextWidth("...");
+			for (int step = 0; step <= 466; ++step) {
+				const float width = (float)step * 1.5f;
+				const std::string_view out = ui::FitText(multi, width, storage);
+				utf8Safe = utf8Safe && KeepsUtf8Prefix(multi, out);
+				if (width >= ellipsis) utf8Fits = utf8Fits && TextWidth(out) <= width + 1.0f;
+			}
+			nanKept = ui::FitText(longText, nan, storage).size() == longText.size();
+			infKept = ui::FitText(longText, inf, storage).size() == longText.size();
+			tinyEllipsis = ui::FitText(longText, 0.0f, storage) == "..." && ui::FitText(longText, -50.0f, storage) == "..." &&
+			               ui::FitText(longText, -inf, storage) == "...";
+			newlineCut = ui::FitText("first line\nsecond line", 1000.0f, storage) == "first line...";
+			const std::string spaced = "Alpha" + std::string(40, ' ') + "Omega";
+			spacesTrimmed = ui::FitText(spaced, TextWidth("Alpha") + TextWidth("          "), storage) == "Alpha...";
+		});
+		std::printf(
+		    "INFO FitText: empty kept %s, short kept without copy %s, long cut with ellipsis %s and fits %s, UTF-8 cut on code point "
+		    "boundaries %s and fits %s, NaN and infinite width keep text %s %s, no room gives ellipsis %s, cuts at newline %s, "
+		    "trims spaces before ellipsis %s\n",
+		    emptyKept ? "yes" : "NO", shortKept ? "yes" : "NO", longEllipsis ? "yes" : "NO", longFits ? "yes" : "NO",
+		    utf8Safe ? "yes" : "NO", utf8Fits ? "yes" : "NO", nanKept ? "yes" : "NO", infKept ? "yes" : "NO", tinyEllipsis ? "yes" : "NO",
+		    newlineCut ? "yes" : "NO", spacesTrimmed ? "yes" : "NO");
+		PERF_CHECK(emptyKept);
+		PERF_CHECK(shortKept);
+		PERF_CHECK(longFits);
+		PERF_CHECK(longEllipsis);
+		PERF_CHECK(utf8Safe);
+		PERF_CHECK(utf8Fits);
+		PERF_CHECK(nanKept);
+		PERF_CHECK(infKept);
+		PERF_CHECK(tinyEllipsis);
+		PERF_CHECK(newlineCut);
+		PERF_CHECK(spacesTrimmed);
+	}
+
+	void TestSizingHelpers()
+	{
+		const float nan = std::numeric_limits<float>::quiet_NaN();
+		const float inf = std::numeric_limits<float>::infinity();
+		bool proseCaps = false, proseNarrow = true, proseFloor = false, tallestEmpty = false, tallestWraps = false, tallestNoWrap = false;
+		bool columnsExact = false, columnsDivisor = false, columnsNone = false, columnsHostile = false, labelColumns = false;
+		bool labelHidden = false, labelEmpty = false;
+		float measureEms = 0.0f;
+		ContentFrame([&] {
+			const float font = ImGui::GetFontSize();
+			const float measure = ui::ProseWidth(1.0e9f);
+			measureEms = measure / font;
+			proseCaps = measureEms >= 30.0f && measureEms <= 40.0f && ui::ProseWidth(nan) == measure && ui::ProseWidth(inf) == measure;
+			for (int step = 0; 1.0f + (float)step * 37.0f < measure; ++step) {
+				const float width = 1.0f + (float)step * 37.0f;
+				proseNarrow = proseNarrow && ui::ProseWidth(width) == width;
+			}
+			proseFloor = ui::ProseWidth(0.0f) == 1.0f && ui::ProseWidth(-40.0f) == 1.0f && ui::ProseWidth(-inf) == 1.0f;
+
+			const std::vector<std::string> none;
+			const std::vector<std::string> texts = {"Short.",
+			                                        "A status line long enough that it has to wrap onto more than one line here."};
+			const float line = ImGui::GetTextLineHeight();
+			tallestEmpty = ui::TallestWrapped(none, 200.0f) == 0.0f;
+			const float wrapped = ui::TallestWrapped(texts, 200.0f);
+			tallestWraps = wrapped >= line * 2.0f && wrapped == ImGui::CalcTextSize(texts[1].c_str(), nullptr, false, 200.0f).y;
+			tallestNoWrap = ui::TallestWrapped(texts, nan) == line && ui::TallestWrapped(texts, inf) == line &&
+			                ui::TallestWrapped(texts, 0.0f) == line && ui::TallestWrapped(texts, -10.0f) == line;
+
+			const float spacing = ImGui::GetStyle().ItemSpacing.x;
+			columnsExact = ui::FittingColumns(4, 100.0f, 400.0f + 3.0f * spacing) == 4 && ui::FittingColumns(4, 100.0f, inf) == 4;
+			columnsDivisor = ui::FittingColumns(4, 100.0f, 400.0f + 3.0f * spacing - 1.0f) == 2;
+			columnsNone = ui::FittingColumns(3, 100.0f, 200.0f + spacing) == 1;
+			columnsHostile = ui::FittingColumns(4, 100.0f, nan) == 1 && ui::FittingColumns(4, nan, 1.0e6f) == 1 &&
+			                 ui::FittingColumns(0, 100.0f, 1.0e6f) == 1 && ui::FittingColumns(-3, 100.0f, 1.0e6f) == 1 &&
+			                 ui::FittingColumns(4, 100.0f, -1.0e6f) == 1;
+			const float pad = ImGui::GetStyle().FramePadding.x * 2.0f;
+			const float cell = ImGui::CalcTextSize("Wide label").x + pad;
+			labelColumns = ui::FittingColumns({"Wide label", "B"}, cell * 2.0f + spacing) == 2 &&
+			               ui::FittingColumns({"Wide label", "B"}, cell * 2.0f + spacing - 1.0f) == 1;
+			labelHidden =
+			    ui::FittingColumns({"Wide label##with a very long hidden id suffix", "B", nullptr}, cell * 3.0f + spacing * 2.0f) == 3;
+			labelEmpty = ui::FittingColumns(std::initializer_list<const char*>{}, 1.0e6f) == 1;
+		});
+		std::printf(
+		    "INFO sizing: prose measure %.1f em and NaN/inf safe %s, narrower width kept %s, floor of 1 px %s, tallest of none 0 %s, "
+		    "tallest wraps %s, bad wrap width means no wrap %s, columns exact %s, divisor only %s, none fit %s, hostile input %s, "
+		    "label columns %s, hidden ## part ignored %s, empty labels %s\n",
+		    measureEms, proseCaps ? "yes" : "NO", proseNarrow ? "yes" : "NO", proseFloor ? "yes" : "NO", tallestEmpty ? "yes" : "NO",
+		    tallestWraps ? "yes" : "NO", tallestNoWrap ? "yes" : "NO", columnsExact ? "yes" : "NO", columnsDivisor ? "yes" : "NO",
+		    columnsNone ? "yes" : "NO", columnsHostile ? "yes" : "NO", labelColumns ? "yes" : "NO", labelHidden ? "yes" : "NO",
+		    labelEmpty ? "yes" : "NO");
+		PERF_CHECK(proseCaps);
+		PERF_CHECK(proseNarrow);
+		PERF_CHECK(proseFloor);
+		PERF_CHECK(tallestEmpty);
+		PERF_CHECK(tallestWraps);
+		PERF_CHECK(tallestNoWrap);
+		PERF_CHECK(columnsExact);
+		PERF_CHECK(columnsDivisor);
+		PERF_CHECK(columnsNone);
+		PERF_CHECK(columnsHostile);
+		PERF_CHECK(labelColumns);
+		PERF_CHECK(labelHidden);
+		PERF_CHECK(labelEmpty);
+	}
+
+	float LabelStartX(const ImDrawList* list, const ImFontGlyph* glyph)
+	{
+		for (const ImDrawVert& v : list->VtxBuffer) {
+			if (v.uv.x == glyph->U0 && v.uv.y == glyph->V0) return v.pos.x - glyph->X0;
+		}
+		return std::numeric_limits<float>::quiet_NaN();
+	}
+
+	bool TooltipShown()
+	{
+		for (ImGuiWindow* window : GImGui->Windows) {
+			if (window->Active && !window->Hidden && (window->Flags & ImGuiWindowFlags_Tooltip)) return true;
+		}
+		return false;
+	}
+
+	void TestLayoutWidgets()
+	{
+		const std::vector<std::string> cases = {"Locked.",
+		                                        "Learning how the tracker sits on your headset, which needs a few more seconds of looking "
+		                                        "around before it can lock."};
+		float noteShort = 0.0f, noteLong = 0.0f, noteBare = 0.0f, noteBareLong = 0.0f;
+		float checkboxOffset = 0.0f, treeOffset = 0.0f, indent = 0.0f, gapWith = 0.0f, gapWithout = 0.0f, spacingY = 0.0f;
+		auto noteAt = [&](const char* id, const std::string& text, std::span<const std::string> reserve) {
+			ImGui::BeginChild(id, ImVec2(260.0f, 220.0f));
+			ui::Note("note", ui::NoteTone::Ok, text.c_str(), reserve);
+			ImGui::Button("after");
+			const float y = ImGui::GetItemRectMin().y - ImGui::GetWindowPos().y;
+			ImGui::EndChild();
+			return y;
+		};
+		ContentFrame([&] {
+			noteShort = noteAt("short", cases[0], cases);
+			ImGui::SameLine();
+			noteLong = noteAt("long", cases[1], cases);
+			ImGui::SameLine();
+			noteBare = noteAt("bare", cases[0], {});
+			ImGui::SameLine();
+			noteBareLong = noteAt("barelong", cases[1], {});
+
+			const ImFontGlyph* glyph = ImGui::GetFont()->FindGlyph('W');
+			bool value = false;
+			ImGui::BeginChild("checkbox", ImVec2(300.0f, 60.0f));
+			ImGui::Checkbox("W", &value);
+			checkboxOffset = LabelStartX(ImGui::GetWindowDrawList(), glyph) - ImGui::GetItemRectMin().x;
+			ImGui::EndChild();
+			ImGui::BeginChild("tree", ImVec2(300.0f, 60.0f));
+			if (ui::TreeNode("W", ImGuiTreeNodeFlags_SpanAvailWidth)) ImGui::TreePop();
+			treeOffset = LabelStartX(ImGui::GetWindowDrawList(), glyph) - ImGui::GetItemRectMin().x;
+			ImGui::EndChild();
+			indent = ui::CheckboxLabelIndent();
+
+			spacingY = ImGui::GetStyle().ItemSpacing.y;
+			ImGui::Button("first");
+			float top = ImGui::GetItemRectMax().y;
+			ImGui::Button("second");
+			gapWithout = ImGui::GetItemRectMin().y - top;
+			top = ImGui::GetItemRectMax().y;
+			ui::GroupGap();
+			ImGui::Button("third");
+			gapWith = ImGui::GetItemRectMin().y - top;
+		});
+		const bool reserved = noteShort == noteLong && noteShort == noteBareLong;
+		const bool reserveMatters = noteBare < noteBareLong;
+		const bool labelsShareIndent = checkboxOffset == indent && treeOffset == indent;
+		const bool gapAddsSpacing = gapWithout == spacingY && gapWith == spacingY * 3.0f;
+		std::printf(
+		    "INFO layout widgets: note keeps next item at %.0f/%.0f px with reserve (%.0f/%.0f without) %s, checkbox and tree labels at "
+		    "%.1f/%.1f px vs indent %.1f %s, group gap %.0f vs %.0f px %s\n",
+		    noteShort, noteLong, noteBare, noteBareLong, reserved && reserveMatters ? "yes" : "NO", checkboxOffset, treeOffset, indent,
+		    labelsShareIndent ? "yes" : "NO", gapWith, gapWithout, gapAddsSpacing ? "yes" : "NO");
+		PERF_CHECK(reserved);
+		PERF_CHECK(reserveMatters);
+		PERF_CHECK(labelsShareIndent);
+		PERF_CHECK(gapAddsSpacing);
+	}
+
+	void TestFitWidgets()
+	{
+		const std::string longLabel = "Custom Driver Tracker | CUSTOM-000000000000000000000000000000000001";
+		const std::string longText = "a_very_long_custom_tracking_system_driver_name_from_a_community_driver";
+		float childWidth = 220.0f;
+		ImGuiID longId = 0, shortId = 0;
+		ImRect longRect, shortRect, textRect, comboRect;
+		int current = 0;
+		bool changed = false;
+		const char* systems[] = {"SteamVR Tracking", "Second system"};
+		std::string log;
+		auto draw = [&] {
+			BeginFrame();
+			ImGui::LogBegin(ImGuiLogFlags_OutputBuffer, 0);
+			ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+			ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize, ImGuiCond_Always);
+			ImGui::Begin("fit widgets", nullptr, bareWindowFlags);
+			ImGui::BeginChild("fit", ImVec2(childWidth, 300.0f));
+			ui::SelectableFit(longLabel.c_str(), false);
+			longId = ImGui::GetItemID();
+			longRect = GImGui->LastItemData.Rect;
+			ui::SelectableFit("Short", false);
+			shortId = ImGui::GetItemID();
+			shortRect = GImGui->LastItemData.Rect;
+			ui::TextFit(longText.c_str(), 150.0f);
+			textRect = GImGui->LastItemData.Rect;
+			ImGui::SetNextItemWidth(-FLT_MIN);
+			if (ui::ComboFit("##systems", &current, systems)) changed = true;
+			comboRect = GImGui->LastItemData.Rect;
+			ImGui::EndChild();
+			ImGui::End();
+			log = GImGui->LogBuffer.c_str();
+			ImGui::LogFinish();
+			ImGui::Render();
+		};
+		auto hover = [&](const ImRect& rect, const std::string& expected) {
+			ImGui::GetIO().AddMousePosEvent(rect.GetCenter().x, rect.GetCenter().y);
+			for (int i = 0; i < 3; ++i)
+				draw();
+			const bool shown = TooltipShown() && (expected.empty() || log.find(expected) != std::string::npos);
+			ImGui::GetIO().AddMousePosEvent(-1000.0f, -1000.0f);
+			draw();
+			return shown;
+		};
+
+		draw();
+		draw();
+		const ImGuiID narrowId = longId;
+		const std::string shownLabel = log.substr(0, log.find_first_of("\r\n"));
+		BeginFrame();
+		const float shownWidth = TextWidth(shownLabel);
+		ImGui::EndFrame();
+		const bool longCut = shownLabel.size() < longLabel.size() && shownLabel.ends_with("...") &&
+		                     longLabel.starts_with(shownLabel.substr(0, shownLabel.size() - 3)) && shownWidth <= childWidth;
+		const bool textCut = textRect.GetWidth() <= 151.0f;
+		const bool longTip = hover(longRect, longLabel);
+		const bool shortNoTip = !hover(shortRect, "");
+		const bool textTip = hover(textRect, longText);
+		childWidth = 1100.0f;
+		draw();
+		draw();
+		const bool stableId = longId == narrowId && shortId != 0;
+		const bool wideNoTip = !hover(longRect, "");
+		childWidth = 220.0f;
+		draw();
+		GImGui->TestEngineHookItems = true;
+		ClickAt(comboRect.GetCenter(), draw);
+		const items::Item* second = items::Find("Second system###fit");
+		const bool listed = second != nullptr;
+		if (second) ClickAt(second->rect.GetCenter(), draw);
+		GImGui->TestEngineHookItems = false;
+		const bool picked = current == 1 && changed;
+		std::printf(
+		    "INFO fit widgets: long selectable cut %s with tooltip %s, short has no tooltip %s, text cut %s with tooltip %s, id stable "
+		    "across widths %s, no tooltip once it fits %s, combo lists %s and picks %s\n",
+		    longCut ? "yes" : "NO", longTip ? "yes" : "NO", shortNoTip ? "yes" : "NO", textCut ? "yes" : "NO", textTip ? "yes" : "NO",
+		    stableId ? "yes" : "NO", wideNoTip ? "yes" : "NO", listed ? "yes" : "NO", picked ? "yes" : "NO");
+		PERF_CHECK(longCut);
+		PERF_CHECK(longTip);
+		PERF_CHECK(shortNoTip);
+		PERF_CHECK(textCut);
+		PERF_CHECK(textTip);
+		PERF_CHECK(stableId);
+		PERF_CHECK(wideNoTip);
+		PERF_CHECK(listed);
+		PERF_CHECK(picked);
+	}
+
+	void TestHeadLockStatusKeepsLayout()
+	{
+		Connect();
+		ResetCalibration();
+		ui::SetPage(ui::Page::Calibration);
+		CalCtx.calibrationMode = spacecal::CalibrationMode::HeadLock;
+		CalCtx.state = CalibrationState::Continuous;
+		struct Stage
+		{
+			spacecal::HeadLockStage stage;
+			double stageSeconds;
+			double relockWaitSeconds;
+		};
+		const Stage stages[] = {{spacecal::HeadLockStage::LearningMount, 5.0, 0.0},
+		                        {spacecal::HeadLockStage::LearningMount, spacecal::kHeadLockSlowLearnSeconds + 1.0, 0.0},
+		                        {spacecal::HeadLockStage::Settling, 1.0, 0.0},
+		                        {spacecal::HeadLockStage::RelockHold, 1.0, 239.2},
+		                        {spacecal::HeadLockStage::Locked, 1.0, 0.0},
+		                        {spacecal::HeadLockStage::Handback, 1.0, 0.0}};
+		bool steady = true, textsDiffer = false;
+		for (const float width : {700.0f, 900.0f, 1200.0f}) {
+			displayWidth = width;
+			float firstY = -1.0f, lowest = FLT_MAX, highest = 0.0f;
+			for (const Stage& s : stages) {
+				stubs::headLock = spacecal::HeadLockReport();
+				stubs::headLock.mode = spacecal::CalibrationMode::HeadLock;
+				stubs::headLock.stage = s.stage;
+				stubs::headLock.stageSeconds = s.stageSeconds;
+				stubs::headLock.relockWaitSeconds = s.relockWaitSeconds;
+				stubs::headLock.driverStatusValid = true;
+				GImGui->TestEngineHookItems = true;
+				MainFrame();
+				MainFrame();
+				const items::Item* hide = items::Find("Hide tracker");
+				GImGui->TestEngineHookItems = false;
+				ImGuiWindow* content = nullptr;
+				for (ImGuiWindow* window : GImGui->Windows) {
+					if (std::strstr(window->Name, "/content_") && window->Active) content = window;
+				}
+				if (!hide || !content) {
+					steady = false;
+					continue;
+				}
+				if (firstY < 0.0f) firstY = hide->rect.Min.y;
+				steady = steady && hide->rect.Min.y == firstY;
+				BeginFrame();
+				const std::string text = spacecal::HeadLockStatusFor(stubs::headLock, true).text;
+				const float wrap = ui::ProseWidth(content->ContentRegionRect.GetWidth() - 20.0f);
+				const float height = ImGui::CalcTextSize(text.c_str(), nullptr, false, wrap).y;
+				ImGui::EndFrame();
+				lowest = std::min(lowest, height);
+				highest = std::max(highest, height);
+			}
+			textsDiffer = textsDiffer || highest > lowest;
+		}
+		displayWidth = 1200.0f;
+		stubs::headLock = spacecal::HeadLockReport();
+		ResetCalibration();
+		std::printf("INFO head-lock status: rows below stay put across stages at 700/900/1200 px %s, stage texts differ in height %s\n",
+		            steady ? "yes" : "NO", textsDiffer ? "yes" : "NO");
+		PERF_CHECK(steady);
+		PERF_CHECK(textsDiffer);
+	}
 }
 
 int main()
@@ -2448,6 +2818,11 @@ int main()
 	TestCancelRestoresSelection();
 	TestCloseAfterFailureRestoresSelection();
 	TestCalibrationModeSelector();
+	TestFitText();
+	TestSizingHelpers();
+	TestLayoutWidgets();
+	TestFitWidgets();
+	TestHeadLockStatusKeepsLayout();
 	TestSuccessKeepsSelection();
 	TestChaperoneCopyKeepsSavedBounds();
 	TestUpdatePromptWaitsForOtherPopups();
