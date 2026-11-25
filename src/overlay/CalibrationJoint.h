@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <iterator>
+#include <limits>
 #include <vector>
 
 namespace jointcal {
@@ -22,6 +23,10 @@ namespace jointcal {
 
 	constexpr double kDeg = 3.14159265358979323846 / 180.0;
 	constexpr double kDefaultHuberK = 1.345 * 1.7320508075688772;
+	constexpr double kNoiseFloorR = 0.152 * kDeg;
+	constexpr double kNoiseFloorT = 1.51e-3;
+	constexpr double kWellDeterminedRot = 0.5 * kDeg;
+	constexpr double kWellDeterminedTrans = 2.0e-3;
 
 	struct Sample
 	{
@@ -370,6 +375,37 @@ namespace jointcal {
 	inline SolveResult JointSolve(const std::vector<Sample>& samples, bool robust = true, double huberK = kDefaultHuberK)
 	{
 		return JointSolve(samples.begin(), samples.end(), 1, nullptr, robust, huberK);
+	}
+
+	template <typename It> double MountSpread(It first, It last, int stride, const SolveResult& r, double huberK = kDefaultHuberK)
+	{
+		constexpr double kUnknown = std::numeric_limits<double>::infinity();
+		if (!r.ok || stride < 1 || !ValidState(r.state) || !std::isfinite(r.sigR) || !std::isfinite(r.sigT)) return kUnknown;
+		if (std::distance(first, last) < 8 * static_cast<std::ptrdiff_t>(stride)) return kUnknown;
+		Weights w;
+		w.sigR = std::max(kNoiseFloorR, r.sigR);
+		w.sigT = std::max(kNoiseFloorT, r.sigT);
+		w.huberK = huberK;
+		Mat12 H = Mat12::Zero();
+		Vec12 g = Vec12::Zero();
+		Accumulate(first, last, stride, r.state, w, H, g);
+		if (!H.allFinite()) return kUnknown;
+		Eigen::LLT<Mat12> llt(H);
+		if (llt.info() != Eigen::Success) return kUnknown;
+		const Mat12 P = llt.solve(Mat12::Identity());
+		if (!P.allFinite()) return kUnknown;
+		Vec6 s;
+		s << Vec3::Constant(1.0 / kWellDeterminedRot), Vec3::Constant(1.0 / kWellDeterminedTrans);
+		Mat6 N = s.asDiagonal() * P.block<6, 6>(6, 6) * s.asDiagonal();
+		N = 0.5 * (N + N.transpose()).eval();
+		Eigen::SelfAdjointEigenSolver<Mat6> es(N, Eigen::EigenvaluesOnly);
+		if (es.info() != Eigen::Success || !(es.eigenvalues().minCoeff() > 0)) return kUnknown;
+		return es.eigenvalues().maxCoeff();
+	}
+
+	template <typename It> bool WellDetermined(It first, It last, int stride, const SolveResult& r)
+	{
+		return MountSpread(first, last, stride, r) <= 1.0;
 	}
 
 }

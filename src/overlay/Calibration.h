@@ -190,14 +190,16 @@ struct CalibrationContext
 		filterMountTrusted = false;
 	}
 
-	bool MountSeed(bool filterEngine, Eigen::AffineCompact3d& pose) const
+	bool MountSeed(bool filterEngine, Eigen::AffineCompact3d& pose, bool& trusted) const
 	{
 		if (filterEngine && filterMountTrusted) {
 			pose = filterMount;
+			trusted = true;
 			return true;
 		}
 		pose = refToTargetPose;
-		return !filterEngine && relativePosCalibrated;
+		trusted = !filterEngine && relativePosCalibrated;
+		return relativePosCalibrated;
 	}
 
 	size_t SampleCount()

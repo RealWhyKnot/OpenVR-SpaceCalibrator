@@ -19,11 +19,13 @@ namespace jointcal {
 		static constexpr int kWins = 6;
 		static constexpr int kLadder = 6;
 
-		double sigR = 0.152 * kDeg, sigT = 1.51e-3, iatR = 80.1, iatT = 214.4;
+		double sigR = kNoiseFloorR, sigT = kNoiseFloorT, iatR = 80.1, iatT = 214.4;
 		double huberK = kDefaultHuberK;
 		double qRc = 1.577e-9, qHead = 2.399e-9, qXr = 1.766e-9, qXt = 3.886e-10;
 		Vec3 px0Rot = Vec3(0.344, 0.455, 1.962) * kDeg;
 		Vec3 px0Tr = Vec3(2.24e-3, 2.51e-3, 2.36e-3);
+		Vec3 pxUnknownRot = Vec3::Constant(10.0 * kDeg);
+		Vec3 pxUnknownTr = Vec3::Constant(0.15);
 		Vec3 pxStepRot = Vec3(0.274, 0.363, 1.229) * kDeg;
 		double sigTilt0 = 0.343 * kDeg, sigTiltStep = 0.115 * kDeg;
 		std::array<int, kWins> wins = {1, 2, 4, 8, 16, 32};
@@ -31,7 +33,8 @@ namespace jointcal {
 		std::array<int, kLadder> ladder = {160, 320, 640, 1280, 2560, 3840};
 		int checkEvery = 8;
 		int checkUse = 480;
-		double waldThr = 1457.0;
+		double waldThr = 22.458;
+		double settleEig = 4.0;
 		bool lockRelative = false;
 		bool asyncCheck = false;
 	};
@@ -213,7 +216,10 @@ namespace jointcal {
 			Mat6 Pxx = Mat6::Zero();
 			if (first) {
 				Vec6 d;
-				d << cfg.px0Rot.cwiseAbs2(), cfg.px0Tr.cwiseAbs2();
+				if (trusted_)
+					d << cfg.px0Rot.cwiseAbs2(), cfg.px0Tr.cwiseAbs2();
+				else
+					d << cfg.pxUnknownRot.cwiseAbs2(), cfg.pxUnknownTr.cwiseAbs2();
 				Pxx = d.asDiagonal();
 			}
 			else {
@@ -284,13 +290,24 @@ namespace jointcal {
 			return false;
 		}
 
-		bool MountObservable(const Mat12& P) const
+		bool MountObservable(const Mat12& P, double limit = 1.0) const
 		{
 			Vec6 s0;
 			s0 << cfg.px0Rot, cfg.px0Tr;
 			const Mat6 N = s0.cwiseInverse().asDiagonal() * P.block<6, 6>(6, 6) * s0.cwiseInverse().asDiagonal();
 			Eigen::SelfAdjointEigenSolver<Mat6> es(N);
-			return es.info() == Eigen::Success && es.eigenvalues().maxCoeff() <= 1.0;
+			return es.info() == Eigen::Success && es.eigenvalues().maxCoeff() <= limit;
+		}
+
+		void AdoptMount(const MountCandidate& cand, double wald)
+		{
+			st_ = cand.r.state;
+			P_ = cand.P;
+			armed_ = false;
+			trusted_ = true;
+			hist_.clear();
+			job_.reset();
+			ev_ = {FilterEvent::MountReplace, cand.m, wald};
 		}
 
 		template <typename Iter> static MountCandidate Evaluate(const FilterConfig& c, Iter a, Iter b, int stride, int m)
@@ -319,33 +336,26 @@ namespace jointcal {
 		{
 			if (!cand.ok || TripsOnLatest(cand.r.state, cand.P)) return false;
 			const State& state = cand.r.state;
-			const Mat12& P = cand.P;
 			Vec6 d;
 			d.head<3>() = Log(st_.Rx.transpose() * state.Rx);
 			d.tail<3>() = state.x - st_.x;
-			const Mat6 S = P_.block<6, 6>(6, 6) + P.block<6, 6>(6, 6);
+			const Mat6 S = P_.block<6, 6>(6, 6) + cand.P.block<6, 6>(6, 6);
 			Eigen::LDLT<Mat6> ldlt(S);
 			if (ldlt.info() != Eigen::Success || !ldlt.isPositive()) return false;
 			const double wald = d.dot(ldlt.solve(d));
 			if (!std::isfinite(wald)) return false;
-			if (wald > cfg.waldThr) {
-				st_ = state;
-				P_ = P;
-				armed_ = false;
-				trusted_ = true;
-				hist_.clear();
-				job_.reset();
-				ev_ = {FilterEvent::MountReplace, cand.m, wald};
+			const bool informative = MountObservable(cand.P);
+			const bool settled = MountObservable(P_, cfg.settleEig);
+			if (!informative && (trusted_ || wald > cfg.waldThr || !settled)) return false;
+			if (wald > cfg.waldThr || (!trusted_ && !settled)) {
+				AdoptMount(cand, wald);
 				return true;
 			}
-			if (MountObservable(P)) {
-				armed_ = false;
-				trusted_ = true;
-				job_.reset();
-				ev_ = {FilterEvent::MountConfirm, cand.m, wald};
-				return true;
-			}
-			return false;
+			armed_ = false;
+			trusted_ = true;
+			job_.reset();
+			ev_ = {FilterEvent::MountConfirm, cand.m, wald};
+			return true;
 		}
 
 		bool Rung(std::size_t li, int& m, int& stride) const

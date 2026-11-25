@@ -31,7 +31,7 @@ namespace calrec {
 		void OnClear() override;
 		void OnSample(const Sample& sample) override;
 		void OnShift() override;
-		void OnRelative(const Eigen::AffineCompact3d& transform, bool calibrated) override;
+		void OnRelative(const Eigen::AffineCompact3d& transform, bool calibrated, bool mountTrusted) override;
 		void OnSolve(const CalibrationCalc& calc, const SolveCall& call, bool returned, bool lerp) override;
 
 	private:

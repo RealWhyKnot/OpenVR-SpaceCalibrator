@@ -186,10 +186,15 @@ namespace calrec {
 			if (kind == "relative") {
 				bool calibrated = false;
 				Eigen::AffineCompact3d transform;
-				if (!reader.Flag(calibrated) || !reader.Transform(transform) || !reader.AtEnd()) {
+				if (!reader.Flag(calibrated) || !reader.Transform(transform)) {
 					return "relative needs a calibrated flag and 12 numbers";
 				}
-				calc.setRelativeTransformation(transform, calibrated);
+				bool mountTrusted = calibrated;
+				LineReader rest = reader;
+				if (!rest.AtEnd() && (!reader.Flag(mountTrusted) || !reader.AtEnd())) {
+					return "relative needs a calibrated flag, 12 numbers and an optional trusted flag";
+				}
+				calc.setRelativeTransformation(transform, calibrated, mountTrusted);
 				return {};
 			}
 			if (kind == "state") {
@@ -232,7 +237,7 @@ namespace calrec {
 	{
 		out_ << kMagic << ' ' << kFormatVersion << '\n';
 		OnClear();
-		OnRelative(calc.RelativeTransformation(), calc.isRelativeTransformationCalibrated());
+		OnRelative(calc.RelativeTransformation(), calc.isRelativeTransformationCalibrated(), calc.isMountTrusted());
 		for (const Sample& sample : calc.Samples()) {
 			OnSample(sample);
 		}
@@ -265,11 +270,12 @@ namespace calrec {
 		out_ << "shift\n";
 	}
 
-	void Recorder::OnRelative(const Eigen::AffineCompact3d& transform, bool calibrated)
+	void Recorder::OnRelative(const Eigen::AffineCompact3d& transform, bool calibrated, bool mountTrusted)
 	{
 		out_ << "relative";
 		PutFlag(out_, calibrated);
 		PutTransform(out_, transform);
+		PutFlag(out_, mountTrusted);
 		out_ << '\n';
 	}
 

@@ -91,7 +91,7 @@ public:
 	virtual void OnClear() = 0;
 	virtual void OnSample(const Sample& sample) = 0;
 	virtual void OnShift() = 0;
-	virtual void OnRelative(const Eigen::AffineCompact3d& transform, bool calibrated) = 0;
+	virtual void OnRelative(const Eigen::AffineCompact3d& transform, bool calibrated, bool mountTrusted) = 0;
 	virtual void OnSolve(const CalibrationCalc& calc, const SolveCall& call, bool returned, bool lerp) = 0;
 };
 
@@ -149,12 +149,20 @@ public:
 
 	bool isRelativeTransformationCalibrated() const { return m_relativePosCalibrated; }
 
+	bool isMountTrusted() const { return m_mountTrusted; }
+
 	void setRelativeTransformation(const Eigen::AffineCompact3d transform, bool calibrated)
+	{
+		setRelativeTransformation(transform, calibrated, calibrated);
+	}
+
+	void setRelativeTransformation(const Eigen::AffineCompact3d transform, bool calibrated, bool mountTrusted)
 	{
 		m_refToTargetPose = transform;
 		m_relativePosCalibrated = calibrated;
+		m_mountTrusted = calibrated && mountTrusted;
 		SeedFilter();
-		if (observer) observer->OnRelative(transform, calibrated);
+		if (observer) observer->OnRelative(transform, calibrated, m_mountTrusted);
 	}
 
 	const jointcal::JointFilter& Filter() const { return m_filter; }
@@ -201,6 +209,7 @@ private:
 	bool m_isValid;
 	Eigen::AffineCompact3d m_estimatedTransformation = Eigen::AffineCompact3d::Identity();
 	bool m_relativePosCalibrated = false;
+	bool m_mountTrusted = false;
 
 	/*
 	 * This affine transform estimates the pose of the target within the reference device's local pose space.

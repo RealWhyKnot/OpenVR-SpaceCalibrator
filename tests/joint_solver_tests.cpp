@@ -362,6 +362,160 @@ namespace {
 		}
 	}
 
+	enum class Motion
+	{
+		Head,
+		YawOnly,
+		PitchOnly,
+		SingleAxis,
+		TranslationOnly,
+	};
+
+	const char* MotionName(Motion m)
+	{
+		switch (m) {
+			case Motion::Head: return "head";
+			case Motion::YawOnly: return "yaw only";
+			case Motion::PitchOnly: return "pitch only";
+			case Motion::SingleAxis: return "single tilted axis";
+			case Motion::TranslationOnly: return "translation only";
+		}
+		return "?";
+	}
+
+	Dataset MakeMotionDataset(Motion motion, int count, unsigned seed, const Eigen::AffineCompact3d& mount, double wobbleDeg = 0.0)
+	{
+		Dataset d;
+		d.calibration = Eigen::Translation3d(0.5, 0.2, -1.0) * Eigen::AngleAxisd(31.0 * jointcal::kDeg, Eigen::Vector3d::UnitY());
+		d.mount = mount;
+		std::mt19937 rng(seed);
+		std::mt19937 noiseRng(seed + 1);
+		std::uniform_real_distribution<double> unit(-1.0, 1.0);
+		std::normal_distribution<double> gauss(0.0, 1.0);
+		const Eigen::Vector3d tilted = Eigen::Vector3d(0.3, 1.0, 0.4).normalized();
+		const Eigen::Matrix3d facing = Eigen::Matrix3d(Eigen::AngleAxisd(0.6, Eigen::Vector3d::UnitY()));
+		for (int i = 0; i < count; ++i) {
+			const double phase = 0.05 * i;
+			const double yaw = 46.0 * jointcal::kDeg * std::sin(0.37 * phase + 0.4 * unit(rng));
+			const double pitch = 14.0 * jointcal::kDeg * std::sin(0.53 * phase + 1.1 + 0.4 * unit(rng));
+			Eigen::Matrix3d rot = facing;
+			switch (motion) {
+				case Motion::Head:
+					rot = facing * Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()) * Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitX());
+					break;
+				case Motion::YawOnly: rot = facing * Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()); break;
+				case Motion::PitchOnly: rot = facing * Eigen::AngleAxisd(3.0 * pitch, Eigen::Vector3d::UnitX()); break;
+				case Motion::SingleAxis: rot = facing * Eigen::AngleAxisd(yaw, tilted); break;
+				case Motion::TranslationOnly: break;
+			}
+			if (wobbleDeg > 0.0) rot = rot * jointcal::Exp(Eigen::Vector3d(unit(rng), unit(rng), unit(rng)) * (wobbleDeg * jointcal::kDeg));
+			const Eigen::Vector3d pos(0.3 * std::sin(0.21 * phase) + 0.05 * unit(rng), 1.6 + 0.05 * std::sin(0.43 * phase),
+			                          0.3 * std::cos(0.17 * phase) + 0.05 * unit(rng));
+			Eigen::AffineCompact3d ref = Eigen::AffineCompact3d::Identity();
+			ref.linear() = rot;
+			ref.translation() = pos;
+			const Eigen::AffineCompact3d target = d.calibration.inverse() * ref * d.mount;
+			Pose targetPose;
+			targetPose.rot = jointcal::Exp(Eigen::Vector3d(gauss(noiseRng), gauss(noiseRng), gauss(noiseRng)) * (0.15 * jointcal::kDeg)) *
+			                 target.linear();
+			targetPose.trans = target.translation() + 1.5e-3 * Eigen::Vector3d(gauss(noiseRng), gauss(noiseRng), gauss(noiseRng));
+			d.samples.emplace_back(Pose(ref), targetPose, i * 0.05);
+		}
+		return d;
+	}
+
+	Eigen::AffineCompact3d OffsetMount(double metres)
+	{
+		return Eigen::AffineCompact3d(Eigen::Translation3d(Eigen::Vector3d(0.3, 0.5, -0.8).normalized() * metres));
+	}
+
+	double MappedErrorMm(const Eigen::AffineCompact3d& est, const Dataset& d)
+	{
+		double worst = 0.0;
+		for (const ::Sample& s : d.samples) {
+			const Eigen::Vector3d truth = d.calibration * s.target.trans;
+			worst = std::max(worst, (est * s.target.trans - truth).norm());
+		}
+		return worst * 1000.0;
+	}
+
+	void TestDegenerateMotionRejected()
+	{
+		int solvedAnyway = 0;
+		for (const Motion motion : {Motion::YawOnly, Motion::PitchOnly, Motion::SingleAxis, Motion::TranslationOnly}) {
+			for (const double wobble : {0.0, 0.5, 1.0}) {
+				for (const double offset : {0.0, 0.06}) {
+					const Dataset d = MakeMotionDataset(motion, 250, 301 + static_cast<unsigned>(motion), OffsetMount(offset), wobble);
+					const std::vector<jointcal::Sample> js = ToJoint(d.samples);
+					const jointcal::SolveResult r = jointcal::JointSolve(js);
+					const double spread = jointcal::MountSpread(js.begin(), js.end(), 1, r);
+					const bool observable = jointcal::WellDetermined(js.begin(), js.end(), 1, r);
+					const double jointErr = r.ok ? (r.state.x - d.mount.translation()).norm() * 1000.0 : 0.0;
+					if (r.ok) ++solvedAnyway;
+					CalibrationCalc calc;
+					PushAll(calc, d.samples);
+					const bool accepted = calc.ComputeOneshot(false);
+					std::printf("  %s, %.1f deg wobble, %.0f cm mount: joint ok=%d (mount %.1f mm off) spread %.3g, oneshot accepted=%d "
+					            "relative=%d\n",
+					            MotionName(motion), wobble, offset * 100.0, (int)r.ok, jointErr, spread, (int)accepted,
+					            (int)calc.isRelativeTransformationCalibrated());
+					CHECK(!observable);
+					CHECK(!calc.isRelativeTransformationCalibrated());
+					CheckFiniteState(calc);
+				}
+			}
+		}
+		CHECK(solvedAnyway > 0);
+	}
+
+	void TestRealisticHeadMotionAccepted()
+	{
+		for (const double offset : {0.0, 0.015, 0.03, 0.06, 0.10}) {
+			for (const int count : {100, 250, 500}) {
+				const Dataset d = MakeMotionDataset(Motion::Head, count, 401 + static_cast<unsigned>(count), OffsetMount(offset));
+				const std::vector<jointcal::Sample> js = ToJoint(d.samples);
+				const jointcal::SolveResult r = jointcal::JointSolve(js);
+				CHECK(r.ok);
+				const double spread = jointcal::MountSpread(js.begin(), js.end(), 1, r);
+				CHECK(spread <= 1.0);
+				CalibrationCalc calc;
+				PushAll(calc, d.samples);
+				CHECK(calc.ComputeOneshot(false));
+				CHECK(calc.isRelativeTransformationCalibrated());
+				const double mapped = MappedErrorMm(calc.Transformation(), d);
+				const double mountErr = (calc.RelativeTransformation().translation() - d.mount.translation()).norm() * 1000.0;
+				const double mountRot = RotErrorDeg(calc.RelativeTransformation().linear(), d.mount.linear());
+				std::printf(
+				    "  head motion, %.1f cm mount, %d samples: spread %.3g, worst mapped error %.2f mm, mount off %.2f mm / %.3f deg\n",
+				    offset * 100.0, count, spread, mapped, mountErr, mountRot);
+				CHECK(mapped < 6.0);
+				CHECK(mountErr < 6.0);
+				CHECK(mountRot < 1.0);
+			}
+		}
+	}
+
+	void TestWellDeterminedGuards()
+	{
+		const Dataset d = MakeMotionDataset(Motion::Head, 120, 501, OffsetMount(0.03));
+		const std::vector<jointcal::Sample> js = ToJoint(d.samples);
+		jointcal::SolveResult r = jointcal::JointSolve(js);
+		CHECK(r.ok);
+		CHECK(jointcal::WellDetermined(js.begin(), js.end(), 1, r));
+		CHECK(!jointcal::WellDetermined(js.begin(), js.begin() + 7, 1, r));
+		CHECK(!jointcal::WellDetermined(js.begin(), js.end(), 0, r));
+		jointcal::SolveResult failed = r;
+		failed.ok = false;
+		CHECK(!jointcal::WellDetermined(js.begin(), js.end(), 1, failed));
+		jointcal::SolveResult nan = r;
+		nan.state.x.x() = std::numeric_limits<double>::quiet_NaN();
+		CHECK(!jointcal::WellDetermined(js.begin(), js.end(), 1, nan));
+		jointcal::SolveResult noisy = r;
+		noisy.sigT = 0.05;
+		noisy.sigR = 5.0 * jointcal::kDeg;
+		CHECK(!jointcal::WellDetermined(js.begin(), js.end(), 1, noisy));
+	}
+
 }
 
 int main()
@@ -376,6 +530,9 @@ int main()
 	TestOneshotOutliers();
 	TestOneshotWithoutTiltStaysYawOnly();
 	TestOneshotFallsBackCleanly();
+	TestDegenerateMotionRejected();
+	TestRealisticHeadMotionAccepted();
+	TestWellDeterminedGuards();
 
 	if (failures == 0) {
 		std::printf("joint_solver_tests: all tests passed\n");

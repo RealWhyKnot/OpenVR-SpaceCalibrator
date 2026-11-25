@@ -214,7 +214,7 @@ namespace {
 		CHECK(CovarianceHealthy(f.Covariance()));
 	}
 
-	void TestIdentitySeedUntrustedUntilReplaced()
+	void TestIdentitySeedUntrustedUntilDecided()
 	{
 		const Truth truth = DefaultTruth();
 		Source src(41);
@@ -223,6 +223,7 @@ namespace {
 		CHECK(!f.Trusted());
 		Tally tally;
 		bool trustedEarly = false;
+		double rotAtTrust = -1, mmAtTrust = -1;
 		for (int i = 0; i < 3840; ++i) {
 			if (!f.Push(src.Next(truth))) continue;
 			++tally.batches;
@@ -231,10 +232,17 @@ namespace {
 			if (ev.kind == jointcal::FilterEvent::MountConfirm && tally.firstConfirmBatch < 0) tally.firstConfirmBatch = tally.batches;
 			const bool decided = tally.firstReplaceBatch >= 0 || tally.firstConfirmBatch >= 0;
 			if (!decided && f.Trusted()) trustedEarly = true;
+			if (f.Trusted() && rotAtTrust < 0) {
+				rotAtTrust = RotErrorDeg(f.Get().Rx, truth.Rx);
+				mmAtTrust = (f.Get().x - truth.x).norm() * 1000.0;
+			}
 		}
-		std::printf("  identity seed: replace at batch %d, confirm at batch %d\n", tally.firstReplaceBatch, tally.firstConfirmBatch);
+		std::printf("  identity seed: replace at batch %d, confirm at batch %d, mount %.3f deg / %.2f mm off when trusted\n",
+		            tally.firstReplaceBatch, tally.firstConfirmBatch, rotAtTrust, mmAtTrust);
 		CHECK(!trustedEarly);
-		CHECK(tally.firstReplaceBatch >= 0);
+		CHECK(tally.firstReplaceBatch >= 0 || tally.firstConfirmBatch >= 0);
+		CHECK(rotAtTrust >= 0 && rotAtTrust < 1.0);
+		CHECK(mmAtTrust >= 0 && mmAtTrust < 6.0);
 		CHECK(f.Trusted());
 		CHECK(RotErrorDeg(f.Get().Rx, truth.Rx) < 2.0);
 		CHECK((f.Get().x - truth.x).norm() * 1000.0 < 6.0);
@@ -487,7 +495,7 @@ namespace {
 		int legacyApplied = 0;
 		bool sawFilterKindWhileUntrusted = false;
 		bool becameActive = false;
-		for (int i = 0; i < 200; ++i) {
+		for (int i = 0; i < 600; ++i) {
 			calc.PushSample(ToSample(src.Next(truth)));
 			if (i % 5 != 0 || calc.SampleCount() < 50) continue;
 			const bool active = calc.FilterActive();
@@ -719,12 +727,14 @@ namespace {
 		CalibrationContext ctx;
 		Source src(211);
 		Eigen::AffineCompact3d seed;
-		CHECK(!ctx.MountSeed(true, seed));
+		bool seedTrusted = true;
+		CHECK(!ctx.MountSeed(true, seed, seedTrusted));
+		CHECK(!seedTrusted);
 
 		CalibrationCalc first;
 		first.engine = ContinuousEngine::Filter;
 		first.Clear();
-		first.setRelativeTransformation(seed, false);
+		first.setRelativeTransformation(seed, false, seedTrusted);
 		CHECK(!first.Filter().Trusted());
 		Eigen::AffineCompact3d learned;
 		bool learnedMount = false;
@@ -743,12 +753,14 @@ namespace {
 		ctx.filterMountTrusted = true;
 
 		Eigen::AffineCompact3d again;
-		const bool trusted = ctx.MountSeed(true, again);
+		bool trusted = false;
+		const bool calibrated = ctx.MountSeed(true, again, trusted);
+		CHECK(calibrated);
 		CHECK(trusted);
 		CalibrationCalc second;
 		second.engine = ContinuousEngine::Filter;
 		second.Clear();
-		second.setRelativeTransformation(again, trusted);
+		second.setRelativeTransformation(again, calibrated, trusted);
 		CHECK(second.Filter().Trusted());
 		CHECK(!second.FilterActive());
 		for (int i = 0; i < 100; ++i)
@@ -811,6 +823,287 @@ namespace {
 		CHECK(mm < 10.0);
 	}
 
+	struct HeadSource
+	{
+		std::mt19937 rng;
+		std::normal_distribution<double> gauss{0.0, 1.0};
+		double t = 0.0;
+		double dt = 0.05;
+		double whiteRotDeg = 0.15, whiteTrans = 1.5e-3;
+		double driftRotDeg = 0.1, driftTrans = 1.0e-3, driftSeconds = 2.0;
+		jointcal::Vec3 driftR = jointcal::Vec3::Zero(), driftT = jointcal::Vec3::Zero();
+		bool yawOnly = false;
+
+		explicit HeadSource(unsigned seed) : rng(seed) {}
+
+		jointcal::Vec3 Gauss3() { return jointcal::Vec3(gauss(rng), gauss(rng), gauss(rng)); }
+
+		jointcal::Sample Next(const Truth& truth)
+		{
+			constexpr double kTau = 2.0 * EIGEN_PI;
+			const double yaw = 46.0 * jointcal::kDeg * (0.7 * std::sin(kTau * t / 7.0) + 0.3 * std::sin(kTau * t / 2.9 + 0.5));
+			const double pitch =
+			    yawOnly ? 0.0 : 14.0 * jointcal::kDeg * (0.6 * std::sin(kTau * t / 4.3 + 1.0) + 0.4 * std::sin(kTau * t / 1.7));
+			const double roll = yawOnly ? 0.0 : 3.0 * jointcal::kDeg * std::sin(kTau * t / 5.3 + 2.0);
+			const jointcal::Mat3 R =
+			    (Eigen::AngleAxisd(0.6 + yaw, Eigen::Vector3d::UnitY()) * Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitX()) *
+				 Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitZ()))
+			        .toRotationMatrix();
+			const jointcal::Vec3 p(0.25 * std::sin(kTau * t / 23.0), 1.6 + 0.05 * std::sin(kTau * t / 3.1),
+			                       0.25 * std::cos(kTau * t / 31.0));
+			const double a = std::exp(-dt / driftSeconds);
+			const double b = std::sqrt(1.0 - a * a);
+			driftR = a * driftR + b * driftRotDeg * jointcal::kDeg * Gauss3();
+			driftT = a * driftT + b * driftTrans * Gauss3();
+			jointcal::Sample s;
+			s.R = R;
+			s.p = p;
+			s.Q = truth.Rc.transpose() * R * truth.Rx;
+			s.q = truth.Rc.transpose() * (R * truth.x + p - truth.tc);
+			s.Q = jointcal::Exp(driftR + whiteRotDeg * jointcal::kDeg * Gauss3()) * s.Q;
+			s.q += driftT + whiteTrans * Gauss3();
+			t += dt;
+			s.t = t;
+			return s;
+		}
+	};
+
+	Truth OffsetMountTruth(double metres)
+	{
+		return MakeTruth(31.0, jointcal::Vec3(0.5, 0.2, -1.0), jointcal::Vec3::Zero(),
+		                 jointcal::Vec3(0.3, 0.5, -0.8).normalized() * metres);
+	}
+
+	double MappedErrorMm(const jointcal::Mat3& Rc, const jointcal::Vec3& tc, const Truth& truth, const jointcal::Vec3& q)
+	{
+		return ((Rc * q + tc) - (truth.Rc * q + truth.tc)).norm() * 1000.0;
+	}
+
+	double WorstMappedErrorMm(const jointcal::Mat3& Rc, const jointcal::Vec3& tc, const Truth& truth)
+	{
+		double worst = 0.0;
+		for (const double x : {-0.4, 0.4})
+			for (const double y : {1.2, 2.0})
+				for (const double z : {-0.4, 0.4}) {
+					const jointcal::Vec3 world(x, y, z);
+					const jointcal::Vec3 q = truth.Rc.transpose() * (world - truth.tc);
+					worst = std::max(worst, MappedErrorMm(Rc, tc, truth, q));
+				}
+		return worst;
+	}
+
+	void TestHeadMotionMissingMountConverges()
+	{
+		for (const double offset : {0.015, 0.03, 0.06, 0.10}) {
+			const Truth truth = OffsetMountTruth(offset);
+			HeadSource src(601 + static_cast<unsigned>(offset * 1000.0));
+			jointcal::JointFilter f;
+			f.Reset();
+			f.SetMountPrior(jointcal::Mat3::Identity(), jointcal::Vec3::Zero(), false);
+			Tally tally;
+			int trustedAt = -1;
+			double mountAtTrust = 0.0, mappedAtTrust = 0.0;
+			for (int i = 0; i < 4800; ++i) {
+				if (!f.Push(src.Next(truth))) continue;
+				++tally.batches;
+				const jointcal::FilterEvent ev = f.LastEvent();
+				if (ev.kind == jointcal::FilterEvent::MountReplace) ++tally.replaces;
+				if (ev.kind == jointcal::FilterEvent::MountConfirm) ++tally.confirms;
+				if (ev.kind == jointcal::FilterEvent::Jump) ++tally.jumps;
+				if (trustedAt < 0 && f.Trusted()) {
+					trustedAt = tally.batches;
+					mountAtTrust = (f.Get().x - truth.x).norm() * 1000.0;
+					mappedAtTrust = WorstMappedErrorMm(f.Get().Rc, f.Get().tc, truth);
+				}
+			}
+			const double mount = (f.Get().x - truth.x).norm() * 1000.0;
+			const double mountRot = RotErrorDeg(f.Get().Rx, truth.Rx);
+			const double mapped = WorstMappedErrorMm(f.Get().Rc, f.Get().tc, truth);
+			std::printf("  head motion, %.1f cm mount, no saved mount: trusted at batch %d with mount %.2f mm / mapped %.2f mm off; "
+			            "after 4 min mount %.2f mm / %.3f deg, mapped %.2f mm (%d replace, %d confirm, %d jump)\n",
+			            offset * 100.0, trustedAt, mountAtTrust, mappedAtTrust, mount, mountRot, mapped, tally.replaces, tally.confirms,
+			            tally.jumps);
+			CHECK(trustedAt > 0);
+			CHECK(mountAtTrust < 6.0);
+			CHECK(mappedAtTrust < 8.0);
+			CHECK(f.Trusted());
+			CHECK(mount < 5.0);
+			CHECK(mountRot < 1.0);
+			CHECK(mapped < 6.0);
+			CHECK(CovarianceHealthy(f.Covariance()));
+		}
+	}
+
+	void TestHeadMotionWrongUntrustedSeedConverges()
+	{
+		const Truth truth = OffsetMountTruth(0.06);
+		HeadSource src(651);
+		jointcal::JointFilter f;
+		f.Reset();
+		f.SetMountPrior(jointcal::Exp(jointcal::Vec3(0.0, 0.05, 0.0)), truth.x + jointcal::Vec3(0.04, -0.03, 0.02), false);
+		int trustedAt = -1;
+		double mountAtTrust = 0.0;
+		int batches = 0;
+		for (int i = 0; i < 4800; ++i) {
+			if (!f.Push(src.Next(truth))) continue;
+			++batches;
+			if (trustedAt < 0 && f.Trusted()) {
+				trustedAt = batches;
+				mountAtTrust = (f.Get().x - truth.x).norm() * 1000.0;
+			}
+		}
+		const double mapped = WorstMappedErrorMm(f.Get().Rc, f.Get().tc, truth);
+		std::printf("  head motion, wrong unverified seed: trusted at batch %d with mount %.2f mm off, mapped %.2f mm after 4 min\n",
+		            trustedAt, mountAtTrust, mapped);
+		CHECK(trustedAt > 0);
+		CHECK(mountAtTrust < 6.0);
+		CHECK((f.Get().x - truth.x).norm() * 1000.0 < 5.0);
+		CHECK(mapped < 6.0);
+	}
+
+	void TestYawOnlyNeverTrustsAWrongMount()
+	{
+		for (const double offset : {0.03, 0.06, 0.10}) {
+			const Truth truth = OffsetMountTruth(offset);
+			HeadSource src(801 + static_cast<unsigned>(offset * 1000.0));
+			src.yawOnly = true;
+			jointcal::JointFilter f;
+			f.Reset();
+			f.SetMountPrior(jointcal::Mat3::Identity(), jointcal::Vec3::Zero(), false);
+			int trustedBatches = 0, batches = 0;
+			double worstTrusted = 0.0;
+			for (int i = 0; i < 4800; ++i) {
+				if (!f.Push(src.Next(truth))) continue;
+				++batches;
+				if (!f.Trusted()) continue;
+				++trustedBatches;
+				worstTrusted = std::max(worstTrusted, (f.Get().x - truth.x).norm() * 1000.0);
+			}
+			std::printf("  yaw only, %.1f cm mount, no saved mount: trusted for %d of %d batches, worst trusted mount %.2f mm off\n",
+			            offset * 100.0, trustedBatches, batches, worstTrusted);
+			CHECK(std::isfinite(f.Get().x.norm()));
+			CHECK(worstTrusted < 6.0);
+		}
+	}
+
+	void TestHeadMotionTrustedMountStaysPut()
+	{
+		for (const double offset : {0.0, 0.06}) {
+			const Truth truth = OffsetMountTruth(offset);
+			HeadSource src(701 + static_cast<unsigned>(offset * 1000.0));
+			jointcal::JointFilter f = Seeded(truth, true);
+			Tally tally;
+			double worstMapped = 0.0;
+			for (int i = 0; i < 9600; ++i) {
+				if (!f.Push(src.Next(truth))) continue;
+				++tally.batches;
+				const jointcal::FilterEvent ev = f.LastEvent();
+				if (ev.kind == jointcal::FilterEvent::MountReplace) ++tally.replaces;
+				if (ev.kind == jointcal::FilterEvent::Jump) ++tally.jumps;
+				if (tally.batches > 30) worstMapped = std::max(worstMapped, WorstMappedErrorMm(f.Get().Rc, f.Get().tc, truth));
+			}
+			const double mount = (f.Get().x - truth.x).norm() * 1000.0;
+			std::printf("  head motion, trusted %.0f cm mount: %d replace, %d jump in 8 min, mount %.2f mm off, worst mapped %.2f mm\n",
+			            offset * 100.0, tally.replaces, tally.jumps, mount, worstMapped);
+			CHECK(f.Trusted());
+			CHECK(tally.replaces == 0);
+			CHECK(tally.jumps == 0);
+			CHECK(mount < 4.0);
+			CHECK(worstMapped < 8.0);
+		}
+	}
+
+	void TestEngineMissingMountPersistsAccurateMount()
+	{
+		for (const double offset : {0.015, 0.03, 0.06, 0.10}) {
+			const Truth truth = OffsetMountTruth(offset);
+			HeadSource src(801 + static_cast<unsigned>(offset * 1000.0));
+			CalibrationContext ctx;
+			ctx.refToTargetPose = Eigen::AffineCompact3d::Identity();
+			ctx.relativePosCalibrated = false;
+			Eigen::AffineCompact3d seed;
+			bool seedTrusted = true;
+			const bool calibrated = ctx.MountSeed(true, seed, seedTrusted);
+			CHECK(!calibrated);
+			CHECK(!seedTrusted);
+			CalibrationCalc calc;
+			calc.engine = ContinuousEngine::Filter;
+			calc.asyncMountCheck = false;
+			calc.Clear();
+			calc.setRelativeTransformation(seed, calibrated, seedTrusted);
+			Eigen::AffineCompact3d persisted;
+			bool persistedOnce = false;
+			double persistedErr = 0.0;
+			for (int i = 0; i < 4800; ++i) {
+				calc.PushSample(ToSample(src.Next(truth)));
+				if (calc.SampleCount() > 100) calc.ShiftSample();
+				if (i % 5 != 0) continue;
+				bool lerp = false;
+				calc.ComputeIncremental(lerp, 1.5, 0.005, false);
+				if (!persistedOnce && calc.TrustedFilterMount(persisted)) {
+					persistedOnce = true;
+					persistedErr = (persisted.translation() - truth.x).norm() * 1000.0;
+				}
+			}
+			const Eigen::AffineCompact3d est = calc.Transformation();
+			const double mapped = WorstMappedErrorMm(est.linear(), est.translation(), truth);
+			std::printf("  engine, %.1f cm mount, no saved mount: first saved mount %.2f mm off, published %.2f mm off after 4 min\n",
+			            offset * 100.0, persistedErr, mapped);
+			CHECK(persistedOnce);
+			CHECK(persistedErr < 6.0);
+			CHECK(calc.FilterActive());
+			CHECK(mapped < 6.0);
+		}
+	}
+
+	void TestLegacyKeepsRelativeDuringFilterWarmup()
+	{
+		const Truth truth = OffsetMountTruth(0.06);
+		CalibrationContext ctx;
+		ctx.refToTargetPose = MountAffine(truth);
+		ctx.relativePosCalibrated = true;
+		ctx.filterMountTrusted = false;
+		Eigen::AffineCompact3d seed;
+		bool trusted = true;
+		CHECK(ctx.MountSeed(true, seed, trusted));
+		CHECK(!trusted);
+		CHECK(seed.matrix().isApprox(ctx.refToTargetPose.matrix(), 0.0));
+
+		CalibrationCalc calc;
+		calc.engine = ContinuousEngine::Filter;
+		calc.asyncMountCheck = false;
+		calc.Clear();
+		calc.setRelativeTransformation(seed, true, trusted);
+		CHECK(calc.isRelativeTransformationCalibrated());
+		CHECK(!calc.Filter().Trusted());
+		CHECK(!calc.FilterActive());
+
+		HeadSource src(901);
+		for (int i = 0; i < 60; ++i)
+			calc.PushSample(ToSample(src.Next(truth)));
+		CHECK(!calc.FilterActive());
+		bool lerp = false;
+		calc.ComputeIncremental(lerp, 1.5, 0.005, false);
+		CHECK(calc.isRelativeTransformationCalibrated());
+		CHECK((calc.RelativeTransformation().translation() - truth.x).norm() < 1e-9);
+		CHECK(calc.isValid());
+		const Eigen::AffineCompact3d est = calc.Transformation();
+		const double mapped = WorstMappedErrorMm(est.linear(), est.translation(), truth);
+		std::printf("  legacy fallback during warm-up keeps the saved mount: published %.2f mm off after 60 samples\n", mapped);
+		CHECK(Metrics::calibrationApplied.last() == Metrics::AppliedSolve::Static);
+		CHECK(mapped < 10.0);
+
+		CalibrationCalc fromProfile;
+		fromProfile.engine = ContinuousEngine::Filter;
+		fromProfile.Clear();
+		fromProfile.setRelativeTransformation(MountAffine(truth), true, true);
+		CHECK(fromProfile.Filter().Trusted());
+		fromProfile.setRelativeTransformation(MountAffine(truth), true);
+		CHECK(fromProfile.Filter().Trusted());
+		fromProfile.setRelativeTransformation(MountAffine(truth), false);
+		CHECK(!fromProfile.Filter().Trusted());
+	}
+
 }
 
 int main()
@@ -820,7 +1113,7 @@ int main()
 	TestConvergence();
 	TestJumpDetectedAndRecovered();
 	TestWrongMountReplaced();
-	TestIdentitySeedUntrustedUntilReplaced();
+	TestIdentitySeedUntrustedUntilDecided();
 	TestIdentitySeedConfirmedWhenRight();
 	TestResetClearsTrust();
 	TestLockRelativeHoldsMount();
@@ -839,6 +1132,12 @@ int main()
 	TestAsyncCheckPoorExcitationStaysCheap();
 	TestPersistedMountStartsTrustedAndPublishesAtOnce();
 	TestHoldCannotStarveTheUserForever();
+	TestHeadMotionMissingMountConverges();
+	TestHeadMotionWrongUntrustedSeedConverges();
+	TestYawOnlyNeverTrustsAWrongMount();
+	TestHeadMotionTrustedMountStaysPut();
+	TestEngineMissingMountPersistsAccurateMount();
+	TestLegacyKeepsRelativeDuringFilterWarmup();
 
 	if (failures == 0) {
 		std::printf("joint_filter_tests: all tests passed\n");

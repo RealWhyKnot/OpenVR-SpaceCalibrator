@@ -22,6 +22,7 @@ void CalibrationCalc::Clear()
 	m_axisVariance = 0.0;
 	m_refToTargetPose = Eigen::AffineCompact3d::Identity();
 	m_relativePosCalibrated = false;
+	m_mountTrusted = false;
 	m_lastRejection = SolveRejection::None;
 	SeedFilter();
 	if (observer) observer->OnClear();
@@ -35,7 +36,7 @@ void CalibrationCalc::SeedFilter()
 	m_filterHeld = 0;
 	m_filter.cfg.lockRelative = lockRelativePosition;
 	if (m_relativePosCalibrated) {
-		m_filter.SetMountPrior(m_refToTargetPose.linear(), m_refToTargetPose.translation(), true);
+		m_filter.SetMountPrior(m_refToTargetPose.linear(), m_refToTargetPose.translation(), m_mountTrusted);
 	}
 	else {
 		m_filter.SetMountPrior(Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), false);
@@ -427,17 +428,17 @@ bool CalibrationCalc::TryJointOneshot()
 	}
 	if (jsamples.size() < 8) return false;
 
+	const double axisVariance = ComputeAxisVariance()(1);
+	if (!std::isfinite(axisVariance)) return false;
+
 	const jointcal::SolveResult res = jointcal::JointSolve(jsamples);
-	if (!res.ok) return false;
+	if (!res.ok || !jointcal::WellDetermined(jsamples.cbegin(), jsamples.cend(), 1, res)) return false;
 
 	Eigen::AffineCompact3d calibration = Eigen::AffineCompact3d::Identity();
 	calibration.linear() = res.state.Rc;
 	calibration.translation() = res.state.tc;
 	if (!calibration.matrix().allFinite()) return false;
 	if (!ValidateCalibration(calibration)) return false;
-
-	const double axisVariance = ComputeAxisVariance()(1);
-	if (!std::isfinite(axisVariance)) return false;
 
 	Eigen::AffineCompact3d relative = Eigen::AffineCompact3d::Identity();
 	relative.linear() = res.state.Rx;

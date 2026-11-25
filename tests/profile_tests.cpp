@@ -1601,20 +1601,32 @@ namespace {
 		ctx->filterMountTrusted = false;
 
 		Eigen::AffineCompact3d pose;
-		CHECK(ctx->MountSeed(false, pose));
+		bool trusted = false;
+		CHECK(ctx->MountSeed(false, pose, trusted));
+		CHECK(trusted);
 		CHECK(pose.matrix().isApprox(ctx->refToTargetPose.matrix(), 0.0));
-		CHECK(!ctx->MountSeed(true, pose));
+		trusted = true;
+		CHECK(ctx->MountSeed(true, pose, trusted));
+		CHECK(!trusted);
 		CHECK(pose.matrix().isApprox(ctx->refToTargetPose.matrix(), 0.0));
 
 		ctx->filterMountTrusted = true;
-		CHECK(ctx->MountSeed(true, pose));
+		CHECK(ctx->MountSeed(true, pose, trusted));
+		CHECK(trusted);
 		CHECK(pose.matrix().isApprox(ctx->filterMount.matrix(), 0.0));
-		CHECK(ctx->MountSeed(false, pose));
+		CHECK(ctx->MountSeed(false, pose, trusted));
+		CHECK(trusted);
 		CHECK(pose.matrix().isApprox(ctx->refToTargetPose.matrix(), 0.0));
 
 		ctx->relativePosCalibrated = false;
-		CHECK(!ctx->MountSeed(false, pose));
-		CHECK(ctx->MountSeed(true, pose));
+		CHECK(!ctx->MountSeed(false, pose, trusted));
+		CHECK(!trusted);
+		CHECK(ctx->MountSeed(true, pose, trusted));
+		CHECK(trusted);
+
+		ctx->filterMountTrusted = false;
+		CHECK(!ctx->MountSeed(true, pose, trusted));
+		CHECK(!trusted);
 	}
 
 	void TestClearCalibrationForgetsTheFilterMountOnly()
@@ -1630,7 +1642,9 @@ namespace {
 		CHECK(ctx->refToTargetPose.matrix().isApprox(Eigen::AffineCompact3d::Identity().matrix(), 0.0));
 		CHECK(!ctx->validProfile);
 		Eigen::AffineCompact3d pose;
-		CHECK(!ctx->MountSeed(true, pose));
+		bool trusted = true;
+		ctx->MountSeed(true, pose, trusted);
+		CHECK(!trusted);
 		CHECK(Write(*ctx).find("filter_mount") == std::string::npos);
 	}
 

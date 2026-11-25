@@ -504,8 +504,9 @@ void StartContinuousCalibration()
 	calibration.lockRelativePosition = CalCtx.lockRelativePosition;
 	calibration.asyncMountCheck = true;
 	Eigen::AffineCompact3d mount;
-	const bool calibrated = CalCtx.MountSeed(calibration.engine == ContinuousEngine::Filter, mount);
-	calibration.setRelativeTransformation(mount, calibrated);
+	bool trusted = false;
+	const bool calibrated = CalCtx.MountSeed(calibration.engine == ContinuousEngine::Filter, mount, trusted);
+	calibration.setRelativeTransformation(mount, calibrated, trusted);
 	if (CalCtx.lockRelativePosition) {
 		CalCtx.Log("Relative position locked");
 	}
