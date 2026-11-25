@@ -781,7 +781,7 @@ void CalibrationTick(double time)
 	if (calibration.isValid()) {
 		if (!headLock.Frozen()) {
 			ctx.calibratedRotation = calibration.EulerRotation();
-			ctx.calibratedTranslation = calibration.Transformation().translation() * 100.0; // convert to cm units for profile storage
+			ctx.calibratedTranslation = calibration.Transformation().translation() * 100.0;
 		}
 		ctx.refToTargetPose = calibration.RelativeTransformation();
 		ctx.relativePosCalibrated = calibration.isRelativeTransformationCalibrated();
