@@ -2,10 +2,13 @@
 #include "Protocol.h"
 #include "ServerTrackedDeviceProvider.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <thread>
 
 namespace {
 
@@ -161,6 +164,71 @@ namespace {
 		}
 	}
 
+	Eigen::Vector3d WorldPosition(const vr::DriverPose_t& p)
+	{
+		const Eigen::Quaterniond world(p.qWorldFromDriverRotation.w, p.qWorldFromDriverRotation.x, p.qWorldFromDriverRotation.y,
+		                               p.qWorldFromDriverRotation.z);
+		const Eigen::Vector3d offset(p.vecWorldFromDriverTranslation[0], p.vecWorldFromDriverTranslation[1],
+		                             p.vecWorldFromDriverTranslation[2]);
+		return offset + world._transformVector(Eigen::Vector3d(p.vecPosition[0], p.vecPosition[1], p.vecPosition[2]));
+	}
+
+	double Seconds()
+	{
+		return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	}
+
+	void TestHandbackEasesIntoANearbyCalibration()
+	{
+		constexpr double kDeg = 3.14159265358979323846 / 180.0;
+		constexpr double kMaxRate = 2.0;
+		g_provider.SetDeviceTransform(Calibration(9, 0.12, false));
+		Update(9);
+		const Eigen::Vector3d start = WorldPosition(Update(9));
+
+		const double half = 0.35 + 0.5 * kDeg;
+		protocol::SetDeviceTransform handback = Calibration(9, 0.14, true);
+		handback.rotation = vr::HmdQuaternion_t{std::cos(half), 0.0, std::sin(half), 0.0};
+		const Eigen::Quaterniond targetRotation(std::cos(half), 0.0, std::sin(half), 0.0);
+		const Eigen::Vector3d target = Eigen::Vector3d(0.14, -0.03, 0.4) + targetRotation._transformVector(Eigen::Vector3d(0.2, 1.1, -0.3));
+		const double gap = (target - start).norm();
+		g_provider.SetDeviceTransform(handback);
+
+		Eigen::Vector3d previous = start;
+		vr::DriverPose_t last{};
+		double lastTime = Seconds();
+		const double begin = lastTime;
+		double firstStep = -1.0;
+		double worstRatio = 0.0;
+		int overspeed = 0;
+		while (lastTime - begin < 6.0) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(4));
+			const double now = Seconds();
+			last = Update(9);
+			const Eigen::Vector3d position = WorldPosition(last);
+			const double step = (position - previous).norm();
+			const double remaining = (target - previous).norm();
+			const double allowed = std::min(1.0, kMaxRate * (now - lastTime + 0.002)) * remaining * 1.05 + 1e-9;
+			if (firstStep < 0.0) firstStep = step;
+			if (step > allowed) ++overspeed;
+			if (allowed > 1e-9) worstRatio = std::max(worstRatio, step / allowed);
+			previous = position;
+			lastTime = now;
+		}
+		const double left = (target - previous).norm();
+		const Eigen::Quaterniond finalRotation(last.qWorldFromDriverRotation.w, last.qWorldFromDriverRotation.x,
+		                                       last.qWorldFromDriverRotation.y, last.qWorldFromDriverRotation.z);
+		const double leftDeg = finalRotation.normalized().angularDistance(targetRotation) / kDeg;
+		CHECK(gap > 0.01 && gap < 0.05);
+		CHECK(firstStep >= 0.0 && firstStep < 0.25 * gap);
+		CHECK(overspeed == 0);
+		CHECK(left < 0.01 * gap);
+		CHECK(leftDeg < 0.02);
+		std::printf(
+		    "handback of 20 mm / 1 deg, %.1f mm at the tracker: first step %.3f mm, worst step ratio %.3f, left %.4f mm / %.5f deg\n",
+		    gap * 1000.0, firstStep * 1000.0, worstRatio, left * 1000.0, leftDeg);
+	}
+
 }
 
 int main()
@@ -171,6 +239,7 @@ int main()
 	TestNonFiniteCalibrationIsIgnored();
 	TestBlendRecoversOnceAFiniteCalibrationArrives();
 	TestNonFiniteTrackerPoseDoesNotPoisonTheBlend();
+	TestHandbackEasesIntoANearbyCalibration();
 
 	if (failures == 0) {
 		std::printf("blend_tests: all tests passed\n");
