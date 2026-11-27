@@ -49,6 +49,7 @@ bool CalibrationCalc::AdmitSample(Sample sample, double referenceTime, double tr
 		if (sample.timestamp <= m_lastPairTime ||
 		    (std::isfinite(referenceTime) && std::isfinite(trackerTime) && std::fabs(referenceTime - trackerTime) > hl::kPairSkewSeconds))
 			return false;
+		AdvancePairTime(sample.timestamp);
 		const bool gap = sample.timestamp - m_lastPairTime > 0.100001;
 		m_lastPairTime = sample.timestamp;
 		if (gap) InterruptSamples(false);
@@ -74,10 +75,23 @@ bool CalibrationCalc::AdmitSample(Sample sample, double referenceTime, double tr
 			pair.originPlausible = pair.calibratedPos > params.jumpPos || pair.calibratedRot > params.jumpRot;
 		}
 		const hl::PairState previous = m_pairStatus;
-		const auto state = m_pairGuard.Observe(pair, params);
+		const auto state = m_pairGuard.Observe(pair, params, !useDriverBasis);
 		if (state == hl::PairState::Duplicate) return false;
+		if (state == hl::PairState::OriginConfirmed && useDriverBasis) {
+			m_waitForDriverBasis = true;
+			m_driverBasisDeadline = sample.timestamp + hl::kOriginPendingSeconds + hl::kOriginBridgeSeconds;
+			m_pairStatus = hl::PairState::OriginPending;
+			InterruptSamples(true);
+			return false;
+		}
 		m_pairStatus = state;
-		const bool origin = m_pairStatus == hl::PairState::OriginConfirmed;
+		const bool origin = state == hl::PairState::OriginConfirmed;
+		if (state == hl::PairState::OriginTimeout) {
+			m_pairGuard.Reseed();
+			m_samples.clear();
+			InterruptSamples(true);
+			return false;
+		}
 		const bool boundary =
 		    m_pairStatus != previous && (m_pairStatus == hl::PairState::OriginPending || m_pairStatus == hl::PairState::TrackerQuarantine);
 		if (boundary || origin) {
@@ -85,8 +99,7 @@ bool CalibrationCalc::AdmitSample(Sample sample, double referenceTime, double tr
 			m_filterFresh = false;
 		}
 		if (origin) BeginRebaseRecovery();
-		if (origin && useDriverBasis) m_waitForDriverBasis = true;
-		if ((m_pairStatus != hl::PairState::Accept && !origin) || m_waitForDriverBasis) {
+		if (state != hl::PairState::Accept && !origin) {
 			m_filter.Interrupt();
 			m_filterFresh = false;
 			return false;
@@ -117,20 +130,44 @@ void CalibrationCalc::SetPairPolicy(bool guardMotion, bool originGuard, bool dri
 	guardPairMotion = guardMotion;
 	guardOrigin = originGuard;
 	useDriverBasis = driverBasis;
-	if (!useDriverBasis && m_waitForDriverBasis) SetReferenceBasis(m_driverBasis);
+	if ((!useDriverBasis && m_waitForDriverBasis) || (!guardOrigin && m_pairGuard.Pending())) SetReferenceBasis(m_driverBasis, false, true);
 	if (observer) observer->OnPairPolicy(guardPairMotion, guardOrigin, useDriverBasis);
 }
 
-void CalibrationCalc::SetReferenceBasis(const hl::Pose& basis, bool confirmedRebase)
+void CalibrationCalc::AdvancePairTime(double time)
+{
+	if (m_waitForDriverBasis && time >= m_driverBasisDeadline) SetReferenceBasis(m_driverBasis, false, true);
+}
+
+void CalibrationCalc::SetReferenceFrame(const ReferenceFrame& frame)
+{
+	if (frame == m_referenceFrame) return;
+	const bool confirmedRebase = m_referenceFrame.basisGeneration != frame.basisGeneration && frame.basisGeneration != 0;
+	m_referenceFrame = frame;
+	SetReferenceBasis({}, confirmedRebase, true);
+}
+
+void CalibrationCalc::ResetReferenceFrame()
+{
+	m_referenceFrame = {};
+	SetReferenceBasis({}, false, true);
+}
+
+void CalibrationCalc::SetReferenceBasis(const hl::Pose& basis, bool confirmedRebase, bool discardSamples)
 {
 	if (!hl::detail::Usable(basis)) return;
 	m_driverBasis = {hl::detail::Normalize(basis.q), basis.p};
 	m_pairGuard.SetBasis(m_driverBasis);
 	m_waitForDriverBasis = false;
+	m_driverBasisDeadline = 0.0;
 	m_pairStatus = hl::PairState::Accept;
+	if (discardSamples) {
+		m_samples.clear();
+		m_recoveringRebase = false;
+	}
 	InterruptSamples(true);
 	if (confirmedRebase) BeginRebaseRecovery();
-	if (observer) observer->OnReferenceBasis(basis, confirmedRebase);
+	if (observer) observer->OnReferenceBasis(basis, confirmedRebase, discardSamples);
 }
 
 void CalibrationCalc::BeginRebaseRecovery()
@@ -167,7 +204,8 @@ CalibrationCalc::FilterContinuity CalibrationCalc::GetFilterContinuity() const
 {
 	return {m_pairGuard.Checkpoint(), m_guardMount,         m_driverBasis, m_pairStatus,
 	        m_lastPairTime,           m_filterBatches,      m_filterAge,   m_filterHeld,
-	        m_guardMountSet,          m_waitForDriverBasis, m_filterFresh, m_recoveringRebase};
+	        m_guardMountSet,          m_waitForDriverBasis, m_filterFresh, m_recoveringRebase,
+	        m_driverBasisDeadline};
 }
 
 void CalibrationCalc::RestoreFilterContinuity(const FilterContinuity& continuity)
@@ -182,6 +220,8 @@ void CalibrationCalc::RestoreFilterContinuity(const FilterContinuity& continuity
 	m_filterHeld = continuity.held;
 	m_guardMountSet = continuity.guardMountSet;
 	m_waitForDriverBasis = continuity.waitForDriverBasis;
+	m_driverBasisDeadline = continuity.driverBasisDeadline;
+	if (m_waitForDriverBasis) m_pairGuard.SetBasis(m_driverBasis);
 	m_filterFresh = continuity.fresh;
 	m_recoveringRebase = continuity.recoveringRebase;
 }
@@ -192,6 +232,7 @@ void CalibrationCalc::SeedFilter()
 	m_pairGuard.Reseed();
 	m_guardMountSet = false;
 	m_waitForDriverBasis = false;
+	m_driverBasisDeadline = 0.0;
 	m_lastPairTime = -INFINITY;
 	m_pairStatus = hl::PairState::Accept;
 	m_filterFresh = false;

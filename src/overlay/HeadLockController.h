@@ -273,8 +273,10 @@ namespace spacecal {
 			if (phase_ == HeadLockPhase::Locked && o.havePair) UpdateImplied(o);
 			if (phase_ == HeadLockPhase::Handback) {
 				const double elapsed = o.time - handbackStart_;
-				const bool driverDone = driverOff_ && elapsed >= kHandbackMinSeconds;
-				if (driverDone || elapsed >= kHandbackMaxSeconds) {
+				const bool fresh = o.time - statusTime_ <= kStatusStaleSeconds;
+				const bool driverDone = haveStatus_ && fresh && status_.state == protocol::HeadLockOff && elapsed >= kHandbackMinSeconds;
+				const bool stillExiting = fresh && status_.state == protocol::HeadLockExiting;
+				if (driverDone || (elapsed >= kHandbackMaxSeconds && !stillExiting)) {
 					phase_ = mode_ == CalibrationMode::HeadLock && o.running ? HeadLockPhase::Engaging : HeadLockPhase::Off;
 					ClearSettle();
 					slipCount_ = 0;
@@ -299,16 +301,34 @@ namespace spacecal {
 	public:
 		void NoteDriverStatus(const protocol::HeadLockStatus& status, double now)
 		{
+			if (status.state != protocol::HeadLockExiting || status_.state != status.state || status_.exitSample != status.exitSample)
+				statusTime_ = now;
 			status_ = status;
-			statusTime_ = now;
 			haveStatus_ = true;
-			driverOff_ = status.state == protocol::HeadLockOff;
+			if (phase_ == HeadLockPhase::Engaging && status.state == protocol::HeadLockExiting &&
+			    now - statusTime_ <= kStatusStaleSeconds) {
+				phase_ = HeadLockPhase::Handback;
+				handbackStart_ = now;
+				ClearSettle();
+				NoteStage(now);
+			}
 		}
 
-		void ClearDriverStatus()
+		void ClearDriverStatus() { haveStatus_ = false; }
+
+		void DriverDisconnected(double now)
 		{
-			haveStatus_ = false;
-			driverOff_ = true;
+			ClearDriverStatus();
+			if (phase_ == HeadLockPhase::Handback) {
+				pendingUnlock_ = true;
+			}
+			else {
+				phase_ = HeadLockPhase::Off;
+				pendingUnlock_ = hasHandback_ = false;
+			}
+			shadowValid_ = false;
+			Start();
+			NoteStage(now);
 		}
 
 		bool StatusWanted() const { return phase_ != HeadLockPhase::Off; }
@@ -458,7 +478,9 @@ namespace spacecal {
 			lastExit_ = now;
 			handbackStart_ = now;
 			phase_ = HeadLockPhase::Handback;
-			driverOff_ = false;
+			ClearDriverStatus();
+			status_ = {};
+			statusTime_ = -INFINITY;
 			if (why == HeadLockFallback::MountReplaced || why == HeadLockFallback::MountSlipped) {
 				if (exitCount_ == kMaxExits) {
 					std::copy(exits_ + 1, exits_ + kMaxExits, exits_);
@@ -554,7 +576,6 @@ namespace spacecal {
 		protocol::HeadLockStatus status_{};
 		double statusTime_ = 0.0;
 		bool haveStatus_ = false;
-		bool driverOff_ = true;
 	};
 
 }

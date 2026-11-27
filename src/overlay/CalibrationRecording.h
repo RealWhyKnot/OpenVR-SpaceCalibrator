@@ -32,7 +32,7 @@ namespace calrec {
 
 		void OnClear() override;
 		void OnGap() override;
-		void OnReferenceBasis(const spacecal::headlock::Pose& basis, bool confirmedRebase) override;
+		void OnReferenceBasis(const spacecal::headlock::Pose& basis, bool confirmedRebase, bool discardSamples) override;
 		void OnSample(const Sample& sample) override;
 		void OnTimedSample(const Sample& sample, double referenceTime, double trackerTime) override;
 		void OnPairPolicy(bool motionGuard, bool originGuard, bool driverBasis) override;

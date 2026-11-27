@@ -91,7 +91,7 @@ public:
 	virtual ~CalibrationObserver() = default;
 	virtual void OnClear() = 0;
 	virtual void OnGap() {}
-	virtual void OnReferenceBasis(const spacecal::headlock::Pose&, bool) {}
+	virtual void OnReferenceBasis(const spacecal::headlock::Pose&, bool, bool) {}
 	virtual void OnSample(const Sample& sample) = 0;
 	virtual void OnTimedSample(const Sample& sample, double, double) { OnSample(sample); }
 	virtual void OnPairPolicy(bool, bool, bool) {}
@@ -123,6 +123,7 @@ public:
 		long long batches = 0;
 		int age = 0, held = 0;
 		bool guardMountSet = false, waitForDriverBasis = false, fresh = false, recoveringRebase = false;
+		double driverBasisDeadline = 0.0;
 	};
 
 	bool enableStaticRecalibration;
@@ -216,7 +217,16 @@ public:
 	bool PushSample(const Sample& sample, double referenceTime = NAN, double trackerTime = NAN);
 	void InterruptSamples(bool boundary = false);
 	void SetPairPolicy(bool guardMotion, bool guardOrigin, bool driverBasis);
-	void SetReferenceBasis(const spacecal::headlock::Pose& basis, bool confirmedRebase = false);
+	struct ReferenceFrame
+	{
+		int referenceID = -1, targetID = -1;
+		uint32_t referenceEpoch = 0, targetEpoch = 0, basisGeneration = 0;
+		bool operator==(const ReferenceFrame&) const = default;
+	};
+	void SetReferenceFrame(const ReferenceFrame& frame);
+	void ResetReferenceFrame();
+	void SetReferenceBasis(const spacecal::headlock::Pose& basis, bool confirmedRebase = false, bool discardSamples = false);
+	void AdvancePairTime(double time);
 	const spacecal::headlock::Pose& ReferenceBasis() const { return m_pairGuard.Basis(); }
 	spacecal::headlock::PairState PairStatus() const { return m_pairStatus; }
 	const Sample& LastSample() const { return m_samples.back(); }
@@ -257,9 +267,11 @@ private:
 	spacecal::headlock::PairGuard m_pairGuard;
 	spacecal::headlock::Pose m_guardMount;
 	spacecal::headlock::Pose m_driverBasis;
+	ReferenceFrame m_referenceFrame;
 	spacecal::headlock::PairState m_pairStatus = spacecal::headlock::PairState::Accept;
 	bool m_guardMountSet = false;
 	bool m_waitForDriverBasis = false;
+	double m_driverBasisDeadline = 0.0;
 	double m_lastPairTime = -INFINITY;
 	bool m_filterFresh = false;
 	bool m_recoveringRebase = false;

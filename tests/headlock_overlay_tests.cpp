@@ -666,6 +666,51 @@ namespace {
 		CHECK(!bare.TakeHandback(none));
 	}
 
+	void TestModeHandbackWithStaleStatusAndReconnect(bool interruptedHandback)
+	{
+		Rig rig(73);
+		Session s;
+		s.Begin(rig.truth.X, true, true);
+		RunUntilLocked(s, rig, 120.0);
+		CHECK(s.ctl.Frozen());
+		s.mode = spacecal::CalibrationMode::Continuous;
+		s.ctl.SetMode(s.mode, s.now);
+		CHECK(!s.ctl.Config(7).enable);
+		if (interruptedHandback) {
+			s.ctl.DriverDisconnected(s.now + 0.05);
+			CHECK(s.ctl.HandbackActive());
+		}
+		NoteDriver(s.ctl, s.now + 0.1, protocol::HeadLockOff);
+		const double stoppedAt = s.now;
+		const auto poll = [](double) {
+		};
+		auto tick = spacecal::TickHeadLock(s.calc, s.ctl, s.mode, stoppedAt + 4.0, true, nullptr, poll);
+		CHECK(tick.release.released && tick.release.handedBack);
+		CHECK(s.ctl.HandbackActive());
+		if (interruptedHandback) {
+			const Affine handedBack = s.calc.Transformation();
+			s.ctl.DriverDisconnected(stoppedAt + 4.1);
+			NoteDriver(s.ctl, stoppedAt + 4.2, protocol::HeadLockExiting);
+			tick = spacecal::TickHeadLock(s.calc, s.ctl, s.mode, stoppedAt + 4.2, true, nullptr, poll);
+			CHECK(tick.release.released && !tick.release.handedBack);
+			CHECK(s.ctl.HandbackActive());
+			CHECK(s.calc.Transformation().matrix() == handedBack.matrix());
+		}
+		tick = spacecal::TickHeadLock(s.calc, s.ctl, s.mode, stoppedAt + HeadLockController::kHandbackMaxSeconds, true, nullptr, poll);
+		CHECK(!tick.release.released);
+		CHECK(s.ctl.Phase() == HeadLockPhase::Off);
+
+		s.now = stoppedAt + HeadLockController::kHandbackMaxSeconds;
+		s.mode = spacecal::CalibrationMode::HeadLock;
+		s.ctl.SetMode(s.mode, s.now);
+		RunUntilLocked(s, rig, 120.0);
+		CHECK(s.ctl.Frozen());
+		s.ctl.DriverDisconnected(s.now);
+		CHECK(s.ctl.Phase() == HeadLockPhase::Engaging);
+		CHECK(!s.ctl.Config(7).enable);
+		CHECK(!s.ctl.Report(s.now).driverStatusValid);
+	}
+
 	void TestLostTrackerStaysLocked()
 	{
 		Rig rig(81);
@@ -902,6 +947,8 @@ int main()
 	TestGlueStopsTheLockWhenContinuousEnds();
 	TestUserStopHandsBackTheShadowCalibration();
 	TestModeChangeWhileLockedHandsBack();
+	TestModeHandbackWithStaleStatusAndReconnect(false);
+	TestModeHandbackWithStaleStatusAndReconnect(true);
 	TestHandbackWithoutShadowUsesTheMountedPairs();
 	TestLostTrackerStaysLocked();
 	TestStatusReportAndStaleness();

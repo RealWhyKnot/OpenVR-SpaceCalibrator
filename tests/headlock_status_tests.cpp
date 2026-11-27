@@ -170,20 +170,31 @@ namespace {
 		r.holdReason = protocol::HeadLockReasonTrackerStale;
 		CHECK(Text(r) == kHolding);
 		r.holdReason = protocol::HeadLockReasonHmdInvalid;
-		CHECK(Text(r) == kLocked);
+		CHECK(Text(r) == "Waiting for headset tracking.");
+		r.holdReason = protocol::HeadLockReasonOriginPending;
+		CHECK(Text(r) == "Checking the headset origin.");
+		r.holdReason = protocol::HeadLockReasonOriginRecovery;
+		CHECK(Text(r) == "Returning to headset tracking.");
+		CHECK(HeadLockStatusFor(r, true).tone == HeadLockStatusTone::Pending);
+		r.holdReason = protocol::HeadLockReasonTrackerQuarantine;
+		CHECK(Text(r) == "Waiting for the head tracker to settle.");
 		r.holdReason = protocol::HeadLockReasonSettling;
-		CHECK(Text(r) == kLocked);
+		CHECK(Text(r) == kLocking);
 		r.holdReason = protocol::HeadLockReasonNone;
-		CHECK(Text(r) == kLocked);
+		CHECK(Text(r) == "Holding.");
 
 		r.holdReason = protocol::HeadLockReasonTrackerLost;
-		for (uint8_t state : {protocol::HeadLockOff, protocol::HeadLockLocking, protocol::HeadLockLocked, protocol::HeadLockExiting}) {
-			r.driverState = state;
-			CHECK(Text(r) == kLocked);
-		}
+		r.driverState = protocol::HeadLockOff;
+		CHECK(Text(r) == "Head-Lock is off.");
+		r.driverState = protocol::HeadLockLocking;
+		CHECK(Text(r) == kLocking);
+		r.driverState = protocol::HeadLockLocked;
+		CHECK(Text(r) == kLocked);
+		r.driverState = protocol::HeadLockExiting;
+		CHECK(Text(r) == kHandback);
 		r.driverState = 200;
 		r.holdReason = 200;
-		CHECK(Text(r) == kLocked);
+		CHECK(Text(r) == kLocking);
 	}
 
 	void DriverWaitOnlyAppliesWhileLocked()

@@ -1,14 +1,23 @@
+#include "driver_test_fixtures.h"
 #include "driver_test_support.h"
 
+#undef CHECK
+
+#include "../src/overlay/HeadLockController.h"
+#include "../src/overlay/PoseHealth.h"
 #include "HeadLockFilter.h"
+#include "HookGate.h"
 #include "Logging.h"
 #include "Protocol.h"
 #include "ServerTrackedDeviceProvider.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <thread>
@@ -42,6 +51,13 @@ namespace driver_access {
 		friend type Get(ProviderPoseMemory);
 	};
 	template struct Grant<ProviderPoseMemory, &ServerTrackedDeviceProvider::shmem>;
+
+	struct ProviderOriginEvent
+	{
+		using type = std::atomic<int64_t> ServerTrackedDeviceProvider::*;
+		friend type Get(ProviderOriginEvent);
+	};
+	template struct Grant<ProviderOriginEvent, &ServerTrackedDeviceProvider::headLockOriginEvent>;
 
 }
 
@@ -716,7 +732,8 @@ namespace {
 		unsigned pendingSamples = 0;
 		reader.ReadNewPoses([&](const protocol::DriverPoseShmem::AugmentedPose& sample) {
 			if (sample.deviceId != 0) return;
-			CHECK(!sample.pose.poseIsValid);
+			CHECK(sample.pose.poseIsValid && sample.pose.deviceIsConnected && sample.pose.result == vr::TrackingResult_Running_OK);
+			CHECK(sample.admission == protocol::PoseAdmission::RecoveringOrigin);
 			CHECK(sample.referenceBasisGeneration == 0);
 			++pendingSamples;
 		});
@@ -745,8 +762,9 @@ namespace {
 		vr::DriverPose_t latest{};
 		unsigned confirmedSamples = 0;
 		reader.ReadNewPoses([&](const protocol::DriverPoseShmem::AugmentedPose& sample) {
-			if (sample.deviceId != 0 || !sample.pose.poseIsValid) return;
+			if (sample.deviceId != 0 || sample.admission != protocol::PoseAdmission::Ready) return;
 			CHECK(sample.referenceBasisGeneration == 1);
+			CHECK(sample.referenceEpoch == 1);
 			CHECK(PosErrMm(WorldPose(sample.pose), activeFrame) < 1e-8);
 			CHECK(RotErrDeg(WorldPose(sample.pose), activeFrame) < 1e-8);
 			latest = sample.pose;
@@ -787,6 +805,775 @@ namespace {
 		CHECK(std::memcmp(&bad, &copy, sizeof bad) == 0);
 		rig2.Run(0.5);
 		CHECK(h2.Status().state != protocol::HeadLockOff);
+	}
+
+	void TestRecoveryHandbackWithoutHmdCallbacks()
+	{
+		Harness h;
+		Rig rig(h);
+		rig.moving = false;
+		rig.questError = Iso{};
+		auto& writer = (*h.driver).*Get(driver_access::ProviderPoseMemory{});
+		const std::string mapping = "Local\\SpaceCalibratorHeadLockHandback." + std::to_string(GetCurrentProcessId());
+		CHECK(writer.Create(mapping.c_str()));
+		protocol::DriverPoseShmem reader;
+		reader.Open(mapping.c_str());
+		StartLocked(h, rig, MakeConfig(rig.mount), 2.0);
+		reader.ReadNewPoses([](const auto&) {});
+		const Iso stable = WorldPose(rig.hmdOut);
+		rig.hmdValid = false;
+		rig.trackerAlive = false;
+		rig.Run(0.15);
+		CHECK(h.Status().reason == protocol::HeadLockReasonHmdInvalid);
+		reader.ReadNewPoses([&](const auto& sample) {
+			if (sample.deviceId == 0) CHECK(!sample.pose.poseIsValid && sample.admission == protocol::PoseAdmission::Unavailable);
+		});
+
+		rig.hmdValid = true;
+		rig.questError.translation.x() = 2.0;
+		rig.Tick();
+		CHECK(h.Status().reason == protocol::HeadLockReasonOriginRecovery);
+		CHECK(rig.hmdIn.poseIsValid && rig.hmdOut.poseIsValid);
+		CHECK(PosErrMm(WorldPose(rig.hmdOut), stable) < 1e-8);
+		reader.ReadNewPoses([&](const auto& sample) {
+			if (sample.deviceId != 0) return;
+			CHECK(sample.pose.poseIsValid && sample.pose.result == vr::TrackingResult_Running_OK);
+			CHECK(sample.admission == protocol::PoseAdmission::RecoveringOrigin);
+			CHECK(PosErrMm(WorldPose(sample.pose), WorldPose(rig.hmdIn)) < 1e-8);
+		});
+
+		rig.hmdValid = false;
+		rig.Tick();
+		CHECK(h.Status().reason == protocol::HeadLockReasonHmdInvalid);
+		CHECK(h.Send(protocol::DefaultHeadLockConfig()));
+		spacecal::hook_gate::Reopen();
+		SetTime(rig.t + 0.2);
+		h.driver->RunFrame();
+		CHECK(h.Status().state == protocol::HeadLockExiting);
+		SetTime(rig.t + 11.0);
+		h.driver->RunFrame();
+		spacecal::hook_gate::Close();
+		CHECK(h.Status().state == protocol::HeadLockOff);
+		CHECK(h.Status().rebaseGeneration == 0);
+		rig.t += 12.0;
+		rig.hmdValid = true;
+		rig.trackerAlive = true;
+		rig.Tick();
+		CHECK(h.Status().state == protocol::HeadLockOff);
+		CHECK(SameWorldBits(rig.hmdIn, rig.hmdOut));
+		int ready = 0;
+		reader.ReadNewPoses([&](const auto& sample) {
+			if (sample.deviceId == 0 && sample.admission == protocol::PoseAdmission::Ready) {
+				CHECK(sample.pose.poseIsValid && sample.referenceEpoch == 1 && sample.referenceBasisGeneration == 0);
+				++ready;
+			}
+		});
+		CHECK(ready == 1);
+	}
+
+	void TestReferenceEpochTracksContinuity(bool headLockEnabled)
+	{
+		Harness h;
+		Rig rig(h);
+		rig.questError = Iso{};
+		auto& writer = (*h.driver).*Get(driver_access::ProviderPoseMemory{});
+		const std::string mapping = "Local\\SpaceCalibratorHeadLockEpoch." + std::to_string(GetCurrentProcessId());
+		CHECK(writer.Create(mapping.c_str()));
+		protocol::DriverPoseShmem reader;
+		reader.Open(mapping.c_str());
+		if (headLockEnabled)
+			StartLocked(h, rig, MakeConfig(rig.mount), 2.0);
+		else
+			rig.Run(0.5);
+		auto latest = [&] {
+			protocol::DriverPoseShmem::AugmentedPose result{};
+			reader.ReadNewPoses([&](const auto& sample) {
+				if (sample.deviceId == 0) result = sample;
+			});
+			return result;
+		};
+		const uint32_t epoch = latest().referenceEpoch;
+		const auto expectReady = [&](uint32_t expectedEpoch) {
+			rig.Tick();
+			const auto sample = latest();
+			CHECK(sample.admission == protocol::PoseAdmission::Ready);
+			CHECK(sample.referenceEpoch == expectedEpoch);
+		};
+		for (int i = 0; i < 5; ++i) {
+			vr::DriverPose_t fault = rig.hmdIn;
+			if (i == 0) fault.poseIsValid = false;
+			if (i == 1) fault.result = vr::TrackingResult_Running_OutOfRange;
+			if (i == 2) fault.poseTimeOffset = -0.2;
+			if (i == 3) fault.poseTimeOffset = -0.04;
+			protocol::SetDeviceTransform transform(0, false);
+			transform.quash = i == 4;
+			h.driver->SetDeviceTransform(transform);
+			SetTime(rig.t);
+			h.driver->HandleDevicePoseUpdated(0, fault);
+			const auto sample = latest();
+			const bool clockChecked = i != 3 || headLockEnabled;
+			CHECK(sample.admission == (clockChecked ? protocol::PoseAdmission::Unavailable : protocol::PoseAdmission::Ready));
+			transform.quash = false;
+			h.driver->SetDeviceTransform(transform);
+			expectReady(epoch);
+		}
+
+		spacecal::hook_gate::Reopen();
+		rig.t += 0.15;
+		SetTime(rig.t);
+		h.driver->RunFrame();
+		expectReady(epoch);
+		rig.t += hl::kGapSeconds + 0.05;
+		SetTime(rig.t);
+		h.driver->RunFrame();
+		expectReady(epoch + 1);
+		spacecal::hook_gate::Close();
+
+		rig.rotateHmdDriver = true;
+		rig.hmdWorldFromDriver = Axis(10.0 * kDeg, Eigen::Vector3d::UnitY());
+		expectReady(epoch + 2);
+		expectReady(epoch + 2);
+		CHECK(h.Status().rebaseGeneration == 0);
+	}
+
+	void TestStandbyResumesInConfirmedBasis(bool callbacks, bool trackerHealthy, double trackerDelay = 0.0, bool shifted = false,
+	                                        bool trackerFault = false, bool exitBeforeConfirmation = false)
+	{
+		Harness h;
+		Rig rig(h);
+		rig.moving = false;
+		rig.questError = Iso{};
+		StartLocked(h, rig, MakeConfig(rig.mount), 2.0);
+		rig.questError.translation.x() = 2.0;
+		rig.Run(0.8);
+		const auto before = h.Status();
+		CHECK(before.rebaseGeneration == 1);
+		const Iso original = WorldPose(rig.hmdOut);
+		rig.trackerAlive = false;
+		rig.hmdValid = false;
+		if (callbacks) {
+			rig.Run(60.0);
+		}
+		else {
+			spacecal::hook_gate::Reopen();
+			rig.t += 60.0;
+			SetTime(rig.t);
+			h.driver->RunFrame();
+			spacecal::hook_gate::Close();
+		}
+		CHECK(h.Status().reason == protocol::HeadLockReasonHmdInvalid);
+
+		double lagMm = 0.0, lagDeg = 0.0, stepMm = 0.0, stepDeg = 0.0;
+		int bridgeFrames = 0;
+		Iso previous, truth;
+		const Iso shift(Axis(20.0 * kDeg, Eigen::Vector3d::UnitY()), Eigen::Vector3d(0.3, 0, 0));
+		const Iso driverOrigin = shifted ? rig.questError * shift * Inverse(rig.questError)
+		                                 : Iso(Eigen::Quaterniond::Identity(), {0, callbacks ? 0.15 : 0.0, 0});
+		const bool expectRebase =
+		    shifted && trackerHealthy && !trackerFault && !exitBeforeConfirmation && trackerDelay + 0.25 < hl::kOriginPendingSeconds;
+		double oneSecondError = 0.0;
+		protocol::DriverPoseShmem reader;
+		if (trackerFault) {
+			auto& writer = (*h.driver).*Get(driver_access::ProviderPoseMemory{});
+			const std::string mapping = "Local\\SpaceCalibratorWakeQuarantine." + std::to_string(GetCurrentProcessId());
+			CHECK(writer.Create(mapping.c_str()));
+			reader.Open(mapping.c_str());
+		}
+		for (int i = 0; i < (shifted ? 361 : 320); ++i) {
+			const double elapsed = i * kFrame;
+			SetTime(rig.t + elapsed);
+			if (exitBeforeConfirmation && i == 8) CHECK(h.Send(protocol::DefaultHeadLockConfig()));
+			truth = Iso(Axis((30 + 6 * elapsed) * kDeg, Eigen::Vector3d::UnitY()) * original.rotation,
+			            original.translation + Eigen::Vector3d(0.3 + 0.02 * elapsed, 0, 0));
+			if (trackerHealthy || callbacks) {
+				vr::DriverPose_t tracker = BasePose();
+				SetLocal(tracker, Inverse(rig.calibration) * truth * rig.mount);
+				tracker.poseIsValid = trackerHealthy && elapsed >= trackerDelay;
+				if (trackerFault) tracker.vecPosition[2] += 3.0;
+				h.driver->HandleDevicePoseUpdated(kTracker, tracker);
+			}
+			vr::DriverPose_t head = BasePose();
+			const auto& q = driverOrigin.rotation;
+			head.qWorldFromDriverRotation = {q.w(), q.x(), q.y(), q.z()};
+			for (int axis = 0; axis < 3; ++axis)
+				head.vecWorldFromDriverTranslation[axis] = driverOrigin.translation[axis];
+			SetLocal(head, shifted ? rig.questError * truth : Inverse(driverOrigin) * rig.questError * truth);
+			h.driver->HandleDevicePoseUpdated(0, head);
+			if (trackerFault && i == 60) {
+				int samples = 0;
+				reader.ReadNewPoses([&](const auto& sample) {
+					if (sample.deviceId != 0) return;
+					CHECK(sample.pose.poseIsValid);
+					if (sample.admission == protocol::PoseAdmission::RecoveringOrigin) ++samples;
+				});
+				CHECK(samples == i + 1);
+			}
+			const Iso output = WorldPose(head);
+			if (shifted && elapsed < trackerDelay + 0.25) CHECK(h.Status().rebaseGeneration == before.rebaseGeneration);
+			if (i == 90) oneSecondError = PosErrMm(output, truth);
+			if (i > 0 && elapsed < trackerDelay && shifted) {
+				CHECK(PosErrMm(output, shift * truth) < 0.05);
+				CHECK(RotErrDeg(output, shift * truth) < 0.01);
+			}
+			lagMm = std::max(lagMm, PosErrMm(output, truth));
+			lagDeg = std::max(lagDeg, RotErrDeg(output, truth));
+			if (i != 0) {
+				stepMm = std::max(stepMm, PosErrMm(output, previous));
+				stepDeg = std::max(stepDeg, RotErrDeg(output, previous));
+			}
+			previous = output;
+			bridgeFrames += h.Status().reason == protocol::HeadLockReasonOriginRecovery;
+		}
+		std::printf("standby callbacks %d, healthy tracker %d: %d bridge frames, %.3f mm / %.3f deg lag, %.3f mm / %.3f deg largest step\n",
+		            callbacks, trackerHealthy, bridgeFrames, lagMm, lagDeg, stepMm, stepDeg);
+		if (shifted) {
+			const auto status = h.Status();
+			std::printf("standby origin, delay %.2f s, fault %d: generation %u -> %u, %.3f mm at 1 s, %.3f mm / %.3f deg at 4 s\n",
+			            trackerDelay, trackerFault, before.rebaseGeneration, status.rebaseGeneration, oneSecondError,
+			            PosErrMm(previous, truth), RotErrDeg(previous, truth));
+			CHECK(status.rebaseGeneration == before.rebaseGeneration + (expectRebase ? 1 : 0));
+			const Iso expectedBasis = (expectRebase ? Inverse(shift) : Iso{}) * Inverse(rig.questError);
+			const auto& b = status.rebaseRotation;
+			const auto& t = status.rebaseTranslation;
+			const Iso actualBasis({b.w, b.x, b.y, b.z}, {t.v[0], t.v[1], t.v[2]});
+			CHECK(PosErrMm(expectedBasis, actualBasis) < 0.05 && RotErrDeg(expectedBasis, actualBasis) < 0.01);
+			if (expectRebase) CHECK(oneSecondError < 0.1 && PosErrMm(previous, truth) < 0.1 && RotErrDeg(previous, truth) < 0.025);
+			if (trackerFault) CHECK(status.reason == protocol::HeadLockReasonTrackerQuarantine);
+			if (exitBeforeConfirmation) CHECK(status.state == protocol::HeadLockOff);
+			return;
+		}
+		CHECK(bridgeFrames == 0);
+		CHECK(lagMm < 0.1 && lagDeg < 0.02);
+		CHECK(stepMm < 0.23 && stepDeg < 0.07);
+		CHECK(h.Status().rebaseGeneration == before.rebaseGeneration);
+		CHECK(h.Send(protocol::DefaultHeadLockConfig()));
+		vr::DriverPose_t last{};
+		for (int i = 320; i < 400; ++i) {
+			SetTime(rig.t + i * kFrame);
+			last = BasePose();
+			SetLocal(last, rig.questError * truth);
+			h.driver->HandleDevicePoseUpdated(0, last);
+			CHECK(PosErrMm(WorldPose(last), truth) < 0.1);
+		}
+		CHECK(h.Status().state == protocol::HeadLockOff);
+		CHECK(h.Status().rebaseGeneration == before.rebaseGeneration);
+		CHECK(PosErrMm(WorldPose(last), truth) < 0.01);
+	}
+
+	void TestRecenterDuringRelease(bool second, double hitch, int trackerFrame, bool exit, bool opposing = false, bool reconnect = false)
+	{
+		Harness h;
+		Rig rig(h);
+		rig.moving = false;
+		rig.questError = Iso{};
+		const auto config = MakeConfig(rig.mount);
+		StartLocked(h, rig, config, 2.0);
+		const Iso start = WorldPose(rig.hmdOut);
+		Iso previous = start, truth, desired;
+		double peakMm = 0.0, peakDeg = 0.0;
+		for (int i = 0; i < 850; ++i) {
+			const double elapsed = i * kFrame + (i >= 276 ? hitch : 0.0);
+			SetTime(rig.t + elapsed);
+			if (exit && i == 277) CHECK(h.Send(protocol::DefaultHeadLockConfig()));
+			if (reconnect && i == 279) CHECK(h.Send(config));
+			const double motion = std::max(0.0, elapsed - 3.0);
+			truth = Iso(Axis(motion * 6.0 * kDeg, Eigen::Vector3d::UnitY()) * start.rotation,
+			            start.translation + Eigen::Vector3d(0.02 * motion, 0, 0));
+			vr::DriverPose_t tracker = BasePose();
+			SetLocal(tracker, Inverse(rig.calibration) * truth * rig.mount);
+			tracker.poseIsValid = trackerFrame >= 0 && i >= trackerFrame;
+			h.driver->HandleDevicePoseUpdated(kTracker, tracker);
+			double x = 0.5, degrees = 20.0;
+			if (second && i >= 276) {
+				x = 0.8;
+				degrees = 40.0;
+			}
+			if (opposing && i >= 279) {
+				x = -0.4;
+				degrees = -28.0;
+			}
+			const Iso origin(Axis(degrees * kDeg, Eigen::Vector3d::UnitY()), {x, 0.0, 0.0});
+			desired = origin * truth;
+			vr::DriverPose_t head = BasePose();
+			head.vecWorldFromDriverTranslation[0] = x;
+			head.qWorldFromDriverRotation = {origin.rotation.w(), 0.0, origin.rotation.y(), 0.0};
+			SetLocal(head, truth);
+			h.driver->HandleDevicePoseUpdated(0, head);
+			const Iso output = WorldPose(head);
+			if (i == 276 && hitch + kFrame > hl::kGapSeconds) {
+				CHECK(PosErrMm(output, desired) < 0.01 && RotErrDeg(output, desired) < 0.01);
+			}
+			else {
+				peakMm = std::max(peakMm, PosErrMm(previous, output));
+				peakDeg = std::max(peakDeg, RotErrDeg(previous, output));
+			}
+			previous = output;
+		}
+		const auto status = h.Status();
+		std::printf("release second %d opposing %d hitch %.3f tracker frame %d exit %d reconnect %d: %.3f mm / %.3f deg, generation %u\n",
+		            second, opposing, hitch, trackerFrame, exit, reconnect, peakMm, peakDeg, status.rebaseGeneration);
+		CHECK(peakMm < 55.1 && peakDeg < 5.8);
+		CHECK(status.rebaseGeneration == (trackerFrame >= 0 ? 1U : 0U));
+		if (trackerFrame >= 0) {
+			const Iso expectedBasis = truth * Inverse(desired);
+			const auto& b = status.rebaseRotation;
+			const auto& t = status.rebaseTranslation;
+			const Iso basis({b.w, b.x, b.y, b.z}, {t.v[0], t.v[1], t.v[2]});
+			CHECK(PosErrMm(expectedBasis, basis) < 0.05 && RotErrDeg(expectedBasis, basis) < 0.01);
+		}
+		if (exit && !reconnect) CHECK(status.state == protocol::HeadLockOff);
+		CHECK(status.reason != protocol::HeadLockReasonOriginRecovery && status.reason != protocol::HeadLockReasonOriginPending);
+		const Iso expected = trackerFrame >= 0 ? truth : desired;
+		std::printf("release final error %.4f mm / %.4f deg\n", PosErrMm(previous, expected), RotErrDeg(previous, expected));
+		CHECK(PosErrMm(previous, expected) < 0.1 && RotErrDeg(previous, expected) < 0.025);
+	}
+
+	std::array<Iso, 84> TestLocalStepDuringRelease(double translation, double rotation, int notificationDelay, bool physical = false)
+	{
+		Harness h;
+		Rig rig(h);
+		rig.questError = Iso{};
+		rig.moving = false;
+		StartLocked(h, rig, MakeConfig(rig.mount), 2.0);
+		const Iso start = WorldPose(rig.hmdOut);
+		const Iso first(Axis(20.0 * kDeg, Eigen::Vector3d::UnitY()), {0.5, 0, 0});
+		Iso previous = start, desired;
+		std::array<Iso, 84> trajectory;
+		constexpr int secondStep = 276;
+		double peakMm = 0, peakDeg = 0;
+		for (int i = 0; i < secondStep + static_cast<int>(trajectory.size()); ++i) {
+			SetTime(rig.t + i * kFrame);
+			if (notificationDelay >= 0 && i == secondStep + notificationDelay)
+				((*h.driver).*Get(driver_access::ProviderOriginEvent{})).store(FakeClock());
+			vr::DriverPose_t tracker = BasePose();
+			tracker.poseIsValid = false;
+			h.driver->HandleDevicePoseUpdated(kTracker, tracker);
+			desired = first * start;
+			if (i >= secondStep) {
+				if (physical || translation == 0.0) {
+					desired.translation.z() += translation;
+					desired.rotation = Axis(rotation * kDeg, Eigen::Vector3d::UnitY()) * desired.rotation;
+				}
+				else {
+					desired = Iso(Axis((20.0 + rotation) * kDeg, Eigen::Vector3d::UnitY()), {0.5 + translation, 0, 0}) * start;
+				}
+			}
+			vr::DriverPose_t head = BasePose();
+			head.vecWorldFromDriverTranslation[0] = first.translation.x();
+			head.qWorldFromDriverRotation = {first.rotation.w(), 0, first.rotation.y(), 0};
+			SetLocal(head, Inverse(first) * desired);
+			h.driver->HandleDevicePoseUpdated(0, head);
+			const Iso output = WorldPose(head);
+			if (i + 1 == secondStep) CHECK(h.Status().reason == protocol::HeadLockReasonOriginRecovery);
+			if (i >= secondStep) {
+				trajectory[i - secondStep] = output;
+				peakMm = std::max(peakMm, PosErrMm(previous, output));
+				peakDeg = std::max(peakDeg, RotErrDeg(previous, output));
+			}
+			previous = output;
+		}
+		const auto status = h.Status();
+		std::printf("local step %.3f m / %.1f deg, notification %+d, physical %d: peak %.3f mm / %.3f deg\n", translation, rotation,
+		            notificationDelay, physical, peakMm, peakDeg);
+		CHECK(peakMm <= (physical ? 54.0 : 50.01) && peakDeg <= (physical ? 7.01 : 5.01));
+		CHECK(status.rebaseGeneration == 0 && status.absorbedJumps == 0);
+		CHECK(PosErrMm(previous, desired) < 0.01 && RotErrDeg(previous, desired) < 0.01);
+		return trajectory;
+	}
+
+	void TestLocalRecenterNotificationTiming(double translation, double rotation)
+	{
+		const auto onTime = TestLocalStepDuringRelease(translation, rotation, 0);
+		for (int delay : {1, 6, -1}) {
+			const auto delayed = TestLocalStepDuringRelease(translation, rotation, delay);
+			for (size_t i = 0; i < onTime.size(); ++i)
+				CHECK(PosErrMm(delayed[i], onTime[i]) < 1e-6 && RotErrDeg(delayed[i], onTime[i]) < 1e-5);
+		}
+	}
+
+	struct ReleaseNotificationResult
+	{
+		std::array<Iso, 325> trajectory;
+		int firstReady = -1;
+		int recoveringAfterReady = 0;
+		int confirmationFrame = -1;
+		uint32_t finalEpoch = 0;
+	};
+
+	enum class SeparateRecenter
+	{
+		None,
+		Local,
+		DriverOrigin
+	};
+
+	ReleaseNotificationResult RunReleaseNotification(int discontinuity, std::initializer_list<int> notifications,
+	                                                 SeparateRecenter separate = SeparateRecenter::None)
+	{
+		Harness h;
+		Rig rig(h);
+		rig.questError = Iso{};
+		rig.moving = false;
+		auto& writer = (*h.driver).*Get(driver_access::ProviderPoseMemory{});
+		const std::string mapping = "Local\\SpaceCalibratorReleaseNotification." + std::to_string(GetCurrentProcessId());
+		CHECK(writer.Create(mapping.c_str()));
+		protocol::DriverPoseShmem reader;
+		reader.Open(mapping.c_str());
+		StartLocked(h, rig, MakeConfig(rig.mount), 2.0);
+		const Iso start = WorldPose(rig.hmdOut);
+		const Iso origin(Axis(20.0 * kDeg, Eigen::Vector3d::UnitY()), {0.5, 0, 0});
+		const Iso newOrigin(Axis(-20.0 * kDeg, Eigen::Vector3d::UnitY()), {0.3, 0, 0});
+		constexpr int newJump = 8, trackerReturn = 24;
+		ReleaseNotificationResult result;
+		Iso expected;
+		for (int i = 0; i < discontinuity + static_cast<int>(result.trajectory.size()); ++i) {
+			const int frame = i - discontinuity;
+			SetTime(rig.t + i * kFrame);
+			if (std::find(notifications.begin(), notifications.end(), frame) != notifications.end())
+				((*h.driver).*Get(driver_access::ProviderOriginEvent{})).store(FakeClock());
+			Iso raw = origin * start;
+			if (frame >= 0) {
+				raw.translation.x() -= 0.056;
+				raw.translation.z() += 0.008 * std::min(frame, 47);
+			}
+			const Iso truth = Inverse(origin) * raw;
+			vr::DriverPose_t tracker = BasePose();
+			tracker.poseIsValid = separate == SeparateRecenter::DriverOrigin && frame >= trackerReturn;
+			if (tracker.poseIsValid) SetLocal(tracker, Inverse(rig.calibration) * truth * rig.mount);
+			h.driver->HandleDevicePoseUpdated(kTracker, tracker);
+			const bool changeDriverOrigin = separate == SeparateRecenter::DriverOrigin && frame >= newJump;
+			const Iso rawOrigin = changeDriverOrigin ? newOrigin * origin : origin;
+			if (changeDriverOrigin) raw = newOrigin * raw;
+			if (separate == SeparateRecenter::Local && frame >= newJump) raw.translation.x() += 0.3;
+			expected = changeDriverOrigin ? truth : raw;
+			vr::DriverPose_t head = BasePose();
+			for (int axis = 0; axis < 3; ++axis)
+				head.vecWorldFromDriverTranslation[axis] = rawOrigin.translation[axis];
+			head.qWorldFromDriverRotation = {rawOrigin.rotation.w(), 0, rawOrigin.rotation.y(), 0};
+			SetLocal(head, Inverse(rawOrigin) * raw);
+			h.driver->HandleDevicePoseUpdated(0, head);
+			protocol::DriverPoseShmem::AugmentedPose latest{};
+			reader.ReadNewPoses([&](const auto& sample) {
+				if (sample.deviceId == 0) latest = sample;
+			});
+			CHECK(latest.pose.poseIsValid);
+			if (frame == -1 || frame == 0) CHECK(latest.admission == protocol::PoseAdmission::RecoveringOrigin);
+			if (frame < 0) continue;
+			result.trajectory[frame] = WorldPose(head);
+			if (result.firstReady < 0 && latest.admission == protocol::PoseAdmission::Ready) result.firstReady = frame;
+			if (result.firstReady >= 0 && latest.admission == protocol::PoseAdmission::RecoveringOrigin) ++result.recoveringAfterReady;
+			result.finalEpoch = latest.referenceEpoch;
+			if (separate != SeparateRecenter::None && frame >= 4 && frame < newJump) {
+				CHECK(latest.admission == protocol::PoseAdmission::Ready && latest.referenceEpoch == 1);
+				CHECK(PosErrMm(result.trajectory[frame], raw) < 1e-6);
+			}
+			if (separate != SeparateRecenter::None && frame == newJump) {
+				CHECK(latest.admission == protocol::PoseAdmission::RecoveringOrigin);
+				CHECK(PosErrMm(result.trajectory[frame], result.trajectory[frame - 1]) < 1e-6);
+			}
+			if (result.confirmationFrame < 0 && latest.referenceBasisGeneration > 0) result.confirmationFrame = frame;
+		}
+		const auto status = h.Status();
+		const bool confirmed = separate == SeparateRecenter::DriverOrigin;
+		CHECK(status.rebaseGeneration == uint32_t(confirmed) && status.absorbedJumps == uint32_t(confirmed));
+		CHECK(PosErrMm(result.trajectory.back(), expected) < 0.1 && RotErrDeg(result.trajectory.back(), expected) < 0.025);
+		return result;
+	}
+
+	void TestNewRecenterAfterRelease()
+	{
+		for (auto recenter : {SeparateRecenter::Local, SeparateRecenter::DriverOrigin}) {
+			const auto result = RunReleaseNotification(280, {4, 6, 12}, recenter);
+			std::printf("separate recenter %d: Ready +%d, %d new recovery, epoch %u, confirmed at %+d\n", int(recenter), result.firstReady,
+			            result.recoveringAfterReady, result.finalEpoch, result.confirmationFrame);
+			CHECK(result.firstReady == 2 && result.recoveringAfterReady > 0 && result.finalEpoch == 2);
+			if (recenter == SeparateRecenter::Local)
+				CHECK(result.confirmationFrame == -1);
+			else
+				CHECK(result.confirmationFrame >= 24 + 23 && result.confirmationFrame <= 24 + 25);
+		}
+	}
+
+	void TestNotificationDoesNotReopenReleasedOrigin(int discontinuity)
+	{
+		const auto control = RunReleaseNotification(discontinuity, {});
+		CHECK(control.firstReady == (discontinuity == 278 ? 3 : 2) && control.recoveringAfterReady == 0 && control.finalEpoch == 1);
+		for (const auto notifications : {std::initializer_list<int>{-1}, {0}, {1}, {2}, {6}, {20}, {30}, {0, 6, 20}, {6, 20, 24}}) {
+			const auto result = RunReleaseNotification(discontinuity, notifications);
+			double peakMm = 0.0, peakDeg = 0.0;
+			for (size_t i = 0; i < control.trajectory.size(); ++i) {
+				peakMm = std::max(peakMm, PosErrMm(result.trajectory[i], control.trajectory[i]));
+				peakDeg = std::max(peakDeg, RotErrDeg(result.trajectory[i], control.trajectory[i]));
+			}
+			std::printf("56 mm release at %d, notification %+d (%zu total): %.3f mm / %.3f deg divergence, Ready +%d, %d extra recovery, "
+			            "epoch %u\n",
+			            discontinuity, *notifications.begin(), notifications.size(), peakMm, peakDeg, result.firstReady,
+			            result.recoveringAfterReady, result.finalEpoch);
+			CHECK(peakMm < 1e-6 && peakDeg < 1e-5);
+			CHECK(result.firstReady == control.firstReady && result.recoveringAfterReady == 0 && result.finalEpoch == control.finalEpoch);
+		}
+	}
+
+	void TestBridgeCaptureOrder()
+	{
+		Harness h;
+		Rig rig(h);
+		rig.questError = Iso{};
+		rig.moving = false;
+		auto& writer = (*h.driver).*Get(driver_access::ProviderPoseMemory{});
+		const std::string mapping = "Local\\SpaceCalibratorBridgeClock." + std::to_string(GetCurrentProcessId());
+		CHECK(writer.Create(mapping.c_str()));
+		protocol::DriverPoseShmem reader;
+		reader.Open(mapping.c_str());
+		StartLocked(h, rig, MakeConfig(rig.mount), 2.0);
+		const Iso start = WorldPose(rig.hmdOut);
+		Iso previous = start;
+		double previousCapture = 0.0;
+		for (int i = 0; i < 350; ++i) {
+			SetTime(rig.t + i * kFrame);
+			vr::DriverPose_t tracker = BasePose();
+			tracker.poseIsValid = false;
+			h.driver->HandleDevicePoseUpdated(kTracker, tracker);
+			vr::DriverPose_t head = BasePose();
+			head.vecWorldFromDriverTranslation[0] = 1.0;
+			const bool duplicate = i == 22 || i == 276;
+			const bool reversed = i == 23 || i == 277;
+			if (reversed) head.vecWorldFromDriverTranslation[0] += 3.0;
+			if (duplicate || reversed)
+				head.poseTimeOffset = previousCapture - TimeSeconds() - (reversed ? 1e-9 : 0.0);
+			else
+				previousCapture = TimeSeconds();
+			SetLocal(head, start);
+			h.driver->HandleDevicePoseUpdated(0, head);
+			const Iso output = WorldPose(head);
+			protocol::DriverPoseShmem::AugmentedPose latest{};
+			reader.ReadNewPoses([&](const auto& sample) {
+				if (sample.deviceId == 0) latest = sample;
+			});
+			if (duplicate || reversed) {
+				std::printf("bridge capture %d: %.3f mm, admission %u\n", i, PosErrMm(output, previous), unsigned(latest.admission));
+				CHECK(latest.admission == protocol::PoseAdmission::Unavailable);
+				CHECK(PosErrMm(output, previous) < 1e-7);
+			}
+			if (i == 24 || i == 278) {
+				CHECK(latest.admission == protocol::PoseAdmission::RecoveringOrigin);
+				CHECK(PosErrMm(output, previous) > 0 && PosErrMm(output, previous) < 50.01);
+			}
+			previous = output;
+		}
+		CHECK(h.Status().rebaseGeneration == 0);
+		CHECK(std::abs(previous.translation.x() - start.translation.x() - 1.0) < 1e-7);
+	}
+
+	enum class HandbackPoll
+	{
+		Live,
+		Cached,
+		Stalled,
+		Resumed,
+		Missing
+	};
+
+	void TestDriverControllerHandback(double metres, HandbackPoll poll, bool reselect)
+	{
+		using namespace spacecal;
+		Harness h;
+		Rig rig(h);
+		rig.questError = Iso{};
+		rig.moving = false;
+		auto& writer = (*h.driver).*Get(driver_access::ProviderPoseMemory{});
+		const std::string mapping = "Local\\SpaceCalibratorControllerExit." + std::to_string(GetCurrentProcessId());
+		CHECK(writer.Create(mapping.c_str()));
+		protocol::DriverPoseShmem reader;
+		reader.Open(mapping.c_str());
+		StartLocked(h, rig, MakeConfig(rig.mount), 2.0);
+		HeadLockController controller;
+		controller.SetMode(CalibrationMode::HeadLock, 0.0);
+		controller.Start();
+		HeadLockObservation observation;
+		observation.running = observation.filterActive = true;
+		observation.sigmaRotDeg = observation.sigmaPosMm = 0.0;
+		observation.calibration.translation().x() = 0.125;
+		for (int i = 1; i <= 6; ++i) {
+			observation.time = rig.t - (7 - i) * kFrame;
+			observation.batchCount = i;
+			controller.Observe(observation);
+		}
+		CHECK(controller.Frozen());
+		const Iso start = WorldPose(rig.hmdOut);
+		Iso previous = start;
+		double overlayOff = -1, driverOff = -1, peakMm = 0, firstPair = -1;
+		int transforms = 0, unlocks = 0, pollsPastTen = 0;
+		bool pairAtTen = false;
+		PoseCallbacks reference, target;
+		protocol::HeadLockStatus cached{};
+		constexpr int disable = 280;
+		for (int i = 0; i < 2550; ++i) {
+			const int frame = i - disable;
+			const double elapsed = frame * kFrame;
+			observation.time = rig.t + i * kFrame;
+			SetTime(observation.time);
+			if (frame == 0) controller.SetMode(CalibrationMode::Continuous, observation.time);
+			if ((reselect && (frame == 100 || frame == 950)) || (poll == HandbackPoll::Stalled && frame == 1100)) {
+				controller.DriverDisconnected(observation.time);
+				controller.DriverDisconnected(observation.time);
+			}
+			if (reselect && frame == 920) controller.SetMode(CalibrationMode::HeadLock, observation.time);
+			if (poll == HandbackPoll::Resumed && frame == 943) {
+				controller.SetMode(CalibrationMode::HeadLock, observation.time);
+				controller.Start();
+			}
+			if (controller.TakeUnlock()) {
+				++unlocks;
+				CHECK(!controller.TakeUnlock());
+				Eigen::AffineCompact3d handed;
+				if (controller.TakeHandback(handed)) {
+					++transforms;
+					CHECK(handed.matrix() == observation.calibration.matrix());
+				}
+				CHECK(!controller.Config(kTracker).enable && h.Send(controller.Config(kTracker)));
+			}
+			const Iso raw(Axis(70.0 * kDeg, Eigen::Vector3d::UnitY()) * start.rotation,
+			              start.translation + Eigen::Vector3d(metres + 0.0002 * std::max(0, frame), 0, 0));
+			vr::DriverPose_t tracker = BasePose();
+			tracker.poseIsValid = frame >= 0;
+			SetLocal(tracker, Inverse(rig.calibration) * raw * rig.mount);
+			h.driver->HandleDevicePoseUpdated(kTracker, tracker);
+			vr::DriverPose_t head = BasePose();
+			SetLocal(head, raw);
+			h.driver->HandleDevicePoseUpdated(0, head);
+			const Iso output = WorldPose(head);
+			peakMm = std::max(peakMm, PosErrMm(previous, output));
+			previous = output;
+			const auto status = h.Status();
+			if (frame >= 0 && status.state == protocol::HeadLockOff && driverOff < 0) driverOff = elapsed;
+			if (frame == 0 || (poll == HandbackPoll::Stalled && frame <= 1035)) cached = status;
+			if (frame >= 0 && frame % 23 == 0 && controller.StatusWanted() && poll != HandbackPoll::Missing) {
+				const bool live = poll == HandbackPoll::Live || (poll == HandbackPoll::Resumed && frame >= 943);
+				controller.NoteDriverStatus(live ? status : cached, observation.time);
+				if (poll == HandbackPoll::Resumed && frame >= 943 && status.state == protocol::HeadLockExiting)
+					CHECK(controller.HandbackActive());
+				if (elapsed > 10.0) ++pollsPastTen;
+			}
+			++observation.batchCount;
+			const auto action = controller.Observe(observation);
+			if (action == HeadLockController::Action::Lock) {
+				CHECK(status.state == protocol::HeadLockOff);
+				CHECK(h.Send(controller.Config(kTracker)));
+			}
+			if (frame >= 0 && !controller.HandbackActive() && overlayOff < 0) overlayOff = elapsed;
+			reader.ReadNewPoses([&](const auto& sample) {
+				if (sample.deviceId == kTracker) target.Push(TimeSeconds(), sample);
+				if (sample.deviceId == 0) reference.Push(static_cast<double>(sample.sample_time.QuadPart) / Frequency(), sample);
+			});
+			MatchedPoses pair;
+			if (frame >= 0 && reference.Match(target, TimeSeconds(), pair) == PairAvailability::Fresh) {
+				if (firstPair < 0) firstPair = elapsed;
+				if (frame == 900) pairAtTen = status.state == protocol::HeadLockExiting && PosErrMm(output, raw) > 50000;
+				CHECK(PosErrMm(WorldPose(pair.reference), raw) < 1e-6 && RotErrDeg(WorldPose(pair.reference), raw) < 1e-5);
+			}
+			const bool relockWanted = reselect || poll == HandbackPoll::Resumed;
+			if (driverOff >= 0 && overlayOff >= 0 && (!relockWanted || (controller.Frozen() && status.state != protocol::HeadLockOff)))
+				break;
+		}
+		std::printf("%.0f m handback poll %d reselect %d: driver %.3f s, controller %.3f s, raw pair %.3f s, peak %.3f mm\n", metres,
+		            static_cast<int>(poll), reselect, driverOff, overlayOff, firstPair, peakMm);
+		CHECK(unlocks == 1 + (reselect ? 2 : 0) + (poll == HandbackPoll::Stalled ? 1 : 0) && transforms == 1);
+		CHECK(!(reselect || poll == HandbackPoll::Resumed) || controller.Frozen());
+		CHECK(firstPair >= 0 && firstPair < 3.1 && peakMm < 50.21);
+		if (metres == 2.0) {
+			CHECK(driverOff > 0.54 && driverOff < 0.60 && overlayOff >= 1.0 && overlayOff < 1.02);
+		}
+		else {
+			CHECK(driverOff > 20.0 && driverOff < 23.0 && pairAtTen);
+			if (poll == HandbackPoll::Live)
+				CHECK(pollsPastTen > 0 && overlayOff >= driverOff && overlayOff < driverOff + 0.27);
+			else if (poll == HandbackPoll::Stalled)
+				CHECK(overlayOff >= 13.5 && overlayOff < 13.52);
+			else
+				CHECK(overlayOff >= 10.0 && overlayOff < 10.02);
+		}
+	}
+
+	protocol::Response CallTestPipe(HANDLE pipe, const protocol::Request& request)
+	{
+		protocol::Response response{};
+		CHECK(driver_test::Exchange(pipe, request, response));
+		return response;
+	}
+
+	void TestOwnerDisconnectPreservesConfirmedBasis(bool releasing)
+	{
+		Harness h;
+		Rig rig(h);
+		rig.moving = false;
+		rig.questError = Iso{};
+		rig.Calibrate();
+		rig.Run(0.5);
+		auto& server = *h.driver.*Get(driver_access::ProviderServer{});
+		const bool started = server.Run();
+		CHECK(started);
+		if (!started) return;
+		auto owner = driver_test::ConnectPipe();
+		CHECK(owner);
+		if (!owner) {
+			server.Stop();
+			return;
+		}
+		protocol::Request enable(protocol::RequestSetHeadLock);
+		enable.setHeadLock = MakeConfig(rig.mount);
+		CHECK(CallTestPipe(owner.get(), enable).type == protocol::ResponseSuccess);
+		rig.Run(2.0);
+		rig.questError.translation.x() = 1.0;
+		rig.Run(0.6);
+		const auto confirmed = h.Status();
+		CHECK(confirmed.rebaseGeneration == 1);
+		const auto& rotation = confirmed.rebaseRotation;
+		const auto& translation = confirmed.rebaseTranslation;
+		const Iso basis = Iso({rotation.w, rotation.x, rotation.y, rotation.z}, {translation.v[0], translation.v[1], translation.v[2]});
+		rig.questError.translation.y() = 2.0;
+		if (releasing) {
+			rig.useTrackerFault = true;
+			rig.trackerFault.poseIsValid = false;
+			rig.Run(hl::kOriginBridgeSeconds + 0.1);
+			CHECK(h.Status().reason == protocol::HeadLockReasonOriginRecovery);
+		}
+		else {
+			rig.Tick();
+			CHECK(h.Status().reason == protocol::HeadLockReasonOriginPending);
+		}
+		owner.reset();
+
+		auto reconnect = driver_test::ConnectPipe();
+		CHECK(reconnect);
+		if (reconnect) {
+			CHECK(CallTestPipe(reconnect.get(), protocol::Request(protocol::RequestHandshake)).protocol.version == protocol::Version);
+			rig.hmdValid = false;
+			const ULONGLONG deadline = GetTickCount64() + 2000;
+			do {
+				rig.Tick();
+				if (h.Status().state == protocol::HeadLockExiting) break;
+				SwitchToThread();
+			} while (GetTickCount64() < deadline);
+			CHECK(h.Status().state == protocol::HeadLockExiting);
+			SetTime(rig.t + 9.0);
+			spacecal::hook_gate::Reopen();
+			h.driver->RunFrame();
+			spacecal::hook_gate::Close();
+			const auto response = CallTestPipe(reconnect.get(), protocol::Request(protocol::RequestGetHeadLockStatus));
+			CHECK(response.type == protocol::ResponseHeadLockStatus);
+			CHECK(response.headLockStatus.state == protocol::HeadLockOff);
+			CHECK(response.headLockStatus.rebaseGeneration == 1);
+			rig.t += 10.0;
+			rig.hmdValid = true;
+			rig.Tick();
+			const Iso recovered = WorldPose(rig.hmdOut);
+			const Iso expected = basis * WorldPose(rig.hmdIn);
+			CHECK(PosErrMm(expected, recovered) < 1e-7);
+			CHECK(RotErrDeg(expected, recovered) < 1e-7);
+		}
+		reconnect.reset();
+		server.Stop();
 	}
 
 	void TestDisableRampsOut()
@@ -849,6 +1636,7 @@ namespace {
 		CHECK(h.Send(config));
 		rig.Tick();
 		const Iso after = WorldPose(rig.hmdOut);
+		CHECK(h.Status().state == protocol::HeadLockExiting);
 		CHECK(PosErrMm(before, after) < 1.0);
 		CHECK(RotErrDeg(before, after) < 0.1);
 		rig.Run(25.0);
@@ -1149,6 +1937,48 @@ int main()
 	TestAsynchronousTracker(0.001);
 	TestAsynchronousTracker(0.005);
 	TestHmdInvalidPassesThrough();
+	TestRecoveryHandbackWithoutHmdCallbacks();
+	TestReferenceEpochTracksContinuity(false);
+	TestReferenceEpochTracksContinuity(true);
+	TestStandbyResumesInConfirmedBasis(true, false);
+	TestStandbyResumesInConfirmedBasis(false, false);
+	TestStandbyResumesInConfirmedBasis(true, true);
+	TestStandbyResumesInConfirmedBasis(true, true, 0.55);
+	TestStandbyResumesInConfirmedBasis(true, true, 0.0, true);
+	TestStandbyResumesInConfirmedBasis(false, true, 0.18, true);
+	TestStandbyResumesInConfirmedBasis(true, true, 0.55, true);
+	TestStandbyResumesInConfirmedBasis(false, true, 2.8, true);
+	TestStandbyResumesInConfirmedBasis(true, true, 0.18, true, true);
+	TestStandbyResumesInConfirmedBasis(false, true, 0.18, true, false, true);
+	TestRecenterDuringRelease(false, 0.0, -1, false);
+	TestLocalRecenterNotificationTiming(0.3, 20.0);
+	TestLocalRecenterNotificationTiming(0.3, 0.0);
+	TestLocalRecenterNotificationTiming(0.0, 20.0);
+	for (int frame : {278, 280, 282})
+		TestNotificationDoesNotReopenReleasedOrigin(frame);
+	TestNewRecenterAfterRelease();
+	const Iso stationary = TestLocalStepDuringRelease(0, 0, -1).front();
+	const Iso moving = TestLocalStepDuringRelease(0.02, 2.0, -1, true).front();
+	CHECK(PosErrMm(stationary, moving) > 19.9 && RotErrDeg(stationary, moving) > 1.9);
+	TestBridgeCaptureOrder();
+	TestDriverControllerHandback(2.0, HandbackPoll::Live, false);
+	TestDriverControllerHandback(90.0, HandbackPoll::Live, false);
+	TestDriverControllerHandback(90.0, HandbackPoll::Live, true);
+	TestDriverControllerHandback(90.0, HandbackPoll::Cached, false);
+	TestDriverControllerHandback(90.0, HandbackPoll::Stalled, false);
+	TestDriverControllerHandback(90.0, HandbackPoll::Resumed, false);
+	TestDriverControllerHandback(90.0, HandbackPoll::Missing, false);
+	TestRecenterDuringRelease(true, 0.0, -1, false);
+	TestRecenterDuringRelease(false, 0.19, -1, false);
+	TestRecenterDuringRelease(true, 0.238, -1, false, true);
+	TestRecenterDuringRelease(true, 0.24, -1, false);
+	TestRecenterDuringRelease(true, 0.0, 285, false, true);
+	TestRecenterDuringRelease(true, 0.0, 276, false, true);
+	TestRecenterDuringRelease(true, 0.0, 274, false, true);
+	TestRecenterDuringRelease(true, 0.0, -1, true, true);
+	TestRecenterDuringRelease(true, 0.0, -1, true, true, true);
+	TestOwnerDisconnectPreservesConfirmedBasis(false);
+	TestOwnerDisconnectPreservesConfirmedBasis(true);
 	TestRebaseStatusAndHandback();
 	TestDisableRampsOut();
 	TestReenableDuringExitIsContinuous();

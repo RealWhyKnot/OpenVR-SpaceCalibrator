@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <memory>
 
 namespace driver_test {
 
@@ -94,29 +95,46 @@ namespace driver_test {
 		vr::DriverHandle_t GetDriverHandle() override { return handle; }
 	};
 
-	inline protocol::Response Send(const protocol::Request& request)
+	using TestPipe = std::unique_ptr<void, decltype(&CloseHandle)>;
+
+	inline TestPipe ConnectPipe()
 	{
-		protocol::Response response;
 		const ULONGLONG deadline = GetTickCount64() + 3000;
 		do {
 			const HANDLE pipe =
 			    CreateFileA(OPENVR_SPACECALIBRATOR_PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
 			if (pipe != INVALID_HANDLE_VALUE) {
+				TestPipe client(pipe, CloseHandle);
 				ULONG process = 0;
-				DWORD mode = PIPE_READMODE_MESSAGE, bytes = 0;
-				auto message = request;
-				const bool received = GetNamedPipeServerProcessId(pipe, &process) && process == GetCurrentProcessId() &&
-				                      SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr) &&
-				                      TransactNamedPipe(pipe, &message, sizeof(message), &response, sizeof(response), &bytes, nullptr) &&
-				                      bytes == sizeof(response);
-				CloseHandle(pipe);
-				if (received) return response;
+				DWORD mode = PIPE_READMODE_MESSAGE;
+				if (GetNamedPipeServerProcessId(pipe, &process) && process == GetCurrentProcessId() &&
+				    SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr))
+					return client;
 				break;
 			}
 			Sleep(10);
 		} while (GetTickCount64() < deadline);
+		return TestPipe(nullptr, CloseHandle);
+	}
+
+	inline bool Exchange(HANDLE pipe, protocol::Request request, protocol::Response& response)
+	{
+		DWORD bytes = 0;
+		return TransactNamedPipe(pipe, &request, sizeof(request), &response, sizeof(response), &bytes, nullptr) &&
+		       bytes == sizeof(response);
+	}
+
+	inline protocol::Response Send(HANDLE pipe, const protocol::Request& request)
+	{
+		protocol::Response response{};
+		if (pipe && Exchange(pipe, request, response)) return response;
 		CHECK(false);
 		return {};
+	}
+
+	inline protocol::Response Send(const protocol::Request& request)
+	{
+		return Send(ConnectPipe().get(), request);
 	}
 
 	inline vr::DriverPose_t TrackingPose()

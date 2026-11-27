@@ -76,8 +76,8 @@ void IPCServer::HandleRequest(const protocol::Request& request, protocol::Respon
 				break;
 
 			case protocol::RequestGetHeadLockStatus:
-				driver->HandleGetHeadLockStatus(response.headLockStatus);
-				response.type = protocol::ResponseHeadLockStatus;
+				response.type =
+				    driver->HandleGetHeadLockStatus(response.headLockStatus) ? protocol::ResponseHeadLockStatus : protocol::ResponseInvalid;
 				break;
 
 			default:
@@ -161,6 +161,10 @@ IPCServer::PipeInstance* IPCServer::CreatePipeInstance(HANDLE pipe)
 
 void IPCServer::ClosePipeInstance(PipeInstance* pipeInst)
 {
+	if (headLockOwner == pipeInst) {
+		headLockOwner = nullptr;
+		if (!stop) driver->HandleSetHeadLock(protocol::DefaultHeadLockConfig());
+	}
 	DisconnectNamedPipe(pipeInst->pipe);
 	CloseHandle(pipeInst->pipe);
 	pipes.erase(pipeInst);
@@ -301,6 +305,8 @@ void IPCServer::CompletedReadCallback(DWORD err, DWORD bytesRead, LPOVERLAPPED o
 
 	if (err == 0 && bytesRead > 0) {
 		pipeInst->server->HandleRequest(pipeInst->request, pipeInst->response);
+		if (pipeInst->request.type == protocol::RequestSetHeadLock && pipeInst->response.type == protocol::ResponseSuccess)
+			pipeInst->server->headLockOwner = pipeInst->request.setHeadLock.enable ? pipeInst : nullptr;
 		success = WriteFileEx(pipeInst->pipe, &pipeInst->response, sizeof(protocol::Response), overlap,
 		                      (LPOVERLAPPED_COMPLETION_ROUTINE)CompletedWriteCallback);
 	}

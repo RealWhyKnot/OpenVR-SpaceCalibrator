@@ -1234,6 +1234,209 @@ namespace {
 		}
 		CHECK(filter.Bridging());
 	}
+
+	void TestUnmatchedHeadJumpExpires()
+	{
+		Filter filter;
+		const Pose eye{{}, {0.0, 1.5, 0.0}};
+		const Pose jumped{{}, {2.0, 1.5, 0.0}};
+		filter.Step({1.0, eye, 1.0, eye, true});
+		const auto pending = filter.Step({1.05, jumped, 1.12, eye, true});
+		CHECK(pending.hold == Hold::OriginPending);
+		CHECK(filter.Pending());
+		const auto resumed = filter.Step({7.0, jumped, 7.07, eye, true});
+		CHECK(!filter.Pending() && !filter.Bridging());
+		CHECK(filter.Rebases() == 0);
+		CHECK(Distance(resumed.out, jumped) < 1e-12);
+	}
+
+	void TestBridgeExpiresWithRepeatedPoseTime()
+	{
+		Filter filter;
+		const Pose eye{{}, {0.0, 1.5, 0.0}};
+		const Pose jumped{{}, {2.0, 1.5, 0.0}};
+		filter.Step({1.0, eye, 1.0, eye, true});
+		CHECK(filter.Step({1.05, jumped}).hold == Hold::OriginRecovery);
+		CHECK(filter.Bridging());
+		CHECK(filter.Step({1.05, jumped}).hold == Hold::BadClock);
+		filter.AdvanceTime(1.05 + kOriginBridgeSeconds);
+		CHECK(!filter.Bridging());
+		CHECK(!filter.Pending());
+		CHECK(filter.Rebases() == 0);
+		CHECK(Distance(filter.Step({4.06, jumped}).out, jumped) < 1e-12);
+	}
+
+	void TestTrackerQuarantineKeepsBridgeRateLimit()
+	{
+		Filter filter;
+		const Pose eye{{}, {0.0, 1.5, 0.0}};
+		const Pose jumped{{}, {2.0, 1.5, 0.0}};
+		const Pose trackerFault{{}, {10.0, 1.5, 0.0}};
+		filter.Step({1.0, eye, 1.0, eye, true});
+		const auto held = filter.Step({1.05, jumped});
+		const auto recovering = filter.Step({1.06, jumped, 1.06, trackerFault, true});
+		CHECK(filter.Quarantined() && filter.Bridging());
+		CHECK(filter.Rebases() == 0);
+		CHECK(Distance(recovering.out, held.out) <= recovering.capPos + 1e-12);
+	}
+
+	void TestFirstPoseAfterTrackingLossConsumesOriginHint()
+	{
+		Filter filter;
+		const Pose eye{{}, {0.0, 1.5, 0.0}};
+		filter.Step({1.0, eye, 1.0, eye, true});
+		filter.AdvanceTime(61.0);
+		double lag = 0.0;
+		for (int i = 0; i < 25; ++i) {
+			const double time = 61.0 + i * 0.01;
+			const Pose moved{{}, {0.3 + i * 0.001, 1.5, 0.0}};
+			Input in{time, moved};
+			in.originEvent = true;
+			in.now = time;
+			lag = std::max(lag, Distance(filter.Step(in).out, moved));
+		}
+		CHECK(lag < 1e-12);
+		CHECK(!filter.Bridging() && filter.Rebases() == 0);
+	}
+
+	void TestBridgeDeadlineEasesOffsetWhileHeadKeepsMoving(double jumpMetres)
+	{
+		Filter filter;
+		constexpr double dt = 0.01;
+		constexpr double speed = 4.0;
+		constexpr double turnSpeed = 280.0 * kDeg;
+		const Pose eye{{}, {0.0, 1.5, 0.0}};
+		filter.Step({1.0, eye, 1.0, eye, true});
+		Pose last = eye;
+		double maxStep = 0.0, maxTurn = 0.0, finished = 0.0;
+		for (int i = 1; i <= 620; ++i) {
+			const double time = 1.0 + dt * i;
+			const double motion = dt * std::max(0, i - 299);
+			const Pose raw{d::Exp({0.0, 70.0 * kDeg + turnSpeed * motion, 0.0}), {jumpMetres + speed * motion, 1.5, 0.0}};
+			const Pose out = filter.Step({time, raw}).out;
+			if (i >= 301) {
+				maxStep = std::max(maxStep, Distance(last, out));
+				maxTurn = std::max(maxTurn, Turn(last, out));
+				if (finished == 0.0 && Distance(out, raw) < 1e-9 && Turn(out, raw) < 1e-9) finished = time;
+			}
+			last = out;
+		}
+		const double releaseSeconds = finished - (1.01 + kOriginBridgeSeconds);
+		std::printf("%.0f m bridge deadline: %.2f ms frames, %.3f mm / %.3f deg largest step, %.3f s to settle after deadline\n",
+		            jumpMetres, 1000.0 * dt, 1000.0 * maxStep, maxTurn / kDeg, releaseSeconds);
+		CHECK(maxStep <= (speed + std::max(3.0, (jumpMetres + 0.08) / 3.0)) * dt + 1e-9);
+		CHECK(maxTurn <= (turnSpeed + 250.0 * kDeg) * dt + 1e-9);
+		CHECK(releaseSeconds >= std::min((jumpMetres - 0.05) / 3.0, 3.0) &&
+		      releaseSeconds <= std::min((jumpMetres + 0.08) / 3.0, 3.0) + dt + 1e-9);
+		CHECK(!filter.Bridging() && !filter.Pending() && filter.Rebases() == 0);
+	}
+
+	void TestReleaseFrameBudget(double metres, int skippedFrames, bool secondHint)
+	{
+		Filter filter;
+		const Pose eye{{}, {0.0, 1.5, 0.0}};
+		filter.Step({1.0, eye, 1.0, eye, true});
+		Pose last = eye, raw;
+		double maxStep = 0.0, maxTurn = 0.0;
+		for (int i = 1; i <= 620; ++i) {
+			if (i > 311 && i <= 311 + skippedFrames) continue;
+			const bool second = secondHint && i >= 315;
+			raw = {d::Exp({0.0, (second ? 40.0 : 20.0) * kDeg, 0.0}), {metres + (second ? 0.3 : 0.0), 1.5, 0.0}};
+			const double time = 1.0 + 0.01 * i;
+			Input input{time, raw};
+			input.now = time;
+			input.originEvent = i < 25 || (second && i < 340);
+			const auto result = filter.Step(input);
+			maxStep = std::max(maxStep, Distance(result.out, last));
+			maxTurn = std::max(maxTurn, Turn(result.out, last));
+			last = result.out;
+			if (i >= 602) CHECK(!filter.Bridging());
+		}
+		std::printf("release %.1f m, %d skipped, second %d: %.3f mm / %.3f deg peak, %.3f m remaining\n", metres, skippedFrames, secondHint,
+		            1000.0 * maxStep, maxTurn / kDeg, Distance(last, raw));
+		CHECK(maxStep <= kBridgeMetresPerSecond * kBridgeFrameSeconds + 1e-10);
+		CHECK(maxTurn <= kBridgeRadiansPerSecond * kBridgeFrameSeconds + 1e-10);
+		CHECK(filter.Rebases() == 0 && !filter.Pending() && !filter.Bridging());
+		CHECK(Distance(Product(filter.Delta(), raw), last) < 1e-9);
+		if (metres < 1.0)
+			CHECK(Distance(last, raw) < 1e-9 && Turn(last, raw) < 1e-9);
+		else
+			CHECK(Distance(last, raw) > 20.0 && Distance(filter.Basis(), {}) < 1e-9);
+	}
+
+	void TestWakeNeedsFreshUninterruptedTrackerPairs()
+	{
+		Filter filter;
+		const Pose origin{d::Exp({0.0, 40.0 * kDeg, 0.0}), {0.3, 0.0, -0.1}};
+		const Vec3 offset{0.07, 0.01, -0.06};
+		Input seed{1.0, {}, 1.0, {}, true};
+		seed.trackerOffset = offset;
+		seed.now = seed.ta;
+		filter.Step(seed);
+		for (int i = 0; i < 110; ++i) {
+			const double time = 61.0 + 0.01 * i;
+			const Pose eye{d::Exp({0.0, i * 0.001, 0.0}), {0.5 + i * 0.001, 0.0, -0.4}};
+			Input sample{time, Product(origin, eye), time, eye, true};
+			sample.now = time;
+			sample.rawOrigin = origin;
+			sample.trackerOffset = d::Rotate(filter.Basis().q, d::Rotate(origin.q, offset));
+			if (i == 21) sample.hmd.q = {0.0, 0.0, 0.0, 0.0};
+			if (i == 40) sample.trackerOk = false;
+			if (i >= 41 && i <= 59) sample.tb = 61.4;
+			filter.Step(sample);
+			if (i < 85) CHECK(filter.Rebases() == 0);
+		}
+		CHECK(filter.Rebases() == 1);
+		CHECK(Distance(filter.Basis(), Inverse(origin)) < 1e-9 && Turn(filter.Basis(), Inverse(origin)) < 1e-9);
+	}
+
+	void TestTrackerReturnAfterExpiredHintKeepsBasis(int returnFrame)
+	{
+		Filter filter;
+		for (int i = 0; i < 900; ++i) {
+			const double time = 1.0 + i * 0.01;
+			Input sample{time, {}, time, {}, i < 3 || i >= returnFrame};
+			sample.now = time;
+			if (i >= 3) sample.hmd.p.x = 0.5;
+			sample.originEvent = i >= 3 && i < 25;
+			filter.Step(sample);
+		}
+		CHECK(filter.Rebases() == 0 && !filter.Pending() && !filter.Bridging());
+	}
+
+	void TestExitWithUnspentRelease(bool loseTracking)
+	{
+		Filter filter;
+		Pose last;
+		double peakStep = 0.0, peakTurn = 0.0, finished = 0.0;
+		for (int i = 0; i < 3500; ++i) {
+			const double time = 1.0 + i * 0.01;
+			if (i == 308) filter.BeginExit(time);
+			if (loseTracking && i == 1150) {
+				CHECK(filter.Exiting());
+				filter.AdvanceTime(time + 1.0);
+				CHECK(filter.ExitDone());
+				return;
+			}
+			Input sample{time, {}, time, {}, i < 3};
+			sample.now = time;
+			if (i >= 3) sample.hmd = {d::Exp({0.0, 70.0 * kDeg, 0.0}), {90.0 + std::max(0, i - 308) * 0.0002, 0.0, 0.0}};
+			const auto out = filter.Step(sample).out;
+			peakStep = std::max(peakStep, Distance(last, out));
+			peakTurn = std::max(peakTurn, Turn(last, out));
+			last = out;
+			if (filter.ExitDone()) {
+				CHECK(Distance(last, sample.hmd) < 1e-9 && Turn(last, sample.hmd) < 1e-9);
+				finished = time;
+				break;
+			}
+		}
+		std::printf("90 m release and exit: %.3f mm / %.3f deg largest step, %.3f s from disable to handback\n", peakStep * 1000.0,
+		            peakTurn / kDeg, finished - 4.08);
+		CHECK(finished > 4.08 + kExitSeconds && finished < 35.0);
+		CHECK(peakStep <= 0.0502 + 1e-9 && peakTurn <= kBridgeRadiansPerSecond * kBridgeFrameSeconds + 1e-9);
+		CHECK(filter.Rebases() == 0 && !filter.Bridging());
+	}
 }
 
 int main()
@@ -1257,6 +1460,20 @@ int main()
 	TestRecordedSlices();
 	TestMatchedMotionWithChangingLag();
 	TestOriginTimeout();
+	TestUnmatchedHeadJumpExpires();
+	TestBridgeExpiresWithRepeatedPoseTime();
+	TestTrackerQuarantineKeepsBridgeRateLimit();
+	TestFirstPoseAfterTrackingLossConsumesOriginHint();
+	TestBridgeDeadlineEasesOffsetWhileHeadKeepsMoving(2.0);
+	TestBridgeDeadlineEasesOffsetWhileHeadKeepsMoving(12.0);
+	TestReleaseFrameBudget(0.5, 0, true);
+	TestReleaseFrameBudget(0.5, 18, false);
+	TestReleaseFrameBudget(40.0, 23, false);
+	TestWakeNeedsFreshUninterruptedTrackerPairs();
+	TestTrackerReturnAfterExpiredHintKeepsBasis(308);
+	TestTrackerReturnAfterExpiredHintKeepsBasis(800);
+	TestExitWithUnspentRelease(false);
+	TestExitWithUnspentRelease(true);
 	TestExitRamp();
 	TestExitRampAtRest();
 	TestExitFromIdentity();

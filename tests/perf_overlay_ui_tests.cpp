@@ -489,6 +489,12 @@ spacecal::CalibrationMode GetCalibrationMode()
 	return CalCtx.calibrationMode;
 }
 
+bool ReferenceOriginRecovering()
+{
+	return stubs::headLock.holdReason == protocol::HeadLockReasonOriginPending ||
+	       stubs::headLock.holdReason == protocol::HeadLockReasonOriginRecovery;
+}
+
 void StartHeadLock()
 {
 	++stubs::startHeadLock;
@@ -2745,13 +2751,18 @@ namespace {
 			spacecal::HeadLockStage stage;
 			double stageSeconds;
 			double relockWaitSeconds;
+			uint8_t driverState = protocol::HeadLockLocked;
+			uint8_t holdReason = protocol::HeadLockReasonNone;
 		};
-		const Stage stages[] = {{spacecal::HeadLockStage::LearningMount, 5.0, 0.0},
-		                        {spacecal::HeadLockStage::LearningMount, spacecal::kHeadLockSlowLearnSeconds + 1.0, 0.0},
-		                        {spacecal::HeadLockStage::Settling, 1.0, 0.0},
-		                        {spacecal::HeadLockStage::RelockHold, 1.0, 239.2},
-		                        {spacecal::HeadLockStage::Locked, 1.0, 0.0},
-		                        {spacecal::HeadLockStage::Handback, 1.0, 0.0}};
+		const Stage stages[] = {
+		    {spacecal::HeadLockStage::LearningMount, 5.0, 0.0},
+		    {spacecal::HeadLockStage::LearningMount, spacecal::kHeadLockSlowLearnSeconds + 1.0, 0.0},
+		    {spacecal::HeadLockStage::Settling, 1.0, 0.0},
+		    {spacecal::HeadLockStage::RelockHold, 1.0, 239.2},
+		    {spacecal::HeadLockStage::Locked, 1.0, 0.0},
+		    {spacecal::HeadLockStage::Locked, 1.0, 0.0, protocol::HeadLockHolding, protocol::HeadLockReasonOriginPending},
+		    {spacecal::HeadLockStage::Locked, 1.0, 0.0, protocol::HeadLockHolding, protocol::HeadLockReasonOriginRecovery},
+		    {spacecal::HeadLockStage::Handback, 1.0, 0.0}};
 		bool steady = true, textsDiffer = false;
 		for (const float width : {700.0f, 900.0f, 1200.0f}) {
 			displayWidth = width;
@@ -2763,6 +2774,8 @@ namespace {
 				stubs::headLock.stageSeconds = s.stageSeconds;
 				stubs::headLock.relockWaitSeconds = s.relockWaitSeconds;
 				stubs::headLock.driverStatusValid = true;
+				stubs::headLock.driverState = s.driverState;
+				stubs::headLock.holdReason = s.holdReason;
 				GImGui->TestEngineHookItems = true;
 				MainFrame();
 				MainFrame();

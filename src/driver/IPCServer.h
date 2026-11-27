@@ -50,6 +50,7 @@ private:
 	std::atomic<bool> stop{false};
 
 	std::set<PipeInstance*> pipes;
+	PipeInstance* headLockOwner = nullptr;
 	HANDLE connectEvent = nullptr;
 	HANDLE stopEvent = nullptr;
 	OVERLAPPED connectOverlap{};

@@ -18,7 +18,7 @@
 #endif
 
 #define OPENVR_SPACECALIBRATOR_PIPE_NAME "\\\\.\\pipe\\OpenVRSpaceCalibratorDriver"
-#define OPENVR_SPACECALIBRATOR_SHMEM_NAME "OpenVRSpaceCalibratorPoseMemoryV3"
+#define OPENVR_SPACECALIBRATOR_SHMEM_NAME "OpenVRSpaceCalibratorPoseMemoryV4"
 
 #ifdef _OPENVR_API
 
@@ -59,7 +59,7 @@ namespace vr {
 #endif
 
 namespace protocol {
-	const uint32_t Version = 13;
+	const uint32_t Version = 14;
 
 	enum RequestType
 	{
@@ -189,7 +189,7 @@ namespace protocol {
 		float rebaseMm;
 		float rebaseDeg;
 		uint32_t rebaseGeneration;
-		uint32_t reserved;
+		uint32_t exitSample;
 		vr::HmdQuaternion_t rebaseRotation;
 		vr::HmdVector3d_t rebaseTranslation;
 	};
@@ -344,6 +344,13 @@ namespace protocol {
 	static_assert(sizeof(Protocol) <= sizeof(SmoothingStats), "build id must fit the existing Response payload");
 	static_assert(sizeof(HeadLockConfig) <= sizeof(SetDeviceTransform), "head-lock config must fit the existing Request payload");
 
+	enum class PoseAdmission : uint32_t
+	{
+		Ready,
+		RecoveringOrigin,
+		Unavailable
+	};
+
 	class DriverPoseShmem
 	{
 	public:
@@ -352,6 +359,8 @@ namespace protocol {
 			LARGE_INTEGER sample_time;
 			int deviceId;
 			uint32_t referenceBasisGeneration;
+			uint32_t referenceEpoch;
+			PoseAdmission admission;
 			vr::DriverPose_t pose;
 		};
 
@@ -536,7 +545,8 @@ namespace protocol {
 			return true;
 		}
 
-		void SetPose(int index, const vr::DriverPose_t& pose, uint32_t referenceBasisGeneration = 0, int64_t callbackTime = 0)
+		void SetPose(int index, const vr::DriverPose_t& pose, uint32_t referenceBasisGeneration = 0, int64_t callbackTime = 0,
+		             PoseAdmission admission = PoseAdmission::Ready, uint32_t referenceEpoch = 0)
 		{
 			if (index < 0 || index >= (int)vr::k_unMaxTrackedDeviceCount) return;
 			if (!writerClaim || !pData) return;
@@ -545,6 +555,8 @@ namespace protocol {
 			augPose.deviceId = index;
 			augPose.pose = pose;
 			augPose.referenceBasisGeneration = referenceBasisGeneration;
+			augPose.admission = admission;
+			augPose.referenceEpoch = referenceEpoch;
 			augPose.sample_time.QuadPart = callbackTime;
 			if (callbackTime == 0) QueryPerformanceCounter(&augPose.sample_time);
 

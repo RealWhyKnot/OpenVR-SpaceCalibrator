@@ -345,6 +345,7 @@ void StartContinuousCalibration();
 void EndContinuousCalibration();
 void SetCalibrationMode(spacecal::CalibrationMode mode);
 spacecal::CalibrationMode GetCalibrationMode();
+bool ReferenceOriginRecovering();
 void StartHeadLock();
 void StopHeadLock();
 spacecal::HeadLockReport GetHeadLockReport();

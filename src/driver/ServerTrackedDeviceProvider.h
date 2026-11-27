@@ -60,7 +60,7 @@ public:
 	void HandleGetSmoothingStats(const protocol::SmoothingStatsRequest& request, protocol::SmoothingStats& stats);
 	void SetFingerSmoothingConfig(const protocol::FingerSmoothingConfig& config);
 	bool HandleSetHeadLock(const protocol::HeadLockConfig& config);
-	void HandleGetHeadLockStatus(protocol::HeadLockStatus& status);
+	bool HandleGetHeadLockStatus(protocol::HeadLockStatus& status);
 
 	protocol::FingerSmoothingConfig GetFingerSmoothingConfig() const
 	{
@@ -172,6 +172,7 @@ private:
 	{
 		protocol::HeadLockConfig config{};
 		uint32_t generation = 0;
+		double requestedAt = 0.0;
 	};
 
 	enum class HeadLockPhase : uint8_t
@@ -190,14 +191,16 @@ private:
 		uint32_t appliedGeneration = 0;
 		protocol::HeadLockConfig config{};
 		spacecal::headlock::Pose mount;
-		spacecal::headlock::Pose rawOrigin;
-		bool haveRawOrigin = false;
-		double originHintUntil = 0.0;
 		spacecal::headlock::Vec3 offset;
 		uint32_t trackerId = UINT32_MAX;
 		TrackerSnapshot snapshot;
 		uint32_t snapshotSeen = UINT32_MAX;
 		bool locked = false;
+		int64_t lastHmdCallback = 0;
+		int64_t lastReferenceReady = 0;
+		spacecal::headlock::Pose referenceOrigin;
+		bool referenceRecovering = false;
+		uint32_t referenceEpoch = 0;
 		int64_t lastStatusQpc = 0;
 		protocol::HeadLockStatus published{};
 		uint8_t lastState = 0;
@@ -215,7 +218,7 @@ private:
 
 	int64_t HeadLockNow() const;
 	void ApplyHeadLockConfig(const HeadLockDesired& desired);
-	bool StepHeadLock(vr::DriverPose_t& pose, int64_t now);
+	protocol::PoseAdmission StepHeadLock(vr::DriverPose_t& pose, int64_t now);
 	void PublishHeadLockStatus(const protocol::HeadLockStatus& status, int64_t now, bool force);
 	void PublishTrackerSnapshot(const DeviceTransform& device, uint32_t openVRID, const vr::DriverPose_t& pose);
 

@@ -109,6 +109,47 @@ namespace {
 		CHECK(ClassifySamplePose(outOfRange) == SampleVerdict::Skip);
 	}
 
+	void TestRecoveryAdmission()
+	{
+		PoseCallbacks reference, target;
+		MatchedPoses pair;
+		protocol::DriverPoseShmem::AugmentedPose sample{};
+		sample.pose = MakePose(true, true, vr::TrackingResult_Running_OK);
+		reference.Push(1.0, sample);
+		target.Push(1.0, sample);
+		CHECK(reference.Match(target, 1.0, pair) == PairAvailability::Fresh);
+		reference.Push(1.02, sample);
+		sample.admission = protocol::PoseAdmission::RecoveringOrigin;
+		sample.referenceBasisGeneration = 1;
+		reference.Push(1.03, sample);
+		CHECK(ClassifySamplePose(sample.pose) == SampleVerdict::Use);
+		CHECK(reference.RecoveringOrigin());
+		sample.admission = protocol::PoseAdmission::Ready;
+		sample.referenceBasisGeneration = 0;
+		target.Push(1.03, sample);
+		CHECK(reference.Match(target, 1.03, pair) == PairAvailability::Gap);
+		CHECK(reference.Match(target, 1.04, pair) != PairAvailability::Fresh);
+
+		target.Push(1.06, sample);
+		sample.referenceBasisGeneration = 1;
+		sample.referenceEpoch = 1;
+		reference.Push(1.06, sample);
+		CHECK(reference.Match(target, 1.06, pair) == PairAvailability::Gap);
+		CHECK(reference.Match(target, 1.07, pair) == PairAvailability::Fresh);
+		CHECK(pair.referenceBasisGeneration == 1 && pair.referenceEpoch == 1);
+		CHECK(!reference.RecoveringOrigin());
+		CHECK(reference.Match(target, 1.08, pair) == PairAvailability::Waiting);
+
+		sample.pose.poseTimeOffset = 60.0;
+		reference.Push(1.10, sample);
+		CHECK(reference.Match(target, 1.10, pair) == PairAvailability::Gap);
+		sample.pose.poseTimeOffset = 0.0;
+		reference.Push(1.12, sample);
+		target.Push(1.12, sample);
+		CHECK(reference.Match(target, 1.12, pair) == PairAvailability::Gap);
+		CHECK(reference.Match(target, 1.12, pair) == PairAvailability::Fresh);
+	}
+
 }
 
 int main()
@@ -117,6 +158,7 @@ int main()
 	TestRuntimeState();
 	TestStale();
 	TestNonFinitePoseIsSkipped();
+	TestRecoveryAdmission();
 
 	if (failures == 0) {
 		std::printf("posehealth_tests: all tests passed\n");

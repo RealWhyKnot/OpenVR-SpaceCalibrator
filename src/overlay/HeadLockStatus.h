@@ -28,10 +28,19 @@ namespace spacecal {
 		return static_cast<int>(std::ceil(std::min(seconds, HeadLockController::kRelockMaxSeconds)));
 	}
 
-	inline bool HeadLockTrackerUnusable(const HeadLockReport& report)
+	inline const char* HeadLockHoldText(uint8_t reason)
 	{
-		return report.driverState == protocol::HeadLockHolding &&
-		       (report.holdReason == protocol::HeadLockReasonTrackerLost || report.holdReason == protocol::HeadLockReasonTrackerStale);
+		switch (reason) {
+			case protocol::HeadLockReasonTrackerLost:
+			case protocol::HeadLockReasonTrackerStale: return "Holding. The head tracker isn't visible.";
+			case protocol::HeadLockReasonHmdInvalid: return "Waiting for headset tracking.";
+			case protocol::HeadLockReasonOriginPending: return "Checking the headset origin.";
+			case protocol::HeadLockReasonOriginRecovery: return "Returning to headset tracking.";
+			case protocol::HeadLockReasonTrackerQuarantine: return "Waiting for the head tracker to settle.";
+			case protocol::HeadLockReasonPairSkew: return "Waiting for matching poses.";
+			case protocol::HeadLockReasonSettling: return "Locking...";
+			default: return "Holding.";
+		}
 	}
 
 	inline HeadLockStatusLine HeadLockStatusFor(const HeadLockReport& report, bool running)
@@ -50,12 +59,21 @@ namespace spacecal {
 				if (!report.driverStatusValid) {
 					line.text = "Waiting for the driver.";
 				}
-				else if (HeadLockTrackerUnusable(report)) {
-					line.text = "Holding. The head tracker isn't visible.";
+				else if (report.driverState == protocol::HeadLockHolding) {
+					line.text = HeadLockHoldText(report.holdReason);
 				}
-				else {
+				else if (report.driverState == protocol::HeadLockLocked) {
 					line.text = "Locked";
 					line.tone = HeadLockStatusTone::Ok;
+				}
+				else if (report.driverState == protocol::HeadLockExiting) {
+					line.text = "Switching back to Continuous.";
+				}
+				else if (report.driverState == protocol::HeadLockOff) {
+					line.text = "Head-Lock is off.";
+				}
+				else {
+					line.text = "Locking...";
 				}
 				break;
 			case HeadLockStage::RelockHold: {

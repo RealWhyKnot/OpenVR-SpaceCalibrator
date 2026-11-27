@@ -224,6 +224,7 @@ namespace calrec {
 			for (const bool flag : {guard.havePair, guard.pending, guard.quarantined, guard.pendingTrackerRejected,
 			                        continuity.guardMountSet, continuity.waitForDriverBasis, continuity.fresh, continuity.recoveringRebase})
 				PutFlag(out, flag);
+			PutNumber(out, continuity.driverBasisDeadline);
 		}
 
 		bool ReadFilterHistory(LineReader& reader, jointcal::FilterCheckpoint& checkpoint, CalibrationCalc::FilterContinuity& continuity)
@@ -282,7 +283,9 @@ namespace calrec {
 			for (auto* flag : {&guard.havePair, &guard.pending, &guard.quarantined, &guard.pendingTrackerRejected,
 			                   &continuity.guardMountSet, &continuity.waitForDriverBasis, &continuity.fresh})
 				if (!reader.Flag(*flag)) return false;
-			return reader.AtEnd() || reader.Flag(continuity.recoveringRebase);
+			if (!reader.AtEnd() && !reader.Flag(continuity.recoveringRebase)) return false;
+			if (!reader.AtEnd()) return reader.Number(continuity.driverBasisDeadline) && std::isfinite(continuity.driverBasisDeadline);
+			return true;
 		}
 
 		bool SameNumber(double a, double b)
@@ -364,13 +367,14 @@ namespace calrec {
 
 			if (kind == "basis") {
 				spacecal::headlock::Pose basis;
-				bool confirmedRebase = false;
+				bool confirmedRebase = false, discardSamples = false;
 				if (!reader.Number(basis.q.w) || !reader.Number(basis.q.x) || !reader.Number(basis.q.y) || !reader.Number(basis.q.z) ||
 				    !reader.Number(basis.p.x) || !reader.Number(basis.p.y) || !reader.Number(basis.p.z) ||
-				    (!reader.AtEnd() && (!reader.Flag(confirmedRebase) || !reader.AtEnd())))
+				    (!reader.AtEnd() && !reader.Flag(confirmedRebase)) ||
+				    (!reader.AtEnd() && (!reader.Flag(discardSamples) || !reader.AtEnd())))
 					return "basis needs a quaternion and translation";
-				calc.SetReferenceBasis(basis, confirmedRebase);
-				++report.originRebases;
+				calc.SetReferenceBasis(basis, confirmedRebase, discardSamples);
+				if (confirmedRebase || !discardSamples) ++report.originRebases;
 				return {};
 			}
 
@@ -507,7 +511,7 @@ namespace calrec {
 		PutTransform(out_, state.transformation);
 		out_ << '\n';
 		if (spacecal::headlock::Distance(calc.ReferenceBasis(), {}) > 0.0 || spacecal::headlock::Turn(calc.ReferenceBasis(), {}) > 0.0)
-			OnReferenceBasis(calc.ReferenceBasis(), false);
+			OnReferenceBasis(calc.ReferenceBasis(), false, false);
 		OnPairPolicy(calc.guardPairMotion, calc.guardOrigin, calc.useDriverBasis);
 		OnMountCheckMode(calc.asyncMountCheck);
 		if (calc.engine == ContinuousEngine::Filter) {
@@ -570,11 +574,12 @@ namespace calrec {
 		Flush(true);
 	}
 
-	void Recorder::OnReferenceBasis(const spacecal::headlock::Pose& basis, bool confirmedRebase)
+	void Recorder::OnReferenceBasis(const spacecal::headlock::Pose& basis, bool confirmedRebase, bool discardSamples)
 	{
 		out_ << "basis";
 		PutGuardPose(out_, basis);
 		PutFlag(out_, confirmedRebase);
+		if (discardSamples) PutFlag(out_, discardSamples);
 		out_ << '\n';
 		Flush(true);
 	}

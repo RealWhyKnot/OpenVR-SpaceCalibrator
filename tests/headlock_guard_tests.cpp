@@ -170,13 +170,38 @@ namespace {
 		return {reference, tracker, sample.t};
 	}
 
+	void TestMissingDriverBasisExpires()
+	{
+		CalibrationCalc calc;
+		calc.engine = ContinuousEngine::Filter;
+		calc.SetPairPolicy(true, true, true);
+		const spacecal::headlock::Pose eye{{}, {0.0, 1.5, 0.0}};
+		const spacecal::headlock::Pose jumped{{}, {2.0, 1.5, 0.0}};
+		for (int i = 0; i < 12; ++i) {
+			const double time = 1.0 + 0.05 * i;
+			const auto& head = i < 3 ? eye : jumped;
+			calc.PushSample(ToSample({time, head, time, eye, true}));
+		}
+		CHECK(calc.GetFilterContinuity().waitForDriverBasis);
+		CHECK(Distance(calc.ReferenceBasis(), {}) < 1e-12);
+		calc.AdvancePairTime(6.5);
+		CHECK(calc.GetFilterContinuity().waitForDriverBasis);
+		calc.AdvancePairTime(7.0);
+		CHECK(!calc.GetFilterContinuity().waitForDriverBasis);
+		CHECK(calc.SampleCount() == 0);
+		CHECK(calc.PushSample(ToSample({7.0, jumped, 7.0, eye, true})));
+		CHECK(!calc.GetFilterContinuity().waitForDriverBasis);
+		CHECK(calc.SampleCount() == 1);
+	}
+
 	void TestAsynchronousOverlayBatch()
 	{
 		CalibrationCalc calc;
 		calc.engine = ContinuousEngine::Filter;
 		calc.SetPairPolicy(true, false, false);
 		spacecal::PoseCallbacks reference, tracker;
-		vr::DriverPose_t pose{};
+		protocol::DriverPoseShmem::AugmentedPose sample{};
+		auto& pose = sample.pose;
 		pose.poseIsValid = pose.deviceIsConnected = true;
 		pose.result = vr::TrackingResult_Running_OK;
 		const auto tick = [&](double time) {
@@ -192,14 +217,73 @@ namespace {
 		int waiting = 0;
 		for (int i = 0; i < 22; ++i) {
 			const double time = 1.0 + i * 0.015;
-			reference.Push(time, pose, 0);
-			if (i % 2 == 0) tracker.Push(time - 0.005, pose, 0);
+			reference.Push(time, sample);
+			if (i % 2 == 0) tracker.Push(time - 0.005, sample);
 			waiting += tick(time) == spacecal::PairAvailability::Waiting;
 		}
 		CHECK(waiting >= 9);
 		CHECK(calc.SampleCount() == 11);
 		CHECK(calc.FilterBatches() == 1);
 		CHECK(tick(1.5) == spacecal::PairAvailability::Gap);
+	}
+
+	void TestReferenceFrameRetainsSamplesAcrossRepeatedBlips(ContinuousEngine engine, bool headLock)
+	{
+		CalibrationCalc calc;
+		calc.engine = engine;
+		calc.SetPairPolicy(true, headLock, headLock);
+		spacecal::PoseCallbacks reference, target;
+		protocol::DriverPoseShmem::AugmentedPose hmd{}, tracker{};
+		hmd.pose.poseIsValid = hmd.pose.deviceIsConnected = true;
+		hmd.pose.result = vr::TrackingResult_Running_OK;
+		tracker.pose = hmd.pose;
+		tracker.admission = protocol::PoseAdmission::Ready;
+		const auto tick = [&](int frame) {
+			const double time = 1.0 + frame * 0.05;
+			const Vec3 rotation{0.3 * std::sin(time), 0.3 * std::sin(1.2 * time), 0.3 * std::sin(1.4 * time)};
+			const Quat q = detail::Exp(rotation);
+			hmd.pose.qRotation = tracker.pose.qRotation = {q.w, q.x, q.y, q.z};
+			hmd.pose.vecPosition[0] = 0.1 * std::sin(1.7 * time);
+			hmd.pose.vecPosition[1] = 1.5 + 0.1 * std::sin(1.1 * time);
+			hmd.pose.vecPosition[2] = 0.1 * std::sin(1.3 * time);
+			std::copy_n(hmd.pose.vecPosition, 3, tracker.pose.vecPosition);
+			tracker.pose.vecPosition[0] -= 0.1;
+			reference.Push(time, hmd);
+			target.Push(time, tracker);
+			spacecal::MatchedPoses pair;
+			if (reference.Match(target, time, pair) != spacecal::PairAvailability::Fresh) {
+				calc.InterruptSamples();
+				return;
+			}
+			calc.SetReferenceFrame({0, 3, pair.referenceEpoch, pair.targetEpoch, pair.referenceBasisGeneration});
+			CHECK(calc.PushSample(
+			    {{pair.reference.qRotation, pair.reference.vecPosition}, {pair.target.qRotation, pair.target.vecPosition}, time},
+			    pair.referenceTime, pair.targetTime));
+		};
+		for (int i = 0; i < 120; ++i) {
+			hmd.admission = i % 6 == 5 ? protocol::PoseAdmission::Unavailable : protocol::PoseAdmission::Ready;
+			tick(i);
+		}
+		CHECK(calc.SampleCount() == 100);
+		CHECK(calc.SampleCount() >= spacecal::HeadLockSampleGate(
+		                                80, true, headLock ? spacecal::CalibrationMode::HeadLock : spacecal::CalibrationMode::Continuous));
+		bool lerp = false;
+		CHECK(calc.ComputeIncremental(lerp, 1.0, 0.025, false));
+		CHECK((calc.Transformation().translation() - Eigen::Vector3d(0.1, 0.0, 0.0)).norm() < 0.001);
+
+		hmd.admission = protocol::PoseAdmission::Ready;
+		++hmd.referenceEpoch;
+		tick(120);
+		tick(121);
+		CHECK(calc.SampleCount() == 1);
+		tick(122);
+		CHECK(calc.SampleCount() == 2);
+		++hmd.referenceBasisGeneration;
+		tick(123);
+		tick(124);
+		CHECK(calc.SampleCount() == 1);
+		calc.ResetReferenceFrame();
+		CHECK(calc.SampleCount() == 0);
 	}
 
 	void TestCalibrationAfterRebase(bool incremental)
@@ -575,7 +659,11 @@ int main()
 	Metrics::enableLogs = false;
 	TestExcursionAdmission();
 	TestDropoutAndFreshness();
+	TestMissingDriverBasisExpires();
 	TestAsynchronousOverlayBatch();
+	TestReferenceFrameRetainsSamplesAcrossRepeatedBlips(ContinuousEngine::Legacy, false);
+	TestReferenceFrameRetainsSamplesAcrossRepeatedBlips(ContinuousEngine::Filter, false);
+	TestReferenceFrameRetainsSamplesAcrossRepeatedBlips(ContinuousEngine::Filter, true);
 	TestCalibrationAfterRebase(false);
 	TestCalibrationAfterRebase(true);
 	TestPostRebaseCorrectionAtEye();

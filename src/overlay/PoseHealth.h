@@ -1,12 +1,10 @@
 #pragma once
 
-#ifndef _OPENVR_API
-#include <openvr_driver.h>
-#endif
+#include "HeadLockFilter.h"
+#include "Protocol.h"
 
 #include <cmath>
 #include <cstdint>
-#include "HeadLockFilter.h"
 
 namespace spacecal {
 
@@ -74,23 +72,33 @@ namespace spacecal {
 	{
 		vr::DriverPose_t reference, target;
 		double referenceTime = 0.0, targetTime = 0.0;
+		uint32_t referenceBasisGeneration = 0, referenceEpoch = 0, targetEpoch = 0;
 	};
 
 	class PoseCallbacks
 	{
 	public:
-		void Push(double time, const vr::DriverPose_t& pose, uint32_t referenceBasisGeneration)
+		void Push(double callbackTime, const protocol::DriverPoseShmem::AugmentedPose& sample)
 		{
-			const bool usable = pose.deviceIsConnected && ClassifySamplePose(pose) == SampleVerdict::Use;
+			const double time = DevicePoseTime(callbackTime, sample.pose);
+			const bool usable = sample.admission == protocol::PoseAdmission::Ready && std::fabs(time - callbackTime) <= kStalePoseSec &&
+			                    sample.pose.deviceIsConnected && ClassifySamplePose(sample.pose) == SampleVerdict::Use;
 			if (!usable || (std::isfinite(latestTime_) && time - latestTime_ > kStalePoseSec) ||
-			    referenceBasisGeneration != basisGeneration_) {
+			    sample.referenceBasisGeneration != basisGeneration_ || sample.referenceEpoch != referenceEpoch_) {
 				gap_ = true;
 				history_.Clear();
+				latestTime_ = -INFINITY;
 			}
-			basisGeneration_ = referenceBasisGeneration;
-			if (time > latestTime_) latestTime_ = time;
-			if (usable) history_.Push(time, pose);
+			basisGeneration_ = sample.referenceBasisGeneration;
+			referenceEpoch_ = sample.referenceEpoch;
+			admission_ = sample.admission;
+			if (usable) {
+				if (time > latestTime_) latestTime_ = time;
+				history_.Push(time, sample.pose);
+			}
 		}
+
+		bool RecoveringOrigin() const { return admission_ == protocol::PoseAdmission::RecoveringOrigin; }
 
 		PairAvailability Match(PoseCallbacks& target, double now, MatchedPoses& pair)
 		{
@@ -106,14 +114,16 @@ namespace spacecal {
 			if (!reference || !FreshPosePair(now, reference->time, tracking->time)) return PairAvailability::Waiting;
 			consumedTime_ = reference->time;
 			target.consumedTime_ = tracking->time;
-			pair = {reference->pose, tracking->pose, reference->time, tracking->time};
+			pair = {reference->pose,  tracking->pose,  reference->time,       tracking->time,
+			        basisGeneration_, referenceEpoch_, target.referenceEpoch_};
 			return PairAvailability::Fresh;
 		}
 
 	private:
 		headlock::PoseHistory<vr::DriverPose_t> history_;
 		double latestTime_ = -INFINITY, consumedTime_ = -INFINITY;
-		uint32_t basisGeneration_ = 0;
+		uint32_t basisGeneration_ = 0, referenceEpoch_ = 0;
+		protocol::PoseAdmission admission_ = protocol::PoseAdmission::Unavailable;
 		bool gap_ = false;
 	};
 

@@ -224,14 +224,16 @@ namespace {
 		lock.setHeadLock = protocol::DefaultHeadLockConfig();
 		lock.setHeadLock.enable = 1;
 		lock.setHeadLock.trackerId = 1;
-		CHECK(Send(lock).type == protocol::ResponseSuccess);
+		auto owner = ConnectPipe();
+		CHECK(Send(owner.get(), lock).type == protocol::ResponseSuccess);
 		auto* host = &firstHost;
 		for (int i = 0; i < 24; ++i) {
 			FeedPose(host, i < 5 ? 0.0 : 1.0, true);
 			Sleep(25);
 		}
 		lock.setHeadLock = protocol::DefaultHeadLockConfig();
-		CHECK(Send(lock).type == protocol::ResponseSuccess);
+		CHECK(Send(owner.get(), lock).type == protocol::ResponseSuccess);
+		owner.reset();
 		for (int i = 0; i < 6; ++i) {
 			FeedPose(host, 1.0, true);
 			Sleep(25);

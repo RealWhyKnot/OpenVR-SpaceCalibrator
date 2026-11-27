@@ -85,7 +85,7 @@ void DrawAutoDetectCard()
 	ImGui::EndGroupPanel();
 }
 
-static void DeviceStatusCell(bool found, bool tracking)
+static void DeviceStatusCell(bool found, bool tracking, bool recoveringOrigin = false)
 {
 	const char* status = "OK";
 	ui::NoteTone tone = ui::NoteTone::Ok;
@@ -95,6 +95,10 @@ static void DeviceStatusCell(bool found, bool tracking)
 	}
 	else if (!tracking) {
 		status = "Not tracking";
+		tone = ui::NoteTone::Pending;
+	}
+	else if (recoveringOrigin) {
+		status = "Recovering";
 		tone = ui::NoteTone::Pending;
 	}
 	ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, ImGui::GetColorU32(ui::NoteTint(tone)));
@@ -138,14 +142,15 @@ static const std::vector<std::string>& HeadLockStatusCases()
 			for (const double stageSeconds : {0.0, spacecal::kHeadLockSlowLearnSeconds + 1.0}) {
 				for (const double relockWait : {0.0, spacecal::HeadLockController::kRelockMaxSeconds}) {
 					for (const bool driverValid : {false, true}) {
-						for (const uint8_t holdReason : {protocol::HeadLockReasonNone, protocol::HeadLockReasonTrackerLost}) {
+						for (uint8_t holdReason = protocol::HeadLockReasonNone; holdReason <= protocol::HeadLockReasonPairSkew;
+						     ++holdReason) {
 							spacecal::HeadLockReport report;
 							report.stage = stage;
 							report.stageSeconds = stageSeconds;
 							report.relockWaitSeconds = relockWait;
 							report.driverStatusValid = driverValid;
 							report.driverState =
-							    holdReason == protocol::HeadLockReasonNone ? protocol::HeadLockOff : protocol::HeadLockHolding;
+							    holdReason == protocol::HeadLockReasonNone ? protocol::HeadLockLocked : protocol::HeadLockHolding;
 							report.holdReason = holdReason;
 							std::string text = spacecal::HeadLockStatusFor(report, true).text;
 							if (!text.empty() && std::find(texts.begin(), texts.end(), text) == texts.end())
@@ -187,7 +192,7 @@ void CCal_BasicInfo()
 		snprintf(device, sizeof device, "%s / %s / %s", refTrackingSystem, CalCtx.referenceStandby.model.c_str(),
 		         CalCtx.referenceStandby.serial.c_str());
 		ui::TextFit(device, ImGui::GetContentRegionAvail().x);
-		DeviceStatusCell(CalCtx.referenceID >= 0, CalCtx.ReferencePoseIsValidSimple());
+		DeviceStatusCell(CalCtx.referenceID >= 0, CalCtx.ReferencePoseIsValidSimple(), ReferenceOriginRecovering());
 		ImGui::EndGroup();
 
 		ImGui::TableSetColumnIndex(1);

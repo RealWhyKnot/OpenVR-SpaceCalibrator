@@ -457,6 +457,7 @@ bool ServerTrackedDeviceProvider::HandleSetHeadLock(const protocol::HeadLockConf
 	const bool wasEnabled = ipcHeadLock.config.enable != 0;
 	ipcHeadLock.config = accepted;
 	++ipcHeadLock.generation;
+	ipcHeadLock.requestedAt = QpcSeconds(HeadLockNow());
 	headLockTracker.store(accepted.enable ? accepted.trackerId : UINT32_MAX, std::memory_order_relaxed);
 	headLockCfgLock.Write(ipcHeadLock);
 	if (accepted.enable && !wasEnabled) {
@@ -468,10 +469,10 @@ bool ServerTrackedDeviceProvider::HandleSetHeadLock(const protocol::HeadLockConf
 	return true;
 }
 
-void ServerTrackedDeviceProvider::HandleGetHeadLockStatus(protocol::HeadLockStatus& status)
+bool ServerTrackedDeviceProvider::HandleGetHeadLockStatus(protocol::HeadLockStatus& status)
 {
 	memset(&status, 0, sizeof status);
-	spacecal::ReadSeqlockConsistent(headLockStatusLock, status);
+	return spacecal::ReadSeqlockConsistent(headLockStatusLock, status);
 }
 
 void ServerTrackedDeviceProvider::PublishHeadLockStatus(const protocol::HeadLockStatus& status, int64_t now, bool force)
@@ -524,7 +525,7 @@ void ServerTrackedDeviceProvider::ApplyHeadLockConfig(const HeadLockDesired& des
 
 	if (!c.enable) {
 		if (rt.phase == HeadLockPhase::On) {
-			rt.filter.BeginExit();
+			rt.filter.BeginExit(desired.requestedAt);
 			rt.phase = rt.filter.ExitDone() ? HeadLockPhase::Off : HeadLockPhase::Exiting;
 			rt.locked = false;
 		}
@@ -554,11 +555,6 @@ void ServerTrackedDeviceProvider::ApplyHeadLockConfig(const HeadLockDesired& des
 		rt.locked = false;
 		rt.snapshotSeen = UINT32_MAX;
 	}
-	else if (rt.phase == HeadLockPhase::Exiting) {
-		rt.filter.CancelExit();
-		rt.locked = false;
-		rt.snapshotSeen = UINT32_MAX;
-	}
 	else if (retarget) {
 		rt.filter.RestartTracking();
 		rt.snapshotSeen = UINT32_MAX;
@@ -566,11 +562,16 @@ void ServerTrackedDeviceProvider::ApplyHeadLockConfig(const HeadLockDesired& des
 	rt.phase = HeadLockPhase::On;
 }
 
-bool ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose_t& pose, int64_t now)
+protocol::PoseAdmission ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose_t& pose, int64_t now)
 {
 	namespace hl = spacecal::headlock;
 	HeadLockRuntime& rt = headLock;
-	if (headLockCfgLock.ReadIfChanged(rt.desired, rt.desiredSeen)) ApplyHeadLockConfig(rt.desired);
+	headLockCfgLock.ReadIfChanged(rt.desired, rt.desiredSeen);
+	if (rt.desired.generation != rt.appliedGeneration && !(rt.phase == HeadLockPhase::Exiting && rt.desired.config.enable))
+		ApplyHeadLockConfig(rt.desired);
+	const double seconds = QpcSeconds(now);
+	rt.filter.AdvanceTime(seconds);
+	if (rt.phase == HeadLockPhase::Exiting && rt.filter.ExitDone()) rt.phase = HeadLockPhase::Off;
 
 	protocol::HeadLockStatus status{};
 	status.configGeneration = rt.appliedGeneration;
@@ -598,7 +599,7 @@ bool ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose_t& pose, int64_t n
 		if (!rt.filter.Identity() && pose.poseIsValid && PoseFinite(pose, false)) {
 			ApplyHeadLockWorld(pose, AsIso(rt.filter.Basis()) * toIsoWorldTransform(pose));
 		}
-		return true;
+		return protocol::PoseAdmission::Ready;
 	}
 
 	const bool exiting = rt.phase == HeadLockPhase::Exiting;
@@ -608,6 +609,7 @@ bool ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose_t& pose, int64_t n
 	double ageSeconds = 0.0;
 	hl::Input in;
 	in.ta = PoseSeconds(now, pose);
+	in.now = seconds;
 
 	if (!exiting) {
 		trackerSnapshots[rt.trackerId].ReadIfChanged(rt.snapshot, rt.snapshotSeen);
@@ -635,23 +637,19 @@ bool ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose_t& pose, int64_t n
 	}
 
 	const bool hmdOk = pose.poseIsValid && pose.deviceIsConnected && pose.result == vr::TrackingResult_Running_OK &&
-	                   PoseFinite(pose, false) && std::fabs(QpcSeconds(now) - in.ta) <= hl::kPairAgeSeconds;
+	                   PoseFinite(pose, false) && std::fabs(seconds - in.ta) <= hl::kPairAgeSeconds;
 	hl::StepResult step;
 	hl::Vec3 configuredOffset;
 	if (hmdOk) {
 		in.hmd = HeadLockPose(toIsoPose(pose));
-		const hl::Pose origin = HeadLockPose(toIsoWorldTransform(pose));
-		if (rt.haveRawOrigin && (hl::Distance(origin, rt.rawOrigin) > 0.050 || hl::Turn(origin, rt.rawOrigin) > 5 * hl::kDeg))
-			rt.originHintUntil = in.ta + 0.250;
-		rt.rawOrigin = origin;
-		rt.haveRawOrigin = true;
+		in.rawOrigin = HeadLockPose(toIsoWorldTransform(pose));
 		const int64_t event = headLockOriginEvent.load(std::memory_order_relaxed);
-		in.originEvent = in.ta < rt.originHintUntil || (event != 0 && QpcSeconds(now - event) < 0.250);
+		in.originEvent = event != 0 && QpcSeconds(now - event) < hl::kOriginHintSeconds;
 		if (in.trackerOk) {
 			const Eigen::Vector3d shift =
 			    toIsoWorldTransform(pose).rotation._transformVector(Eigen::Vector3d(rt.offset.x, rt.offset.y, rt.offset.z));
 			configuredOffset = hl::detail::Rotate(rt.filter.Basis().q, {shift.x(), shift.y(), shift.z()});
-			in.tracker.p = hl::detail::Sub(in.tracker.p, configuredOffset);
+			in.trackerOffset = configuredOffset;
 		}
 		step = rt.filter.Step(in);
 		if (rt.filter.Pending() || rt.filter.Bridging() || step.hold == hl::Hold::OriginRecovery || step.hold == hl::Hold::OriginPending) {
@@ -677,17 +675,19 @@ bool ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose_t& pose, int64_t n
 	else if (exiting) {
 		state = protocol::HeadLockExiting;
 	}
-	else if (!hmdOk) {
+	else if (!hmdOk || step.hold == hl::Hold::BadClock || step.hold == hl::Hold::BadHmd) {
 		state = protocol::HeadLockHolding;
 		reason = protocol::HeadLockReasonHmdInvalid;
 	}
 	else if (rt.filter.Pending() || rt.filter.Quarantined() || rt.filter.Bridging() || step.hold == hl::Hold::OriginRecovery ||
 	         step.hold == hl::Hold::OriginPending) {
 		state = protocol::HeadLockHolding;
-		reason = step.hold == hl::Hold::TrackerQuarantine ? protocol::HeadLockReasonTrackerQuarantine
-		         : step.hold == hl::Hold::OriginPending   ? protocol::HeadLockReasonOriginPending
-		         : rt.filter.Quarantined()                ? protocol::HeadLockReasonTrackerQuarantine
-		                                                  : protocol::HeadLockReasonOriginRecovery;
+		if (rt.filter.Pending() || step.hold == hl::Hold::OriginPending)
+			reason = protocol::HeadLockReasonOriginPending;
+		else if (rt.filter.Bridging() || step.hold == hl::Hold::OriginRecovery)
+			reason = protocol::HeadLockReasonOriginRecovery;
+		else
+			reason = protocol::HeadLockReasonTrackerQuarantine;
 		rt.locked = false;
 	}
 	else if (!trackerOk || step.hold == hl::Hold::PairSkew) {
@@ -714,6 +714,10 @@ bool ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose_t& pose, int64_t n
 
 	const hl::Counters& counters = rt.filter.Stats();
 	status.state = state;
+	if (state == protocol::HeadLockExiting) {
+		const bool accepted = hmdOk && step.hold != hl::Hold::BadClock && step.hold != hl::Hold::BadHmd;
+		status.exitSample = rt.published.exitSample + (accepted ? 1u : 0u);
+	}
 	status.reason = reason;
 	status.holds = counters.holds;
 	status.flyawayRejects = counters.flyawayRejects;
@@ -730,7 +734,10 @@ bool ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose_t& pose, int64_t n
 	rt.lastState = state;
 	rt.lastReason = reason;
 	PublishHeadLockStatus(status, now, force);
-	return !rt.filter.Pending() && !rt.filter.Bridging() && step.hold != hl::Hold::OriginPending && step.hold != hl::Hold::OriginRecovery;
+	if (!hmdOk || step.hold == hl::Hold::BadClock || step.hold == hl::Hold::BadHmd) return protocol::PoseAdmission::Unavailable;
+	if (rt.filter.Pending() || rt.filter.Bridging() || step.hold == hl::Hold::OriginPending || step.hold == hl::Hold::OriginRecovery)
+		return protocol::PoseAdmission::RecoveringOrigin;
+	return protocol::PoseAdmission::Ready;
 }
 
 void ServerTrackedDeviceProvider::RunFrame()
@@ -741,6 +748,16 @@ void ServerTrackedDeviceProvider::RunFrame()
 	while (vr::VRDriverContext() && vr::VRServerDriverHost()->PollNextEvent(&event, sizeof event)) {
 		if (event.eventType == vr::VREvent_SeatedZeroPoseReset || event.eventType == vr::VREvent_ChaperoneUniverseHasChanged)
 			headLockOriginEvent.store(HeadLockNow(), std::memory_order_relaxed);
+	}
+	{
+		std::unique_lock lock(poseMutexes[0], std::try_to_lock);
+		if (lock.owns_lock()) {
+			const int64_t now = HeadLockNow();
+			if (QpcSeconds(now - headLock.lastHmdCallback) > kHeadLockStaleSeconds) {
+				vr::DriverPose_t missing{};
+				StepHeadLock(missing, now);
+			}
+		}
 	}
 	spacecal::stick_hook::Pump();
 }
@@ -922,11 +939,28 @@ bool ServerTrackedDeviceProvider::HandleDevicePoseUpdated(uint32_t openVRID, vr:
 	}
 
 	if (openVRID == 0) {
-		if (!tf.quash && !StepHeadLock(pose, headTime)) rawHead.poseIsValid = false;
+		headLock.lastHmdCallback = headTime;
+		vr::DriverPose_t missing{};
+		auto admission = StepHeadLock(tf.quash ? missing : pose, headTime);
+		if (!rawHead.poseIsValid || !rawHead.deviceIsConnected || rawHead.result != vr::TrackingResult_Running_OK || tf.quash ||
+		    !PoseFinite(rawHead, false) ||
+		    std::fabs(QpcSeconds(headTime) - PoseSeconds(headTime, rawHead)) > spacecal::headlock::kPairAgeSeconds)
+			admission = protocol::PoseAdmission::Unavailable;
+		if (admission == protocol::PoseAdmission::RecoveringOrigin) headLock.referenceRecovering = true;
+		if (admission == protocol::PoseAdmission::Ready) {
+			const auto origin = HeadLockPose(toIsoWorldTransform(rawHead));
+			if (headLock.referenceRecovering || (headLock.lastReferenceReady != 0 &&
+			                                     (QpcSeconds(headTime - headLock.lastReferenceReady) > spacecal::headlock::kGapSeconds ||
+			                                      OriginDiscontinuous(origin, headLock.referenceOrigin))))
+				++headLock.referenceEpoch;
+			headLock.referenceRecovering = false;
+			headLock.lastReferenceReady = headTime;
+			headLock.referenceOrigin = origin;
+		}
 		const uint32_t generation = headLock.filter.Rebases();
 		if (generation != 0 && rawHead.poseIsValid && PoseFinite(rawHead, false))
 			ApplyHeadLockWorld(rawHead, AsIso(headLock.filter.Basis()) * toIsoWorldTransform(rawHead));
-		shmem.SetPose(openVRID, rawHead, generation, headTime);
+		shmem.SetPose(openVRID, rawHead, generation, headTime, admission, headLock.referenceEpoch);
 	}
 
 	PublishSmoothingStats(openVRID, tf);

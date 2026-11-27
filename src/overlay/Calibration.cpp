@@ -29,7 +29,7 @@ static spacecal::HeadLockController headLock;
 static double headLockLastPoll = -1.0e9;
 static constexpr double kHeadLockPollSeconds = 0.25;
 static spacecal::PoseCallbacks poseCallbacks[vr::k_unMaxTrackedDeviceCount];
-static uint32_t driverBasisGeneration = 0;
+static bool originWaitLogged = false;
 static uint64_t appliedCalibrationGeneration = 0;
 static void PollHeadLockStatus(double time);
 static double lastFullProfileApply = -1.0e9;
@@ -82,6 +82,8 @@ namespace {
 	{
 		vr::DriverPose_t reference = ctx.devicePoses[ctx.referenceID];
 		vr::DriverPose_t target = ctx.devicePoses[ctx.targetID];
+		const bool recoveringOrigin = poseCallbacks[ctx.referenceID].RecoveringOrigin() || poseCallbacks[ctx.targetID].RecoveringOrigin();
+		if (!recoveringOrigin) originWaitLogged = false;
 
 		static spacecal::SampleVerdict lastReferenceVerdict = spacecal::SampleVerdict::Use;
 		static spacecal::SampleVerdict lastTargetVerdict = spacecal::SampleVerdict::Use;
@@ -112,11 +114,21 @@ namespace {
 		}
 		if (referenceVerdict != spacecal::SampleVerdict::Use || targetVerdict != spacecal::SampleVerdict::Use) return false;
 
+		if (recoveringOrigin) {
+			if (!originWaitLogged) {
+				CalCtx.Log("Waiting for the headset origin to settle.\n");
+				originWaitLogged = true;
+			}
+			return false;
+		}
+
 		LARGE_INTEGER now;
 		QueryPerformanceCounter(&now);
 		spacecal::MatchedPoses pair;
 		availability = poseCallbacks[ctx.referenceID].Match(poseCallbacks[ctx.targetID], PoseClockSeconds(now.QuadPart), pair);
 		if (availability != spacecal::PairAvailability::Fresh) return false;
+		calibration.SetReferenceFrame(
+		    {ctx.referenceID, ctx.targetID, pair.referenceEpoch, pair.targetEpoch, pair.referenceBasisGeneration});
 		reference = pair.reference;
 		target = pair.target;
 
@@ -175,7 +187,7 @@ namespace {
 static std::vector<KnownDevice> knownDevices;
 static bool knownDevicesLoaded = false;
 static double timeLastDeviceScan = 0.0;
-static double lastPoseReadTime[vr::k_unMaxTrackedDeviceCount] = {};
+static double lastPoseCallbackTime[vr::k_unMaxTrackedDeviceCount] = {};
 static bool standbyWasActive = false;
 static double lastStandbyAssign = 0.0;
 
@@ -199,7 +211,7 @@ static void RefreshPoseHealth(CalibrationContext& ctx, double time)
 		vr::DriverPose_t& pose = ctx.devicePoses[id];
 		const vr::TrackedDevicePose_t& runtime = runtimePoses[id];
 		spacecal::ApplyRuntimePoseState(pose, runtime.bDeviceIsConnected, runtime.bPoseIsValid, runtime.eTrackingResult);
-		spacecal::MarkPoseIfStale(pose, lastPoseReadTime[id], time);
+		spacecal::MarkPoseIfStale(pose, lastPoseCallbackTime[id], time);
 	}
 }
 
@@ -269,11 +281,14 @@ void DisconnectDriver()
 	Driver.Disconnect();
 	shmem.Close();
 	driverState.Clear();
-	headLock.ClearDriverStatus();
-	for (auto& callback : poseCallbacks)
-		callback = {};
-	driverBasisGeneration = 0;
-	calibration.SetReferenceBasis({});
+	headLock.DriverDisconnected(glfwGetTime());
+	for (uint32_t id = 0; id < vr::k_unMaxTrackedDeviceCount; ++id) {
+		poseCallbacks[id] = {};
+		CalCtx.devicePoses[id] = {};
+		lastPoseCallbackTime[id] = 0.0;
+	}
+	originWaitLogged = false;
+	calibration.ResetReferenceFrame();
 	headLockLastPoll = -1.0e9;
 }
 
@@ -577,6 +592,12 @@ spacecal::HeadLockReport GetHeadLockReport()
 	return headLock.Report(glfwGetTime());
 }
 
+bool ReferenceOriginRecovering()
+{
+	const int id = CalCtx.referenceID;
+	return id >= 0 && id < (int)vr::k_unMaxTrackedDeviceCount && poseCallbacks[id].RecoveringOrigin();
+}
+
 void CalibrationTick(double time)
 {
 	if (!vr::VRSystem() || VRSess.state != VRConnectionState::Connected || !shmem) return;
@@ -601,16 +622,14 @@ void CalibrationTick(double time)
 		if (augmented_pose.deviceId >= 0 && augmented_pose.deviceId < vr::k_unMaxTrackedDeviceCount) {
 			ctx.devicePoses[augmented_pose.deviceId] = augmented_pose.pose;
 			const double callbackTime = PoseClockSeconds(augmented_pose.sample_time.QuadPart);
-			poseCallbacks[augmented_pose.deviceId].Push(spacecal::DevicePoseTime(callbackTime, augmented_pose.pose), augmented_pose.pose,
-			                                            augmented_pose.referenceBasisGeneration);
-			if (augmented_pose.deviceId == ctx.referenceID && augmented_pose.referenceBasisGeneration != driverBasisGeneration) {
-				driverBasisGeneration = augmented_pose.referenceBasisGeneration;
-				calibration.SetReferenceBasis({}, driverBasisGeneration != 0);
-			}
-			lastPoseReadTime[augmented_pose.deviceId] = time;
+			poseCallbacks[augmented_pose.deviceId].Push(callbackTime, augmented_pose);
+			lastPoseCallbackTime[augmented_pose.deviceId] = callbackTime;
 		}
 	});
-	RefreshPoseHealth(ctx, time);
+	LARGE_INTEGER now;
+	QueryPerformanceCounter(&now);
+	RefreshPoseHealth(ctx, PoseClockSeconds(now.QuadPart));
+	calibration.AdvancePairTime(time);
 
 	PollHeadLockStatus(time);
 
@@ -637,6 +656,7 @@ void CalibrationTick(double time)
 		else {
 			ctx.wantedUpdateInterval = 0.5;
 			ctx.Log("Waiting for devices...\n");
+			HeadLockStep(ctx, time, false);
 			return;
 		}
 	}
@@ -648,6 +668,7 @@ void CalibrationTick(double time)
 	}
 
 	if (ctx.state == CalibrationState::Editing) {
+		HeadLockStep(ctx, time, false);
 		ctx.wantedUpdateInterval = 0.1;
 
 		if ((time - ctx.timeLastScan) >= 0.1) {
@@ -714,11 +735,13 @@ void CalibrationTick(double time)
 			ctx.wantedUpdateInterval = 0.0;
 
 			CalCtx.Log("Starting calibration...\n");
+			HeadLockStep(ctx, time, false);
 			return;
 		}
 	}
 
 	if (!ok) {
+		HeadLockStep(ctx, time, false);
 		if (ctx.state != CalibrationState::Continuous) {
 			ctx.state = CalibrationState::None;
 			ctx.failureReason = reason;
