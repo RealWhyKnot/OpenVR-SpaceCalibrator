@@ -1,7 +1,9 @@
-#include "Logging.h"
+#include "InterfaceHookInjector.h"
+#include "DriverInputVTable.h"
+#include "ForwardingScope.h"
 #include "Hooking.h"
 #include "HookGate.h"
-#include "InterfaceHookInjector.h"
+#include "Logging.h"
 #include "PoseHookGuard.h"
 #include "ServerTrackedDeviceProvider.h"
 #include "SkeletalHook.h"
@@ -9,135 +11,135 @@
 
 #include <atomic>
 #include <cstring>
-#include <mutex>
 
-static ServerTrackedDeviceProvider* Driver = nullptr;
+namespace {
 
-static Hook<void* (*)(vr::IVRDriverContext*, const char*, vr::EVRInitError*)>
-    GetGenericInterfaceHook("IVRDriverContext::GetGenericInterface");
+	namespace hook_gate = spacecal::hook_gate;
+	namespace method_hooks = spacecal::method_hooks;
 
-using TrackedDevicePoseUpdatedFn = void (*)(vr::IVRServerDriverHost*, uint32_t, const vr::DriverPose_t*, uint32_t);
+	using GetGenericInterfaceFn = void* (*)(vr::IVRDriverContext*, const char*, vr::EVRInitError*);
+	using TrackedDevicePoseUpdatedFn = void (*)(vr::IVRServerDriverHost*, uint32_t, const vr::DriverPose_t*, uint32_t);
 
-static Hook<TrackedDevicePoseUpdatedFn> TrackedDevicePoseUpdatedHook005("IVRServerDriverHost005::TrackedDevicePoseUpdated");
+	ServerTrackedDeviceProvider* driver = nullptr;
 
-static Hook<TrackedDevicePoseUpdatedFn> TrackedDevicePoseUpdatedHook006("IVRServerDriverHost006::TrackedDevicePoseUpdated");
-
-static void HandleTrackedDevicePoseUpdated(Hook<TrackedDevicePoseUpdatedFn>& hook, vr::IVRServerDriverHost* _this, uint32_t unWhichDevice,
-                                           const vr::DriverPose_t* newPose, uint32_t unPoseStructSize)
-{
-	spacecal::hook_gate::Scope gate;
-	const spacecal::PoseHookAction action = spacecal::ClassifyPoseUpdate(newPose, unPoseStructSize);
-	if (!gate.Open() && action == spacecal::PoseHookAction::Process) {
-		hook.Original()(_this, unWhichDevice, newPose, unPoseStructSize);
-		return;
-	}
-	switch (action) {
-		case spacecal::PoseHookAction::Drop: return;
-		case spacecal::PoseHookAction::Forward: hook.Original()(_this, unWhichDevice, newPose, unPoseStructSize); return;
-		case spacecal::PoseHookAction::Process: {
-			vr::DriverPose_t pose = *newPose;
-			if (Driver->HandleDevicePoseUpdated(unWhichDevice, pose)) {
-				hook.Original()(_this, unWhichDevice, &pose, unPoseStructSize);
-			}
+	void DetourTrackedDevicePoseUpdated(hook_gate::Epoch epoch, TrackedDevicePoseUpdatedFn original, vr::IVRServerDriverHost* host,
+	                                    uint32_t device, const vr::DriverPose_t* newPose, uint32_t poseSize)
+	{
+		const auto action = spacecal::ClassifyPoseUpdate(newPose, poseSize);
+		if (action != spacecal::PoseHookAction::Process) {
+			if (action == spacecal::PoseHookAction::Forward || !hook_gate::IsOpen(epoch) || epoch != hook_gate::Current())
+				original(host, device, newPose, poseSize);
 			return;
 		}
-	}
-}
-
-static void DetourTrackedDevicePoseUpdated005(vr::IVRServerDriverHost* _this, uint32_t unWhichDevice, const vr::DriverPose_t* newPose,
-                                              uint32_t unPoseStructSize)
-{
-	HandleTrackedDevicePoseUpdated(TrackedDevicePoseUpdatedHook005, _this, unWhichDevice, newPose, unPoseStructSize);
-}
-
-static void DetourTrackedDevicePoseUpdated006(vr::IVRServerDriverHost* _this, uint32_t unWhichDevice, const vr::DriverPose_t* newPose,
-                                              uint32_t unPoseStructSize)
-{
-	HandleTrackedDevicePoseUpdated(TrackedDevicePoseUpdatedHook006, _this, unWhichDevice, newPose, unPoseStructSize);
-}
-
-static void InstallPoseHook(Hook<TrackedDevicePoseUpdatedFn>& hook, void* iface, void* detour)
-{
-	std::lock_guard<std::mutex> lock(spacecal::hook_gate::InstallMutex());
-	if (!spacecal::hook_gate::IsOpen() || IHook::Exists(hook.name)) return;
-	hook.CreateHookInObjectVTable(iface, 1, detour);
-	IHook::Register(&hook);
-}
-
-static void* DetourGetGenericInterface(vr::IVRDriverContext* _this, const char* pchInterfaceVersion, vr::EVRInitError* peError)
-{
-	spacecal::hook_gate::Scope gate;
-	TRACE("ServerTrackedDeviceProvider::DetourGetGenericInterface(%s)", pchInterfaceVersion);
-	auto originalInterface = GetGenericInterfaceHook.Original()(_this, pchInterfaceVersion, peError);
-
-	if (!gate.Open() || !originalInterface || !pchInterfaceVersion) {
-		return originalInterface;
+		static thread_local spacecal::ForwardingScope<uint32_t>* poseUpdate = nullptr;
+		const spacecal::ForwardingScope forwarding(poseUpdate, device);
+		const vr::DriverPose_t* output = newPose;
+		vr::DriverPose_t transformed;
+		if (!forwarding.IsNested()) {
+			const hook_gate::Scope access(epoch);
+			if (access.Open()) {
+				transformed = *newPose;
+				if (!driver->HandleDevicePoseUpdated(device, transformed)) return;
+				output = &transformed;
+			}
+		}
+		original(host, device, output, poseSize);
 	}
 
+	bool InstallPoseHook(void* iface, size_t slots)
+	{
+		return method_hooks::Install(iface, slots, {method_hooks::Method<1, &DetourTrackedDevicePoseUpdated>});
+	}
+
+	struct InterfaceHooks
+	{
+		size_t hostSlots = 0;
+		spacecal::DriverInputInterface input{};
+	};
+
+	InterfaceHooks HooksFor(const char* version)
+	{
+		if (std::strcmp(version, "IVRServerDriverHost_005") == 0) return {8};
+		if (std::strcmp(version, "IVRServerDriverHost_006") == 0) return {12};
+		return {0, spacecal::DriverInputInterfaceFor(version)};
+	}
+
+	bool InstallReturnedInterface(void* iface, InterfaceHooks hooks)
+	{
+		if (hooks.hostSlots) return InstallPoseHook(iface, hooks.hostSlots);
+		return spacecal::skeletal_hook::TryInstallPublicHooks(iface, hooks.input) &&
+		       spacecal::stick_hook::TryInstallPublicHooks(iface, hooks.input.requiredSlots);
+	}
+
+	void* DetourGetGenericInterface(hook_gate::Epoch epoch, GetGenericInterfaceFn original, vr::IVRDriverContext* context,
+	                                const char* version, vr::EVRInitError* error)
+	{
+		void* iface = original(context, version, error);
+		if (!version || !iface || iface == context || !hook_gate::IsOpen(epoch) || epoch != hook_gate::Current()) return iface;
+		const auto hooks = HooksFor(version);
+		if (!hooks.hostSlots && !hooks.input.requiredSlots) return iface;
+		const hook_gate::Scope access(epoch);
+		if (!access.Open()) return iface;
+
+		try {
+			if (InstallReturnedInterface(iface, hooks)) return iface;
+		}
+		catch (...) {
+			if (epoch != hook_gate::Current()) return iface;
+		}
+		static std::atomic<bool> logged{false};
+		if (epoch == hook_gate::Current() && !logged.exchange(true)) {
+			LOG("Could not hook %s returned by GetGenericInterface", version);
+		}
+		return iface;
+	}
+
+}
+
+bool InstallHooks(vr::IVRDriverContext* context)
+{
 	try {
-		if (std::strstr(pchInterfaceVersion, "IVRDriverInput_") != nullptr && std::strstr(pchInterfaceVersion, "Internal") == nullptr) {
-			spacecal::skeletal_hook::TryInstallPublicHooks(originalInterface);
-			spacecal::stick_hook::TryInstallPublicHooks(originalInterface);
+		auto* host = vr::VRServerDriverHost();
+		if (!host || static_cast<void*>(host) == context || !InstallPoseHook(host, 12)) {
+			LOG("%s", "Could not hook the primary IVRServerDriverHost_006");
+			return false;
 		}
-
-		if (std::strcmp(pchInterfaceVersion, "IVRServerDriverHost_005") == 0) {
-			InstallPoseHook(TrackedDevicePoseUpdatedHook005, originalInterface, &DetourTrackedDevicePoseUpdated005);
+		for (const char* version : {"IVRServerDriverHost_005", "IVRDriverInput_004", vr::IVRDriverInput_Version, "IVRDriverInput_002"}) {
+			vr::EVRInitError error = vr::VRInitError_None;
+			void* iface = context->GetGenericInterface(version, &error);
+			if (error == vr::VRInitError_None && iface && iface != context && !InstallReturnedInterface(iface, HooksFor(version))) {
+				LOG("Could not hook %s during driver startup", version);
+				return false;
+			}
 		}
-		else if (std::strcmp(pchInterfaceVersion, "IVRServerDriverHost_006") == 0) {
-			InstallPoseHook(TrackedDevicePoseUpdatedHook006, originalInterface, &DetourTrackedDevicePoseUpdated006);
+		if (!method_hooks::Install(context, 2, {method_hooks::Method<0, &DetourGetGenericInterface>})) {
+			LOG("%s", "Could not hook IVRDriverContext::GetGenericInterface");
+			return false;
 		}
+		return true;
 	}
 	catch (...) {
+		LOG("%s", "Interface hook installation failed during driver startup");
+		return false;
+	}
+}
+
+void OpenHooks(ServerTrackedDeviceProvider* provider)
+{
+	driver = provider;
+	hook_gate::Reopen();
+}
+
+bool CloseAndDrainHooks()
+{
+	hook_gate::Close();
+	if (!hook_gate::Drain(1000)) {
 		static std::atomic<bool> logged{false};
 		if (!logged.exchange(true)) {
-			LOG("%s", "GetGenericInterface detour threw while installing hooks; continuing without them");
-		}
-	}
-
-	return originalInterface;
-}
-
-void InjectHooks(ServerTrackedDeviceProvider* driver, vr::IVRDriverContext* pDriverContext)
-{
-	Driver = driver;
-	try {
-		std::lock_guard<std::mutex> lock(spacecal::hook_gate::InstallMutex());
-		spacecal::hook_gate::Reopen();
-
-		auto err = MH_Initialize();
-		if (err == MH_OK) {
-			GetGenericInterfaceHook.CreateHookInObjectVTable(pDriverContext, 0, &DetourGetGenericInterface);
-			IHook::Register(&GetGenericInterfaceHook);
-		}
-		else {
-			LOG("MH_Initialize error: %s", MH_StatusToString(err));
-		}
-	}
-	catch (...) {
-		LOG("%s", "InjectHooks threw; running without hooks");
-	}
-}
-
-void DisableHooks()
-{
-	std::lock_guard<std::mutex> lock(spacecal::hook_gate::InstallMutex());
-	spacecal::hook_gate::Close();
-	if (!IHook::DisableAll()) {
-		LOG("%s", "hook teardown: MinHook could not disable every hook");
-	}
-}
-
-bool RemoveHooks()
-{
-	if (!spacecal::hook_gate::Drain(1000)) {
-		static std::atomic<bool> logged{false};
-		if (!logged.exchange(true)) {
-			LOG("%s", "hook teardown: a detour was still running after 1 s; leaving hooks, finger state and pose memory in place");
+			LOG("%s", "Hook teardown timed out waiting for session work. Retaining driver state.");
 		}
 		return false;
 	}
-	std::lock_guard<std::mutex> lock(spacecal::hook_gate::InstallMutex());
-	IHook::DestroyAll();
-	MH_Uninitialize();
+	driver = nullptr;
 	return true;
 }

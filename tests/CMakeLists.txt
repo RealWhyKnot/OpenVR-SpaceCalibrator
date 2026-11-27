@@ -43,7 +43,7 @@ set_target_properties(dashboard_pointer_tests PROPERTIES CXX_STANDARD 20 CXX_STA
 add_test(NAME dashboard_pointer COMMAND dashboard_pointer_tests)
 
 add_executable(posehealth_tests posehealth_tests.cpp)
-target_include_directories(posehealth_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/overlay ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
+target_include_directories(posehealth_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/src/overlay ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
 set_target_properties(posehealth_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
 add_test(NAME posehealth COMMAND posehealth_tests)
 
@@ -221,14 +221,19 @@ set(CALIBRATION_REPLAY_SOURCES
 	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationMetrics.cpp
 	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationRecording.cpp)
 
-foreach(replay_target calibration_replay_tests calibration_replay_tool)
-	add_executable(${replay_target} ${replay_target}.cpp ${CALIBRATION_REPLAY_SOURCES})
-	target_include_directories(${replay_target} PRIVATE ${CMAKE_SOURCE_DIR}/src/overlay ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/src/driver ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
-	target_link_libraries(${replay_target} PRIVATE shell32 ole32)
-	target_compile_definitions(${replay_target} PRIVATE NOMINMAX UNICODE _CRT_SECURE_NO_WARNINGS)
+add_library(calibration_replay_support STATIC ${CALIBRATION_REPLAY_SOURCES})
+target_include_directories(calibration_replay_support PUBLIC ${CMAKE_SOURCE_DIR}/src/overlay ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/src/driver ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
+target_link_libraries(calibration_replay_support PUBLIC shell32 ole32)
+target_compile_definitions(calibration_replay_support PUBLIC NOMINMAX UNICODE _CRT_SECURE_NO_WARNINGS)
+set_target_properties(calibration_replay_support PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
+
+foreach(replay_target calibration_replay_tests calibration_replay_tool headlock_guard_tests)
+	add_executable(${replay_target} ${replay_target}.cpp)
+	target_link_libraries(${replay_target} PRIVATE calibration_replay_support)
 	set_target_properties(${replay_target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
 endforeach()
 add_test(NAME calibration_replay COMMAND calibration_replay_tests)
+add_test(NAME headlock_guard COMMAND headlock_guard_tests)
 
 add_executable(perf_overlay_config_tests perf_overlay_config_tests.cpp)
 target_include_directories(perf_overlay_config_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/overlay ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/lib/openvr/headers ${CMAKE_SOURCE_DIR}/lib/minhook/include)
@@ -273,11 +278,20 @@ set_target_properties(keyboard_text_tests PROPERTIES CXX_STANDARD 20 CXX_STANDAR
 add_test(NAME keyboard_text COMMAND keyboard_text_tests)
 
 add_executable(driver_unload_tests driver_unload_tests.cpp)
-target_include_directories(driver_unload_tests PRIVATE ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
+target_include_directories(driver_unload_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
 target_compile_definitions(driver_unload_tests PRIVATE NOMINMAX UNICODE)
 set_target_properties(driver_unload_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
 add_dependencies(driver_unload_tests SpaceCalibratorDriver)
 add_test(NAME driver_unload COMMAND driver_unload_tests $<TARGET_FILE:SpaceCalibratorDriver> WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
+add_executable(driver_compat_tests driver_compat_tests.cpp)
+target_include_directories(driver_compat_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
+target_compile_definitions(driver_compat_tests PRIVATE NOMINMAX UNICODE)
+set_target_properties(driver_compat_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
+add_dependencies(driver_compat_tests SpaceCalibratorDriver)
+add_test(NAME driver_compat COMMAND driver_compat_tests $<TARGET_FILE:SpaceCalibratorDriver> WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+set_tests_properties(driver_compat driver_unload PROPERTIES RUN_SERIAL TRUE)
+set_tests_properties(driver_compat PROPERTIES TIMEOUT 20)
 
 foreach(build_id_target perf_driver_tests driver_race_tests blend_tests smoothing_pose_tests headlock_driver_tests perf_overlay_ui_tests)
 	add_dependencies(${build_id_target} spacecal_build_id)

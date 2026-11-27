@@ -215,8 +215,15 @@ namespace {
 
 	struct RawShmem
 	{
+		struct Slot
+		{
+			uint64_t sequence;
+			protocol::DriverPoseShmem::AugmentedPose sample;
+		};
+
 		uint64_t index;
-		protocol::DriverPoseShmem::AugmentedPose poses[64 * 1024];
+		uint64_t sessionStart;
+		Slot poses[64 * 1024];
 	};
 
 	void TestConcurrentWritersLoseNothing()
@@ -247,9 +254,11 @@ namespace {
 		const uint64_t written = raw->index;
 		size_t torn = 0;
 		const size_t slots = written < 64 * 1024 ? (size_t)written : 64 * 1024;
-		for (size_t i = 1; i <= slots; ++i) {
-			const auto& slot = raw->poses[i % (64 * 1024)];
-			if ((slot.deviceId != 1 && slot.deviceId != 2) || !PoseIsWholly(slot.pose, slot.deviceId)) ++torn;
+		for (uint64_t sequence = written - slots + 1; sequence <= written; ++sequence) {
+			const auto& slot = raw->poses[(sequence - 1) % (64 * 1024)];
+			const auto& sample = slot.sample;
+			if (slot.sequence != sequence || (sample.deviceId != 1 && sample.deviceId != 2) || !PoseIsWholly(sample.pose, sample.deviceId))
+				++torn;
 		}
 		std::printf("  2 threads x %d SetPose calls: index advanced %llu, %llu updates lost, %zu torn slots in the ring\n", perThread,
 		            (unsigned long long)written, (unsigned long long)(2ull * perThread - written), torn);

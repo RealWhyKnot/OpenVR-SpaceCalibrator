@@ -2,6 +2,7 @@
 #include "driver_test_support.h"
 
 #include "Hooking.h"
+#include "HookGate.h"
 #include "Logging.h"
 #include "Protocol.h"
 #include "ServerTrackedDeviceProvider.h"
@@ -9,11 +10,17 @@
 #include "SkeletalSmoothingMath.h"
 #include "StickHook.h"
 
+#include <array>
 #include <atomic>
+#include <barrier>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <io.h>
+#include <semaphore>
 #include <string>
 #include <thread>
 #include <vector>
@@ -66,13 +73,26 @@ namespace {
 	constexpr vr::PropertyContainerHandle_t kLeftController = 11;
 	constexpr vr::PropertyContainerHandle_t kRightController = 12;
 	constexpr uint32_t kDevices = 8;
+	constexpr auto kWithController = vr::VRSkeletalMotionRange_WithController;
+	constexpr auto kWithoutController = vr::VRSkeletalMotionRange_WithoutController;
+	using HandFrame = std::array<vr::VRBoneTransform_t, spacecal::skeletal::kFingerBoneCount>;
+	thread_local HandFrame* g_capturedSkeleton = nullptr;
+	thread_local const vr::VRBoneTransform_t* g_receivedSkeleton = nullptr;
+
+	struct SkeletonBlock
+	{
+		std::binary_semaphore entered{0};
+		std::binary_semaphore release{0};
+		bool timedOut = false;
+	};
+	thread_local SkeletonBlock* g_skeletonBlock = nullptr;
 
 	class FakeDriverInput : public vr::IVRDriverInput
 	{
 	public:
-		vr::VRInputComponentHandle_t nextHandle = 100;
+		std::atomic<vr::VRInputComponentHandle_t> nextHandle{100};
 		volatile float lastScalar = 0.0f;
-		volatile uint32_t skeletonUpdates = 0;
+		std::atomic<uint32_t> skeletonUpdates{0};
 		volatile uint32_t booleanUpdates = 0;
 
 		__declspec(noinline) vr::EVRInputError CreateBooleanComponent(vr::PropertyContainerHandle_t, const char*,
@@ -87,11 +107,11 @@ namespace {
 			return vr::VRInputError_None;
 		}
 		__declspec(noinline) vr::EVRInputError CreateScalarComponent(vr::PropertyContainerHandle_t, const char*,
-		                                                             vr::VRInputComponentHandle_t* pHandle, vr::EVRScalarType,
+		                                                             vr::VRInputComponentHandle_t* pHandle, vr::EVRScalarType type,
 		                                                             vr::EVRScalarUnits) override
 		{
-			*pHandle = nextHandle;
-			nextHandle = nextHandle + 1;
+			if (type != vr::VRScalarType_Absolute) return vr::VRInputError_InvalidParam;
+			*pHandle = nextHandle.fetch_add(1, std::memory_order_relaxed);
 			return vr::VRInputError_None;
 		}
 		__declspec(noinline) vr::EVRInputError UpdateScalarComponent(vr::VRInputComponentHandle_t, float value, double) override
@@ -109,14 +129,21 @@ namespace {
 		                                                               vr::EVRSkeletalTrackingLevel, const vr::VRBoneTransform_t*, uint32_t,
 		                                                               vr::VRInputComponentHandle_t* pHandle) override
 		{
-			*pHandle = nextHandle + 2000;
-			nextHandle = nextHandle + 1;
+			*pHandle = nextHandle.fetch_add(1, std::memory_order_relaxed) + 2000;
 			return vr::VRInputError_None;
 		}
 		__declspec(noinline) vr::EVRInputError UpdateSkeletonComponent(vr::VRInputComponentHandle_t, vr::EVRSkeletalMotionRange,
-		                                                               const vr::VRBoneTransform_t* bones, uint32_t) override
+		                                                               const vr::VRBoneTransform_t* bones, uint32_t count) override
 		{
-			skeletonUpdates = skeletonUpdates + (bones ? 1 : 2);
+			skeletonUpdates.fetch_add(bones ? 1u : 2u, std::memory_order_relaxed);
+			if (g_capturedSkeleton && bones && count == g_capturedSkeleton->size()) {
+				g_receivedSkeleton = bones;
+				std::memcpy(g_capturedSkeleton->data(), bones, sizeof(HandFrame));
+			}
+			if (g_skeletonBlock) {
+				g_skeletonBlock->entered.release();
+				g_skeletonBlock->timedOut = !g_skeletonBlock->release.try_acquire_for(std::chrono::seconds(5));
+			}
 			return vr::VRInputError_None;
 		}
 	};
@@ -393,8 +420,17 @@ namespace {
 		});
 		perf::Budget("pose shmem: heap allocations per 10k writes + 20 reads", (double)heap.allocations, 0.0, "allocs");
 
-		const double sharedMb = (double)(64 * 1024) * sizeof(protocol::DriverPoseShmem::AugmentedPose) / (1024.0 * 1024.0);
-		perf::Budget("pose shmem: mapped ring size (MiB)", sharedMb, 21.0, "MiB");
+		const HANDLE mapping = OpenFileMappingA(FILE_MAP_READ, FALSE, name.c_str());
+		PERF_CHECK(mapping != nullptr);
+		if (mapping) {
+			const void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+			MEMORY_BASIC_INFORMATION memory{};
+			const bool queried = view && VirtualQuery(view, &memory, sizeof(memory));
+			PERF_CHECK(queried);
+			if (queried) perf::Budget("pose shmem: mapped ring size (MiB)", (double)memory.RegionSize / (1024.0 * 1024.0), 21.0, "MiB");
+			if (view) UnmapViewOfFile(view);
+			CloseHandle(mapping);
+		}
 		PERF_CHECK(seen > 0);
 	}
 
@@ -409,10 +445,256 @@ namespace {
 		return bones;
 	}
 
+	std::string ReadLogSince(long start)
+	{
+		const long end = LogBytes();
+		if (start < 0 || end < start || std::fseek(g_log, start, SEEK_SET) != 0) return {};
+		std::string lines((size_t)(end - start), '\0');
+		lines.resize(std::fread(lines.data(), 1, lines.size(), g_log));
+		std::fseek(g_log, end, SEEK_SET);
+		return lines;
+	}
+
+	vr::VRInputComponentHandle_t CreateHand(bool right, vr::PropertyContainerHandle_t container)
+	{
+		vr::VRInputComponentHandle_t handle = vr::k_ulInvalidInputComponentHandle;
+		g_input->CreateSkeletonComponent(container, right ? "/input/skeleton/right" : "/input/skeleton/left",
+		                                 right ? "/skeleton/hand/right" : "/skeleton/hand/left", "/pose/raw", vr::VRSkeletalTracking_Full,
+		                                 nullptr, 0, &handle);
+		return handle;
+	}
+
+	HandFrame MakeTestHand(float position)
+	{
+		HandFrame frame{};
+		for (auto& bone : frame) {
+			bone.position = {{position, 0.0f, 0.0f, 1.0f}};
+			bone.orientation = {std::cos(position / 2.0f), std::sin(position / 2.0f), 0.0f, 0.0f};
+		}
+		return frame;
+	}
+
+	struct CapturedHand
+	{
+		HandFrame frame{};
+		bool passedThrough = false;
+	};
+
+	CapturedHand CaptureHand(vr::VRInputComponentHandle_t handle, vr::EVRSkeletalMotionRange range, const HandFrame& pose)
+	{
+		CapturedHand result;
+		g_receivedSkeleton = nullptr;
+		g_capturedSkeleton = &result.frame;
+		g_input->UpdateSkeletonComponent(handle, range, pose.data(), (uint32_t)pose.size());
+		g_capturedSkeleton = nullptr;
+		result.passedThrough = g_receivedSkeleton == pose.data();
+		return result;
+	}
+
+	void CheckFinger(const HandFrame& frame, int bone, float expected)
+	{
+		PERF_CHECK(std::abs(frame[bone].position.v[0] - expected) < 0.00001f);
+		PERF_CHECK(std::abs(frame[bone].orientation.w - std::cos(expected / 2.0f)) < 0.00001f);
+		PERF_CHECK(std::abs(frame[bone].orientation.x - std::sin(expected / 2.0f)) < 0.00001f);
+	}
+
+	void TestSkeletalHandleHistory()
+	{
+		const long start = LogBytes();
+		g_provider.SetFingerSmoothingConfig(FingerConfig(60));
+		const float alpha = spacecal::skeletal::SmoothnessToAlpha(60);
+		const std::array ranges{kWithController, kWithoutController};
+		std::array handles{CreateHand(false, kLeftController), CreateHand(true, kRightController), vr::VRInputComponentHandle_t{},
+		                   vr::VRInputComponentHandle_t{}};
+		auto position = [](size_t handle, size_t range) {
+			return -0.9f + 0.35f * (float)handle + 0.15f * (float)range;
+		};
+
+		for (size_t h = 0; h < 2; ++h) {
+			for (size_t r = 0; r < ranges.size(); ++r) {
+				const float value = position(h, r);
+				CheckFinger(CaptureHand(handles[h], ranges[r], MakeTestHand(value)).frame, 2, value);
+			}
+		}
+
+		g_provider.SetFingerSmoothingConfig(FingerConfig(0));
+		PERF_CHECK(CaptureHand(handles[1], kWithController, MakeTestHand(0.2f)).passedThrough);
+		handles[2] = CreateHand(false, 21);
+		handles[3] = CreateHand(true, 22);
+		g_provider.SetFingerSmoothingConfig(FingerConfig(60));
+
+		size_t misses = 0;
+		for (size_t step = 0; step < 3; ++step) {
+			if (step == 2) spacecal::skeletal_hook::MarkFingersNeedReseed(1u << 0 | 1u << 5);
+			for (size_t r = 0; r < ranges.size(); ++r) {
+				for (size_t h = 0; h < handles.size(); ++h) {
+					const float seed = position(h, r) + 0.3f;
+					const float value = seed + 0.3f * (float)step;
+					const auto result = CaptureHand(handles[h], ranges[r], MakeTestHand(value));
+					misses += result.passedThrough;
+					const float filtered = step == 0 ? seed : seed + 0.3f * alpha;
+					CheckFinger(result.frame, 0, value);
+					CheckFinger(result.frame, 2, step == 2 ? value : filtered);
+					CheckFinger(result.frame, 6, step == 2 ? filtered + (value - filtered) * alpha : filtered);
+				}
+			}
+		}
+
+		const long steadyStart = LogBytes();
+		const HandFrame pose = MakeTestHand(0.4f);
+		for (int i = 0; i < 64000; ++i)
+			g_input->UpdateSkeletonComponent(handles[i % 4], ranges[(i / 4) % 2], pose.data(), (uint32_t)pose.size());
+
+		const auto logs = ReadLogSince(start);
+		const auto steadyLogs = ReadLogSince(steadyStart);
+		std::printf(
+		    "Skeletal replacement replay: %zu misses across 24 checked updates, %zu log lines total, %zu during 64000 steady updates\n",
+		    misses, (size_t)std::count(logs.begin(), logs.end(), '\n'), (size_t)std::count(steadyLogs.begin(), steadyLogs.end(), '\n'));
+		PERF_CHECK(misses == 0);
+		PERF_CHECK(logs.find("unknown-handle") == std::string::npos);
+		PERF_CHECK(logs.find("handle_map(") == std::string::npos);
+		PERF_CHECK(logs.find("verbose ") == std::string::npos);
+		PERF_CHECK(steadyLogs.empty());
+	}
+
+	vr::VRInputComponentHandle_t TestSkeletalConcurrentTeardown()
+	{
+		namespace gate = spacecal::hook_gate;
+		namespace hook = spacecal::skeletal_hook;
+		using namespace std::chrono_literals;
+		const long start = LogBytes();
+		const auto common = CreateHand(false, 30);
+		const HandFrame pose = MakeTestHand(0.7f);
+		constexpr int workers = 4;
+		constexpr int handlesPerWorker = 64;
+		constexpr int updatePairs = 16;
+		std::atomic<size_t> misses{0};
+		std::atomic<bool> inputsDone{false};
+		size_t reseedRequests = 0;
+		std::barrier startWorkers(workers + 1);
+		std::array<std::thread, workers> inputs;
+		for (int i = 0; i < workers; ++i) {
+			inputs[i] = std::thread([&, i] {
+				startWorkers.arrive_and_wait();
+				for (int j = 0; j < handlesPerWorker; ++j) {
+					const auto handle = CreateHand((i + j) % 2 == 1, 100 + i * handlesPerWorker + j);
+					for (int k = 0; k < updatePairs; ++k) {
+						const auto range = k % 2 == 0 ? kWithController : kWithoutController;
+						if (CaptureHand(handle, range, pose).passedThrough) misses.fetch_add(1);
+						if (CaptureHand(common, range, pose).passedThrough) misses.fetch_add(1);
+					}
+				}
+			});
+		}
+		std::thread reseed([&] {
+			startWorkers.arrive_and_wait();
+			do {
+				hook::MarkFingersNeedReseed((uint16_t)(1u << (reseedRequests % 10)));
+				if (++reseedRequests % 32 == 0) std::this_thread::yield();
+			} while (reseedRequests < 10000 || !inputsDone.load());
+		});
+		for (auto& input : inputs)
+			input.join();
+		inputsDone.store(true);
+		reseed.join();
+		PERF_CHECK(misses.load() == 0);
+		PERF_CHECK(ReadLogSince(start).find("unknown-handle") == std::string::npos);
+
+		SkeletonBlock block;
+		std::thread held([&] {
+			g_skeletonBlock = &block;
+			CaptureHand(common, kWithController, pose);
+		});
+		PERF_CHECK(block.entered.try_acquire_for(2s));
+		std::binary_semaphore returned{0};
+		std::thread second([&] {
+			CaptureHand(common, kWithController, pose);
+			returned.release();
+		});
+		PERF_CHECK(returned.try_acquire_for(1s));
+		gate::Close();
+		const bool drained = gate::Drain(20);
+		PERF_CHECK(drained && gate::InFlight() == 0);
+		if (drained) hook::Shutdown();
+
+		std::atomic<bool> stop{false};
+		std::atomic<size_t> lateUpdates{0};
+		std::binary_semaphore lateStarted{0};
+		std::thread late([&] {
+			const auto lateHandle = CreateHand(true, 400);
+			lateStarted.release();
+			do {
+				hook::MarkFingersNeedReseed(1u);
+				if (CaptureHand(common, kWithoutController, pose).passedThrough) lateUpdates.fetch_add(1);
+				if (CaptureHand(lateHandle, kWithController, pose).passedThrough) lateUpdates.fetch_add(1);
+			} while (!stop.load());
+		});
+		PERF_CHECK(lateStarted.try_acquire_for(2s));
+		block.release.release();
+		held.join();
+		second.join();
+		PERF_CHECK(!block.timedOut);
+		stop.store(true);
+		late.join();
+		PERF_CHECK(lateUpdates.load() > 0);
+		PERF_CHECK(gate::InFlight() == 0);
+		std::printf("Skeletal concurrency: %d registrations, %d checked updates, %zu reseed requests, %zu misses\n",
+		            workers * handlesPerWorker, 2 * workers * handlesPerWorker * updatePairs, reseedRequests, misses.load());
+
+		if (drained) hook::Init(&g_provider);
+		gate::Reopen();
+		return common;
+	}
+
+	void TestSkeletalUnknownRate(vr::VRInputComponentHandle_t oldHandle)
+	{
+		const long start = LogBytes();
+		const auto handle = CreateHand(true, 31);
+		const HandFrame pose = MakeTestHand(-0.3f);
+		size_t passedThrough = 0;
+		for (int i = 0; i < 10000; ++i) {
+			passedThrough += CaptureHand(oldHandle, kWithController, pose).passedThrough;
+			g_input->UpdateSkeletonComponent(handle, kWithController, nullptr, 0);
+		}
+		const auto logs = ReadLogSince(start);
+		PERF_CHECK(passedThrough == 10000);
+		PERF_CHECK(std::count(logs.begin(), logs.end(), '\n') == 3);
+		PERF_CHECK(logs.find("unknown-handle") != std::string::npos);
+		PERF_CHECK(logs.find("Invalid transforms") != std::string::npos);
+	}
+
+	void TestSkeletalVerboseLogging()
+	{
+		namespace gate = spacecal::hook_gate;
+		namespace hook = spacecal::skeletal_hook;
+		gate::Close();
+		const bool drained = gate::Drain(2000);
+		PERF_CHECK(drained);
+		if (drained) {
+			hook::Shutdown();
+			SetEnvironmentVariableA("SPACECAL_DRIVER_VERBOSE", "1");
+			hook::Init(&g_provider);
+			SetEnvironmentVariableA("SPACECAL_DRIVER_VERBOSE", nullptr);
+		}
+		gate::Reopen();
+		if (!drained) return;
+
+		const auto handle = CreateHand(true, 32);
+		const HandFrame pose = MakeTestHand(0.8f);
+		const long start = LogBytes();
+		for (int i = 0; i < 2000; ++i)
+			g_input->UpdateSkeletonComponent(handle, kWithController, pose.data(), (uint32_t)pose.size());
+		const auto logs = ReadLogSince(start);
+		PERF_CHECK(std::count(logs.begin(), logs.end(), '\n') == 3);
+		PERF_CHECK(logs.find("[skeletal] motion handle=") != std::string::npos);
+		PERF_CHECK(logs.find("handle_map(1 entries)") != std::string::npos);
+		PERF_CHECK(logs.find("hand=right container=32") != std::string::npos);
+	}
+
 	void TestSkeletalHook()
 	{
 		spacecal::skeletal_hook::Init(&g_provider);
-		spacecal::skeletal_hook::TryInstallPublicHooks(g_input);
+		PERF_CHECK(spacecal::skeletal_hook::TryInstallPublicHooks(g_input));
 		vr::VRInputComponentHandle_t left = 0;
 		g_input->CreateSkeletonComponent(kLeftController, "/input/skeleton/left", "/skeleton/hand/left", "/pose/raw",
 		                                 vr::VRSkeletalTracking_Full, nullptr, 0, &left);
@@ -448,7 +730,7 @@ namespace {
 	void TestStickHook()
 	{
 		spacecal::stick_hook::Init();
-		spacecal::stick_hook::TryInstallPublicHooks(g_input);
+		PERF_CHECK(spacecal::stick_hook::TryInstallPublicHooks(g_input));
 		vr::VRInputComponentHandle_t axes[4] = {};
 		g_input->CreateScalarComponent(kLeftController, "/input/joystick/x", &axes[0], vr::VRScalarType_Absolute,
 		                               vr::VRScalarUnits_NormalizedTwoSided);
@@ -823,7 +1105,7 @@ namespace {
 	{
 		std::vector<uint64_t> samples(2000);
 		const auto single = driverlat::Measure(samples, [](int i) { LOG("[perf] log cost probe %d value=%.4f", i, i * 0.5); });
-		driverlat::Print("LOG(): one line + fflush to a file", single);
+		driverlat::Print("LOG(): one line to a buffered file", single);
 
 		std::vector<uint64_t> bursts(300);
 		const auto burst = driverlat::Measure(bursts, [](int i) {
@@ -840,14 +1122,142 @@ namespace {
 			const auto unflushed = driverlat::Measure(bursts, [&](int i) {
 				for (int k = 0; k < 8; ++k) {
 					tm logNow = TimeForLog();
-					std::fprintf(buffered, "[%02d:%02d:%02d] [perf] stats burst %d line %d value=%.4f\n", logNow.tm_hour, logNow.tm_min,
-					             logNow.tm_sec, i, k, k * 0.25);
+					std::fprintf(buffered, "[%02d:%02d:%02d] %04d-%02d-%02d [perf] stats burst %d line %d value=%.4f\n", logNow.tm_hour,
+					             logNow.tm_min, logNow.tm_sec, logNow.tm_year + 1900, logNow.tm_mon + 1, logNow.tm_mday, i, k, k * 0.25);
 				}
 			});
 			std::fclose(buffered);
 			DeleteFileA(path.c_str());
 			driverlat::Print("prototype: 8-line burst, buffered, no fflush", unflushed);
 		}
+	}
+
+	std::string ReadLogFile(const char* path)
+	{
+		std::ifstream input(path, std::ios::binary);
+		return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+	}
+
+	bool CreateLogFixture(const char* path, const char* marker, int64_t size)
+	{
+		FILE* const file = std::fopen(path, "wb");
+		if (!file) return false;
+		const bool written = std::fputs(marker, file) >= 0 && std::fflush(file) == 0 && _chsize_s(_fileno(file), size) == 0;
+		return std::fclose(file) == 0 && written;
+	}
+
+	size_t CountLogMatches(const std::string& log, const char* marker)
+	{
+		size_t matches = 0;
+		for (size_t found = log.find(marker); found != std::string::npos; found = log.find(marker, found + 1))
+			++matches;
+		return matches;
+	}
+
+	void TestLogRotationRetry()
+	{
+		char tempDir[MAX_PATH];
+		char originalDir[MAX_PATH];
+		const DWORD tempLength = GetTempPathA(MAX_PATH, tempDir);
+		const DWORD originalLength = GetCurrentDirectoryA(MAX_PATH, originalDir);
+		PERF_CHECK(tempLength > 0 && tempLength < MAX_PATH);
+		PERF_CHECK(originalLength > 0 && originalLength < MAX_PATH);
+		if (!tempLength || tempLength >= MAX_PATH || !originalLength || originalLength >= MAX_PATH) return;
+		const std::string dir =
+		    std::string(tempDir) + "spacecal_log_retry_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64());
+		const bool created = CreateDirectoryA(dir.c_str(), nullptr) != 0;
+		PERF_CHECK(created);
+		if (!created) return;
+		const bool changedDir = SetCurrentDirectoryA(dir.c_str()) != 0;
+		PERF_CHECK(changedDir);
+		if (!changedDir) {
+			RemoveDirectoryA(dir.c_str());
+			return;
+		}
+
+		constexpr const char* active = "space_calibrator_driver.log";
+		constexpr const char* archive = "space_calibrator_driver.old.log";
+		constexpr const char* fallback = "fallback.log";
+		constexpr int64_t cap = 8ll * 1024 * 1024;
+		FILE* const savedLog = LogFile;
+		PERF_CHECK(CreateLogFixture(active, "initial rotation fixture", cap - 16));
+		OpenLogFile();
+		LOG("%s", "crosses the rotation threshold");
+		LOG("%s", "after threshold");
+		CloseLogFile();
+		const auto rotated = ReadLogFile(archive);
+		const auto fresh = ReadLogFile(active);
+		PERF_CHECK(rotated.size() > cap && rotated.size() <= cap + 1023);
+		PERF_CHECK(rotated.find("crosses the rotation threshold") != std::string::npos);
+		PERF_CHECK(fresh.find("after threshold") == 22);
+		const tm now = TimeForLog();
+		char date[32];
+		std::strftime(date, sizeof date, "%Y-%m-%d", &now);
+		PERF_CHECK(fresh.find(date) == 11);
+
+		const int savedStderr = _dup(_fileno(stderr));
+		FILE* const fallbackFile = std::fopen(fallback, "w+b");
+		PERF_CHECK(savedStderr >= 0 && fallbackFile != nullptr);
+		const bool redirected = savedStderr >= 0 && fallbackFile && _dup2(_fileno(fallbackFile), _fileno(stderr)) == 0;
+		PERF_CHECK(redirected);
+		if (redirected) {
+			PERF_CHECK(CreateLogFixture(active, "locked archive fixture", cap - 16));
+			const HANDLE archiveLock = CreateFileA(archive, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+			PERF_CHECK(archiveLock != INVALID_HANDLE_VALUE);
+			const ULONGLONG rotationStart = GetTickCount64();
+			OpenLogFile();
+			LOG("%s", "crosses threshold with archive locked");
+			for (int i = 0; i < 256; ++i)
+				LOG("redirected line %d", i);
+			Sleep(1100);
+			LOG("%s", "scheduled retry while archive is locked");
+			const ULONGLONG rotationElapsed = GetTickCount64() - rotationStart;
+			const auto duringLock = ReadLogFile(active);
+			PERF_CHECK(duringLock.size() > cap && duringLock.size() <= cap + 1023);
+			PERF_CHECK(ReadLogFile(archive) == rotated);
+			PERF_CHECK(duringLock.find("redirected line") == std::string::npos);
+			if (archiveLock != INVALID_HANDLE_VALUE) CloseHandle(archiveLock);
+			Sleep(1100);
+			LOG("%s", "after archive unlocked");
+			CloseLogFile();
+			PERF_CHECK(ReadLogFile(archive) == duringLock);
+			PERF_CHECK(ReadLogFile(active).find("after archive unlocked") != std::string::npos);
+
+			const HANDLE activeLock = CreateFileA(active, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+			PERF_CHECK(activeLock != INVALID_HANDLE_VALUE);
+			const ULONGLONG openStart = GetTickCount64();
+			OpenLogFile();
+			LOG("%s", "redirected while active log is locked");
+			const ULONGLONG openElapsed = GetTickCount64() - openStart;
+			if (activeLock != INVALID_HANDLE_VALUE) CloseHandle(activeLock);
+			Sleep(1100);
+			LOG("%s", "after active log unlocked");
+			CloseLogFile();
+			PERF_CHECK(ReadLogFile(active).find("after active log unlocked") != std::string::npos);
+
+			std::fflush(stderr);
+			PERF_CHECK(_dup2(savedStderr, _fileno(stderr)) == 0);
+			std::fflush(fallbackFile);
+			const auto captured = ReadLogFile(fallback);
+			const auto rotationFailures = CountLogMatches(captured, "Could not rotate");
+			const auto reopenFailures = CountLogMatches(captured, "Could not open");
+			const auto redirectedLines = CountLogMatches(captured, "redirected line ");
+			PERF_CHECK(rotationFailures >= 2 && rotationFailures <= 1 + rotationElapsed / 1000);
+			PERF_CHECK(reopenFailures >= 1 && reopenFailures <= 1 + openElapsed / 1000);
+			PERF_CHECK(redirectedLines == 256);
+			PERF_CHECK(captured.find("257 line(s) went to stderr") != std::string::npos);
+			std::printf("Driver logging: rotated at %zu bytes, capped at %zu bytes with archive locked, %zu rotation failures, %zu open "
+			            "failures, %zu redirected burst lines\n",
+			            rotated.size(), duringLock.size(), rotationFailures, reopenFailures, redirectedLines);
+		}
+		if (fallbackFile) std::fclose(fallbackFile);
+		if (savedStderr >= 0) _close(savedStderr);
+		LogFile = savedLog;
+		DeleteFileA(active);
+		DeleteFileA(archive);
+		DeleteFileA(fallback);
+		SetCurrentDirectoryA(originalDir);
+		RemoveDirectoryA(dir.c_str());
 	}
 
 	void TestFootprint()
@@ -867,28 +1277,33 @@ int main()
 	g_log = std::fopen(logPath.c_str(), "w+");
 	LogFile = g_log ? g_log : stdout;
 	if (!g_log) g_log = stdout;
+	SetEnvironmentVariableA("SPACECAL_DRIVER_VERBOSE", nullptr);
 
 	PERF_CHECK(InitContext() == vr::VRInitError_None);
 	PERF_CHECK(perf::InstallHeapMeter());
+	spacecal::hook_gate::Reopen();
 
 	TestPosePath();
 	TestHeadLockPath();
 	TestPoseShmem();
 	TestSkeletalHook();
+	TestSkeletalHandleHistory();
 	TestStickHook();
 	TestSteadyStateProfileReapply();
 	TestIpcFuzz();
 	TestPoseTail();
 	TestSkeletalTail();
 	TestStickTail();
+	TestSkeletalUnknownRate(TestSkeletalConcurrentTeardown());
+	TestSkeletalVerboseLogging();
 	TestLogCost();
+	TestLogRotationRetry();
 	TestFootprint();
 
+	spacecal::hook_gate::Close();
 	spacecal::stick_hook::Shutdown();
 	spacecal::skeletal_hook::Shutdown();
 	perf::RemoveHeapMeter();
-	IHook::DestroyAll();
-	MH_Uninitialize();
 	if (g_log != stdout) std::fclose(g_log);
 
 	return perf::Finish("perf_driver_tests");

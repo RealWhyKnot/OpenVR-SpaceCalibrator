@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CalibrationFilter.h"
+#include "HeadLockFilter.h"
 
 #include <Eigen/Dense>
 #include <openvr.h>
@@ -89,7 +90,13 @@ class CalibrationObserver
 public:
 	virtual ~CalibrationObserver() = default;
 	virtual void OnClear() = 0;
+	virtual void OnGap() {}
+	virtual void OnReferenceBasis(const spacecal::headlock::Pose&, bool) {}
 	virtual void OnSample(const Sample& sample) = 0;
+	virtual void OnTimedSample(const Sample& sample, double, double) { OnSample(sample); }
+	virtual void OnPairPolicy(bool, bool, bool) {}
+	virtual void OnMountCheckMode(bool) {}
+	virtual void OnMountConsumption(jointcal::MountConsumption) {}
 	virtual void OnShift() = 0;
 	virtual void OnRelative(const Eigen::AffineCompact3d& transform, bool calibrated, bool mountTrusted) = 0;
 	virtual void OnSolve(const CalibrationCalc& calc, const SolveCall& call, bool returned, bool lerp) = 0;
@@ -107,11 +114,25 @@ public:
 		double axisVariance = 0.0;
 	};
 
+	struct FilterContinuity
+	{
+		spacecal::headlock::PairGuardState guard;
+		spacecal::headlock::Pose guardMount, driverBasis;
+		spacecal::headlock::PairState pairStatus = spacecal::headlock::PairState::Accept;
+		double lastPairTime = -INFINITY;
+		long long batches = 0;
+		int age = 0, held = 0;
+		bool guardMountSet = false, waitForDriverBasis = false, fresh = false, recoveringRebase = false;
+	};
+
 	bool enableStaticRecalibration;
 	bool lockRelativePosition = false;
 	bool solveTilt = true;
 	ContinuousEngine engine = ContinuousEngine::Legacy;
 	bool asyncMountCheck = false;
+	bool useDriverBasis = false;
+	bool guardOrigin = false;
+	bool guardPairMotion = false;
 	CalibrationObserver* observer = nullptr;
 
 	SolveState GetSolveState() const { return {m_isValid, m_estimatedTransformation, m_axisVariance}; }
@@ -169,6 +190,17 @@ public:
 
 	long long FilterBatches() const { return m_filterBatches; }
 
+	bool RestoreFilter(const jointcal::FilterCheckpoint& snapshot);
+	void ReplayMountTiming(bool enabled, bool async = false)
+	{
+		asyncMountCheck = async;
+		m_filter.ReplayMountTiming(enabled);
+	}
+	void ScheduleMountConsumption(jointcal::MountConsumption consumption) { m_filter.ScheduleMountConsumption(consumption); }
+	FilterContinuity GetFilterContinuity() const;
+	void RestoreFilterContinuity(const FilterContinuity& continuity);
+	void RestoreRetainedSample(const Sample& sample) { m_samples.push_back(sample); }
+
 	bool FilterActive() const { return engine == ContinuousEngine::Filter && m_filter.Trusted() && m_filter.HasCalibration(); }
 
 	bool TrustedFilterMount(Eigen::AffineCompact3d& mount) const
@@ -181,7 +213,13 @@ public:
 		return mount.matrix().allFinite();
 	}
 
-	void PushSample(const Sample& sample);
+	bool PushSample(const Sample& sample, double referenceTime = NAN, double trackerTime = NAN);
+	void InterruptSamples(bool boundary = false);
+	void SetPairPolicy(bool guardMotion, bool guardOrigin, bool driverBasis);
+	void SetReferenceBasis(const spacecal::headlock::Pose& basis, bool confirmedRebase = false);
+	const spacecal::headlock::Pose& ReferenceBasis() const { return m_pairGuard.Basis(); }
+	spacecal::headlock::PairState PairStatus() const { return m_pairStatus; }
+	const Sample& LastSample() const { return m_samples.back(); }
 	void Clear();
 
 	double ReferenceJitter() const;
@@ -200,7 +238,6 @@ public:
 
 	CalibrationCalc() : m_isValid(false), m_calcCycle(0), enableStaticRecalibration(true) {}
 
-	// Debug fields
 	Eigen::Vector3d m_posOffset;
 	double m_axisVariance = 0.0;
 	long m_calcCycle;
@@ -211,17 +248,21 @@ private:
 	bool m_relativePosCalibrated = false;
 	bool m_mountTrusted = false;
 
-	/*
-	 * This affine transform estimates the pose of the target within the reference device's local pose space.
-	 * That is to say, it's given by transforming the target world pose by the inverse reference pose.
-	 */
 	Eigen::AffineCompact3d m_refToTargetPose = Eigen::AffineCompact3d::Identity();
 
 	std::deque<Sample> m_samples;
 	SolveRejection m_lastRejection = SolveRejection::None;
 
 	jointcal::JointFilter m_filter;
+	spacecal::headlock::PairGuard m_pairGuard;
+	spacecal::headlock::Pose m_guardMount;
+	spacecal::headlock::Pose m_driverBasis;
+	spacecal::headlock::PairState m_pairStatus = spacecal::headlock::PairState::Accept;
+	bool m_guardMountSet = false;
+	bool m_waitForDriverBasis = false;
+	double m_lastPairTime = -INFINITY;
 	bool m_filterFresh = false;
+	bool m_recoveringRebase = false;
 	int m_filterAge = 0;
 	int m_filterHeld = 0;
 	long long m_filterBatches = 0;
@@ -238,6 +279,9 @@ private:
 	};
 
 	void SeedFilter();
+	void BeginRebaseRecovery();
+	bool RebaseCorrectionIsSafe(const Eigen::AffineCompact3d& calibration) const;
+	bool AdmitSample(Sample sample, double referenceTime, double trackerTime);
 	void FeedFilter(const Sample& sample);
 	void AnnotateFilterEvent(const jointcal::FilterEvent& event) const;
 	FilterOutcome ApplyFilter(bool& lerp);

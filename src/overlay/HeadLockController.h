@@ -102,6 +102,10 @@ namespace spacecal {
 			case protocol::HeadLockReasonTrackerStale: return "tracker stale";
 			case protocol::HeadLockReasonSettling: return "settling";
 			case protocol::HeadLockReasonHmdInvalid: return "headset pose invalid";
+			case protocol::HeadLockReasonOriginPending: return "origin change pending";
+			case protocol::HeadLockReasonTrackerQuarantine: return "tracker quarantined";
+			case protocol::HeadLockReasonOriginRecovery: return "origin recovery";
+			case protocol::HeadLockReasonPairSkew: return "pose timestamps skewed";
 			default: return "none";
 		}
 	}
@@ -137,6 +141,7 @@ namespace spacecal {
 		long long batchCount = 0;
 		bool restarted = false;
 		bool mountReplaced = false;
+		bool mountVerified = true;
 		Eigen::AffineCompact3d calibration = Eigen::AffineCompact3d::Identity();
 		Eigen::AffineCompact3d mount = Eigen::AffineCompact3d::Identity();
 		double sigmaRotDeg = INFINITY;
@@ -427,17 +432,16 @@ namespace spacecal {
 
 		Action ObserveLocked(const HeadLockObservation& o)
 		{
-			if (o.mountReplaced) {
-				BeginHandback(HeadLockFallback::MountReplaced, o.time);
-				CaptureHandback();
-				return Action::Unlock;
-			}
 			if (!o.filterActive || !o.mount.matrix().allFinite()) return Action::None;
+			if (!o.mountVerified && !o.mountReplaced) {
+				slipCount_ = 0;
+				return Action::None;
+			}
 			slipDeg_ = RotationDeg(o.mount.rotation(), lockedMount_.rotation());
 			slipMm_ = (o.mount.translation() - lockedMount_.translation()).norm() * 1000.0;
-			if (slipDeg_ > kSlipRotDeg || slipMm_ > kSlipPosMm) {
-				if (++slipCount_ >= kSlipBatches) {
-					BeginHandback(HeadLockFallback::MountSlipped, o.time);
+			if (slipDeg_ + 1e-8 >= kSlipRotDeg || slipMm_ + 1e-7 >= kSlipPosMm) {
+				if (o.mountReplaced || ++slipCount_ >= kSlipBatches) {
+					BeginHandback(o.mountReplaced ? HeadLockFallback::MountReplaced : HeadLockFallback::MountSlipped, o.time);
 					CaptureHandback();
 					return Action::Unlock;
 				}

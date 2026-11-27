@@ -5,8 +5,10 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <memory>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -37,11 +39,13 @@ namespace jointcal {
 		double settleEig = 4.0;
 		bool lockRelative = false;
 		bool asyncCheck = false;
+		bool guardedPairs = false;
 	};
 
 	struct MountCandidate
 	{
 		bool ok = false;
+		bool verified = false;
 		int m = 0;
 		SolveResult r;
 		Mat12 P = Mat12::Zero();
@@ -54,7 +58,10 @@ namespace jointcal {
 		int stride = 1;
 		int m = 0;
 		std::size_t rung = 0;
+		uint64_t generation = 0;
+		State prior;
 		bool last = false;
+		bool verify = false;
 		MountCandidate result;
 		std::atomic<bool> done{false};
 	};
@@ -74,6 +81,34 @@ namespace jointcal {
 		double stat = 0;
 	};
 
+	struct MountConsumption
+	{
+		long long batch = 0;
+		bool ok = false;
+	};
+
+	struct FilterCheckpoint
+	{
+		State estimate;
+		State verifiedMount;
+		Mat12 covariance = Mat12::Zero();
+		long long batches = 0;
+		bool trusted = false;
+		bool armed = false;
+		bool have = true;
+		bool ok = true;
+		bool hasPrev = false;
+		bool checkingSlip = false;
+		bool checkingRecentSlip = false;
+		double previousTime = 0.0;
+		int pending = 0;
+		int jumpEvidence = 0;
+		FilterEvent event;
+		std::deque<Sample> samples;
+		std::deque<std::pair<Mat6x12, Vec6>> innovations;
+		std::shared_ptr<const MountJob> job;
+	};
+
 	class JointFilter
 	{
 	public:
@@ -83,17 +118,23 @@ namespace jointcal {
 		{
 			have_ = false;
 			armed_ = false;
+			checkingSlip_ = false;
 			trusted_ = false;
 			ok_ = true;
 			hasPrev_ = false;
 			pending_ = 0;
+			jumpEvidence_ = 0;
 			batches_ = 0;
 			tPrev_ = 0;
+			++generation_;
 			ev_ = FilterEvent();
 			ring_.clear();
 			hist_.clear();
 			job_.reset();
+			mountConsumption_ = {};
+			replayMountConsumption_ = {};
 			st_ = State();
+			verifiedMount_ = State();
 			P_.setZero();
 		}
 
@@ -103,15 +144,116 @@ namespace jointcal {
 			st_.Rx = ProjectSO3(Rx);
 			st_.x = x;
 			trusted_ = trusted;
+			verifiedMount_ = st_;
 		}
 
 		bool HasCalibration() const { return have_; }
 		bool Trusted() const { return trusted_; }
 		bool LastBatchOk() const { return ok_; }
 		bool Armed() const { return armed_; }
+		bool HasRecoveryWindow() const { return ring_.size() >= kRecoverySamples; }
 		const State& Get() const { return st_; }
 		const Mat12& Covariance() const { return P_; }
 		FilterEvent LastEvent() const { return ev_; }
+		MountConsumption LastMountConsumption() const { return mountConsumption_; }
+		void ReplayMountTiming(bool enabled) { replayMountTiming_ = enabled; }
+		void ScheduleMountConsumption(MountConsumption consumption) { replayMountConsumption_ = consumption; }
+
+		uint64_t Generation() const { return generation_; }
+
+		void Interrupt(bool boundary = false)
+		{
+			while (pending_ > 0) {
+				ring_.pop_back();
+				--pending_;
+			}
+			hist_.clear();
+			jumpEvidence_ = 0;
+			hasPrev_ = false;
+			ev_ = {};
+			if (boundary) {
+				++generation_;
+				ring_.clear();
+				job_.reset();
+				checkingSlip_ = false;
+			}
+		}
+
+		FilterCheckpoint Checkpoint() const
+		{
+			return {st_,
+			        verifiedMount_,
+			        P_,
+			        batches_,
+			        trusted_,
+			        armed_,
+			        have_,
+			        ok_,
+			        hasPrev_,
+			        checkingSlip_,
+			        checkingRecentSlip_,
+			        tPrev_,
+			        pending_,
+			        jumpEvidence_,
+			        ev_,
+			        ring_,
+			        hist_,
+			        job_ && job_->generation == generation_ ? job_ : nullptr};
+		}
+
+		bool Restore(const FilterCheckpoint& snapshot)
+		{
+			if (!Finite(snapshot.estimate) || !snapshot.covariance.allFinite() ||
+			    (snapshot.have && !Guard(snapshot.estimate, snapshot.covariance)) || !Finite(snapshot.verifiedMount) ||
+			    snapshot.batches < 0 || snapshot.pending < 0 || snapshot.pending >= FilterConfig::kBatch ||
+			    static_cast<size_t>(snapshot.pending) > snapshot.samples.size() || snapshot.samples.size() > Capacity() ||
+			    snapshot.innovations.size() > static_cast<size_t>(cfg.wins.back()) ||
+			    snapshot.innovations.size() * FilterConfig::kBatch > snapshot.samples.size() || snapshot.jumpEvidence < 0 ||
+			    snapshot.jumpEvidence > 2 || !std::isfinite(snapshot.previousTime))
+				return false;
+			for (const Sample& sample : snapshot.samples)
+				if (!Finite(sample)) return false;
+			for (const auto& [information, gradient] : snapshot.innovations)
+				if (!information.allFinite() || !gradient.allFinite()) return false;
+			if (snapshot.job && (snapshot.job->m < 8 * FilterConfig::kBatch || snapshot.job->window.size() > Capacity() ||
+			                     static_cast<size_t>(snapshot.job->m) != snapshot.job->window.size() || snapshot.job->stride < 1 ||
+			                     snapshot.job->rung >= cfg.ladder.size() || !Finite(snapshot.job->prior)))
+				return false;
+			++generation_;
+			job_.reset();
+			st_ = snapshot.estimate;
+			verifiedMount_ = snapshot.verifiedMount;
+			P_ = snapshot.covariance;
+			batches_ = snapshot.batches;
+			trusted_ = snapshot.trusted;
+			armed_ = snapshot.armed;
+			checkingSlip_ = snapshot.checkingSlip;
+			checkingRecentSlip_ = snapshot.checkingRecentSlip;
+			have_ = snapshot.have;
+			ok_ = snapshot.ok;
+			hasPrev_ = snapshot.hasPrev;
+			tPrev_ = snapshot.previousTime;
+			pending_ = snapshot.pending;
+			jumpEvidence_ = snapshot.jumpEvidence;
+			ev_ = snapshot.event;
+			ring_ = snapshot.samples;
+			hist_ = snapshot.innovations;
+			if (snapshot.job) {
+				const MountJob& saved = *snapshot.job;
+				job_ = std::make_shared<MountJob>();
+				job_->window = saved.window;
+				job_->cfg = saved.cfg;
+				job_->stride = saved.stride;
+				job_->m = saved.m;
+				job_->rung = saved.rung;
+				job_->generation = generation_;
+				job_->prior = saved.prior;
+				job_->last = saved.last;
+				job_->verify = saved.verify;
+				if (!replayMountTiming_) EvaluateMountJob(*job_);
+			}
+			return true;
+		}
 
 		bool Push(const Sample& s)
 		{
@@ -130,6 +272,7 @@ namespace jointcal {
 		using Off = std::ptrdiff_t;
 
 		static constexpr Off kBatchOff = FilterConfig::kBatch;
+		static constexpr size_t kRecoverySamples = 1280;
 
 		std::size_t Capacity() const
 		{
@@ -242,7 +385,9 @@ namespace jointcal {
 			}
 			have_ = true;
 			hist_.clear();
+			jumpEvidence_ = 0;
 			job_.reset();
+			checkingSlip_ = false;
 			return true;
 		}
 
@@ -273,7 +418,7 @@ namespace jointcal {
 			const Weights w = W();
 			Mat6x12 G = Mat6x12::Zero();
 			Vec6 gg = Vec6::Zero();
-			const Off nb = static_cast<Off>(ring_.size()) / kBatchOff;
+			const Off nb = static_cast<Off>(hist_.size());
 			std::size_t wi = 0;
 			Mat12 H = Mat12::Zero();
 			Vec12 g = Vec12::Zero();
@@ -290,7 +435,7 @@ namespace jointcal {
 			return false;
 		}
 
-		bool MountObservable(const Mat12& P, double limit = 1.0) const
+		static bool MountObservable(const FilterConfig& cfg, const Mat12& P, double limit = 1.0)
 		{
 			Vec6 s0;
 			s0 << cfg.px0Rot, cfg.px0Tr;
@@ -299,15 +444,18 @@ namespace jointcal {
 			return es.info() == Eigen::Success && es.eigenvalues().maxCoeff() <= limit;
 		}
 
-		void AdoptMount(const MountCandidate& cand, double wald)
+		void AdoptMount(const MountCandidate& cand, double wald, bool physical)
 		{
 			st_ = cand.r.state;
+			if (physical) verifiedMount_ = st_;
 			P_ = cand.P;
 			armed_ = false;
+			checkingSlip_ = false;
 			trusted_ = true;
 			hist_.clear();
+			jumpEvidence_ = 0;
 			job_.reset();
-			ev_ = {FilterEvent::MountReplace, cand.m, wald};
+			ev_ = {physical ? FilterEvent::MountReplace : FilterEvent::MountConfirm, cand.m, wald};
 		}
 
 		template <typename Iter> static MountCandidate Evaluate(const FilterConfig& c, Iter a, Iter b, int stride, int m)
@@ -332,6 +480,62 @@ namespace jointcal {
 			return cand;
 		}
 
+		static bool PhysicalChange(const State& prior, const State& next)
+		{
+			return (next.x - prior.x).norm() + 1e-10 >= 0.015 || Log(prior.Rx.transpose() * next.Rx).norm() + 1e-10 >= 2.0 * kDeg;
+		}
+
+		template <typename Iter> static double ResidualCost(Iter a, Iter b, int stride, const State& fit, const Weights& w)
+		{
+			double cost = 0.0;
+			for (auto it = a; it < b; it += std::min<decltype(b - a)>(stride, b - it)) {
+				Vec3 er, et;
+				Residual(*it, fit, er, et);
+				const double residual = er.squaredNorm() / (w.sigR * w.sigR) + et.squaredNorm() / (w.sigT * w.sigT);
+				cost += std::min(residual, 400.0);
+			}
+			return cost;
+		}
+
+		template <typename Iter> static double FixedMountCost(const FilterConfig& cfg, Iter a, Iter b, int stride, State fit)
+		{
+			StaticInit(a, b, fit);
+			MedianTranslation(a, b, fit);
+			const Weights w = MakeWeights(cfg);
+			Mat12 H;
+			Vec12 g;
+			for (int i = 0; i < 3; ++i) {
+				Accumulate(a, b, stride, fit, w, H, g);
+				const Eigen::LDLT<Mat6> solve(H.topLeftCorner<6, 6>());
+				if (solve.info() != Eigen::Success || !solve.isPositive()) return INFINITY;
+				Vec12 d = Vec12::Zero();
+				d.head<6>() = -solve.solve(g.head<6>());
+				if (!d.allFinite()) return INFINITY;
+				Retract(fit, d);
+			}
+			return ResidualCost(a, b, stride, fit, w);
+		}
+
+		template <typename Iter>
+		static MountCandidate EvaluateMount(const FilterConfig& cfg, Iter a, Iter b, int stride, int m, const State& prior, bool verify)
+		{
+			MountCandidate cand = Evaluate(cfg, a, b, stride, m);
+			if (!cand.ok || !verify || !PhysicalChange(prior, cand.r.state)) return cand;
+			const Iter middle = a + m / 2;
+			const MountCandidate first = Evaluate(cfg, a, middle, stride, m / 2);
+			const MountCandidate second = Evaluate(cfg, middle, b, stride, m - m / 2);
+			if (!first.ok || !second.ok || !MountObservable(cfg, first.P, 4.0 * cfg.settleEig) ||
+			    !MountObservable(cfg, second.P, 4.0 * cfg.settleEig) || !PhysicalChange(prior, first.r.state) ||
+			    !PhysicalChange(prior, second.r.state) || PhysicalChange(first.r.state, second.r.state))
+				return cand;
+			const double priorFirst = FixedMountCost(cfg, a, middle, stride, prior);
+			const double priorSecond = FixedMountCost(cfg, middle, b, stride, prior);
+			cand.verified = std::isfinite(priorFirst) && std::isfinite(priorSecond) &&
+			                FixedMountCost(cfg, middle, b, stride, first.r.state) < 0.8 * priorSecond &&
+			                FixedMountCost(cfg, a, middle, stride, second.r.state) < 0.8 * priorFirst;
+			return cand;
+		}
+
 		bool JudgeMount(const MountCandidate& cand)
 		{
 			if (!cand.ok || TripsOnLatest(cand.r.state, cand.P)) return false;
@@ -344,11 +548,22 @@ namespace jointcal {
 			if (ldlt.info() != Eigen::Success || !ldlt.isPositive()) return false;
 			const double wald = d.dot(ldlt.solve(d));
 			if (!std::isfinite(wald)) return false;
-			const bool informative = MountObservable(cand.P);
-			const bool settled = MountObservable(P_, cfg.settleEig);
-			if (!informative && (trusted_ || wald > cfg.waldThr || !settled)) return false;
-			if (wald > cfg.waldThr || (!trusted_ && !settled)) {
-				AdoptMount(cand, wald);
+			const bool informative = MountObservable(cfg, cand.P);
+			const bool settled = MountObservable(cfg, P_, cfg.settleEig);
+			if (!informative && !cand.verified && (trusted_ || wald > cfg.waldThr || !settled)) return false;
+			const bool physical = PhysicalChange(verifiedMount_, state);
+			if (checkingSlip_ && !physical) return false;
+			const bool significant = wald > cfg.waldThr;
+			const bool corroborated = physical && cand.verified && (!cfg.lockRelative || significant);
+			if (trusted_ && physical && !corroborated) return false;
+			if (trusted_ && !physical && significant && cfg.lockRelative) {
+				const It b = ring_.end();
+				const It a = b - std::min<Off>(4 * kBatchOff, static_cast<Off>(ring_.size()));
+				const Weights w = W();
+				if (ResidualCost(a, b, 1, state, w) >= ResidualCost(a, b, 1, st_, w)) return false;
+			}
+			if (!trusted_ || significant || corroborated) {
+				AdoptMount(cand, wald, physical || !trusted_);
 				return true;
 			}
 			armed_ = false;
@@ -360,6 +575,7 @@ namespace jointcal {
 
 		bool Rung(std::size_t li, int& m, int& stride) const
 		{
+			if (li >= MountCheckRungs()) return false;
 			const int avail = static_cast<int>(ring_.size());
 			m = cfg.ladder[li];
 			if (m > avail) {
@@ -371,22 +587,35 @@ namespace jointcal {
 			return true;
 		}
 
-		void MountCheck()
+		std::size_t MountCheckRungs() const { return checkingSlip_ && checkingRecentSlip_ ? 3 : cfg.ladder.size(); }
+
+		void MountCheck(std::size_t firstRung = 0)
 		{
 			const int avail = static_cast<int>(ring_.size());
-			for (std::size_t li = 0; li < cfg.ladder.size(); ++li) {
+			for (std::size_t li = firstRung; li < cfg.ladder.size(); ++li) {
 				int m = 0, stride = 1;
 				if (!Rung(li, m, stride)) break;
 				const It b = ring_.end();
 				const It a = b - static_cast<Off>(m);
-				if (JudgeMount(Evaluate(cfg, a, b, stride, m))) return;
+				if (JudgeMount(EvaluateMount(cfg, a, b, stride, m, verifiedMount_, trusted_))) return;
 				if (m == avail) break;
 			}
+			checkingSlip_ = false;
+		}
+
+		static void EvaluateMountJob(MountJob& job)
+		{
+			try {
+				job.result = EvaluateMount(job.cfg, job.window.cbegin(), job.window.cend(), job.stride, job.m, job.prior, job.verify);
+			}
+			catch (...) {
+				job.result = MountCandidate();
+			}
+			job.done.store(true, std::memory_order_release);
 		}
 
 		void LaunchRung(std::size_t li)
 		{
-			if (li >= cfg.ladder.size()) return;
 			int m = 0, stride = 1;
 			if (!Rung(li, m, stride)) return;
 			try {
@@ -396,26 +625,27 @@ namespace jointcal {
 				job->stride = stride;
 				job->m = m;
 				job->rung = li;
-				job->last = m == static_cast<int>(ring_.size());
-				std::thread([job] {
-					try {
-						job->result = Evaluate(job->cfg, job->window.cbegin(), job->window.cend(), job->stride, job->m);
-					}
-					catch (...) {
-						job->result = MountCandidate();
-					}
-					job->done.store(true, std::memory_order_release);
-				}).detach();
+				job->last = m == static_cast<int>(ring_.size()) || li + 1 == MountCheckRungs();
+				job->generation = generation_;
+				job->prior = verifiedMount_;
+				job->verify = trusted_;
 				job_ = std::move(job);
 			}
 			catch (...) {
 				job_.reset();
 			}
+			if (!job_ || replayMountTiming_) return;
+			try {
+				std::thread([job = job_] { EvaluateMountJob(*job); }).detach();
+			}
+			catch (const std::system_error&) {
+				job_->done.store(true, std::memory_order_release);
+			}
 		}
 
 		void AdvanceMountCheck()
 		{
-			if (!cfg.asyncCheck) {
+			if (!cfg.asyncCheck && !job_) {
 				if (batches_ % cfg.checkEvery == 0) MountCheck();
 				return;
 			}
@@ -423,16 +653,42 @@ namespace jointcal {
 				if (batches_ % cfg.checkEvery == 0) LaunchRung(0);
 				return;
 			}
-			if (!job_->done.load(std::memory_order_acquire)) return;
+			if (replayMountTiming_) {
+				if (batches_ != replayMountConsumption_.batch) return;
+				if (replayMountConsumption_.ok) EvaluateMountJob(*job_);
+			}
+			else if (!job_->done.load(std::memory_order_acquire)) {
+				return;
+			}
 			const std::shared_ptr<MountJob> job = std::move(job_);
-			job_.reset();
+			if (job->generation != generation_) return;
+			mountConsumption_ = {batches_, job->result.ok};
 			if (JudgeMount(job->result)) return;
-			if (!job->last) LaunchRung(job->rung + 1);
+			if (job->last)
+				checkingSlip_ = false;
+			else if (!cfg.asyncCheck)
+				MountCheck(job->rung + 1);
+			else
+				LaunchRung(job->rung + 1);
+		}
+
+		static bool BatchOffset(It a, It b, const State& estimate, double posLimit, double rotLimit = 1.2 * kDeg)
+		{
+			Vec3 rot = Vec3::Zero(), pos = Vec3::Zero();
+			for (auto it = a; it != b; ++it) {
+				Vec3 er, et;
+				Residual(*it, estimate, er, et);
+				rot += er;
+				pos += et;
+			}
+			const double count = static_cast<double>(b - a);
+			return rot.norm() >= rotLimit * count || pos.norm() >= posLimit * count;
 		}
 
 		void Step()
 		{
 			ev_ = FilterEvent();
+			mountConsumption_ = {};
 			ok_ = true;
 			const It b = ring_.end();
 			const It a = b - kBatchOff;
@@ -475,6 +731,13 @@ namespace jointcal {
 					++wi;
 				}
 			}
+			if (cfg.guardedPairs) {
+				if (fired < cfg.wins.size() && BatchOffset(a, b, st_, 0.012))
+					jumpEvidence_ = std::min(2, jumpEvidence_ + 1);
+				else
+					jumpEvidence_ = 0;
+				if (jumpEvidence_ < 2) fired = cfg.wins.size();
+			}
 			if (fired < cfg.wins.size()) {
 				const int w = cfg.wins[fired];
 				const Vec3 up = st_.Rc.transpose() * Vec3::UnitY();
@@ -487,15 +750,36 @@ namespace jointcal {
 			}
 			Eigen::LLT<Mat12> lp(P_);
 			if (lp.info() != Eigen::Success || !Update(a, b, lp.solve(Mat12::Identity()), 1)) ok_ = false;
-			if (armed_) AdvanceMountCheck();
+			if (trusted_ && !armed_ && !checkingSlip_ && batches_ % cfg.checkEvery == 0) {
+				State withVerifiedMount = st_;
+				withVerifiedMount.Rx = verifiedMount_.Rx;
+				withVerifiedMount.x = verifiedMount_.x;
+				const bool evidence = PhysicalChange(verifiedMount_, st_) || BatchOffset(a, b, withVerifiedMount, 0.009);
+				if (cfg.lockRelative) {
+					const bool substantialInnovation = BatchOffset(a, b, st_, 0.015, 2.0 * kDeg);
+					checkingSlip_ = substantialInnovation || evidence;
+					checkingRecentSlip_ = !substantialInnovation;
+				}
+				else {
+					armed_ = evidence;
+				}
+			}
+			if (armed_ || checkingSlip_) AdvanceMountCheck();
 		}
 
 		bool have_ = false, armed_ = false, trusted_ = false, ok_ = true, hasPrev_ = false;
+		bool checkingSlip_ = false;
+		bool checkingRecentSlip_ = false;
 		int pending_ = 0;
+		int jumpEvidence_ = 0;
 		long long batches_ = 0;
+		MountConsumption mountConsumption_, replayMountConsumption_;
+		bool replayMountTiming_ = false;
 		double tPrev_ = 0;
+		uint64_t generation_ = 0;
 		FilterEvent ev_;
 		State st_;
+		State verifiedMount_;
 		Mat12 P_ = Mat12::Zero();
 		std::deque<Sample> ring_;
 		std::deque<std::pair<Mat6x12, Vec6>> hist_;

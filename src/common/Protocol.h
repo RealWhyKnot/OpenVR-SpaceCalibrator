@@ -1,83 +1,49 @@
 #pragma once
 
 #include <windows.h>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <atomic>
 #include <cmath>
+#include <cstring>
+#include <new>
 #include <stdexcept>
+#include <string>
 #include <functional>
+#include <type_traits>
 
 #ifndef _OPENVR_API
 #include <openvr_driver.h>
 #endif
 
 #define OPENVR_SPACECALIBRATOR_PIPE_NAME "\\\\.\\pipe\\OpenVRSpaceCalibratorDriver"
-#define OPENVR_SPACECALIBRATOR_SHMEM_NAME "OpenVRSpaceCalibratorPoseMemoryV1"
+#define OPENVR_SPACECALIBRATOR_SHMEM_NAME "OpenVRSpaceCalibratorPoseMemoryV3"
 
 #ifdef _OPENVR_API
 
 namespace vr {
-	// We can't include openvr_driver.h as it will result in multiple definition of some structures.
-	// However, we need to share driver-specific structures with the client application, so duplicate them
-	// here.
 
 	struct DriverPose_t
 	{
-		/* Time offset of this pose, in seconds from the actual time of the pose,
-		 * relative to the time of the PoseUpdated() call made by the driver.
-		 */
 		double poseTimeOffset;
 
-		/* Generally, the pose maintained by a driver
-		 * is in an inertial coordinate system different
-		 * from the world system of x+ right, y+ up, z+ back.
-		 * Also, the driver is not usually tracking the "head" position,
-		 * but instead an internal IMU or another reference point in the HMD.
-		 * The following two transforms transform positions and orientations
-		 * to app world space from driver world space,
-		 * and to HMD head space from driver local body space.
-		 *
-		 * We maintain the driver pose state in its internal coordinate system,
-		 * so we can do the pose prediction math without having to
-		 * use angular acceleration.  A driver's angular acceleration is generally not measured,
-		 * and is instead calculated from successive samples of angular velocity.
-		 * This leads to a noisy angular acceleration values, which are also
-		 * lagged due to the filtering required to reduce noise to an acceptable level.
-		 */
 		vr::HmdQuaternion_t qWorldFromDriverRotation;
 		double vecWorldFromDriverTranslation[3];
 
 		vr::HmdQuaternion_t qDriverFromHeadRotation;
 		double vecDriverFromHeadTranslation[3];
 
-		/* State of driver pose, in meters and radians. */
-		/* Position of the driver tracking reference in driver world space
-		 * +[0] (x) is right
-		 * +[1] (y) is up
-		 * -[2] (z) is forward
-		 */
 		double vecPosition[3];
 
-		/* Velocity of the pose in meters/second */
 		double vecVelocity[3];
 
-		/* Acceleration of the pose in meters/second */
 		double vecAcceleration[3];
 
-		/* Orientation of the tracker, represented as a quaternion */
 		vr::HmdQuaternion_t qRotation;
 
-		/* Angular velocity of the pose in axis-angle
-		 * representation. The direction is the angle of
-		 * rotation and the magnitude is the angle around
-		 * that axis in radians/second. */
 		double vecAngularVelocity[3];
 
-		/* Angular acceleration of the pose in axis-angle
-		 * representation. The direction is the angle of
-		 * rotation and the magnitude is the angle around
-		 * that axis in radians/second^2. */
 		double vecAngularAcceleration[3];
 
 		ETrackingResult result;
@@ -93,7 +59,7 @@ namespace vr {
 #endif
 
 namespace protocol {
-	const uint32_t Version = 11;
+	const uint32_t Version = 13;
 
 	enum RequestType
 	{
@@ -183,7 +149,11 @@ namespace protocol {
 		HeadLockReasonTrackerLost = 1,
 		HeadLockReasonTrackerStale = 2,
 		HeadLockReasonSettling = 3,
-		HeadLockReasonHmdInvalid = 4
+		HeadLockReasonHmdInvalid = 4,
+		HeadLockReasonOriginPending = 5,
+		HeadLockReasonTrackerQuarantine = 6,
+		HeadLockReasonOriginRecovery = 7,
+		HeadLockReasonPairSkew = 8
 	};
 
 	struct HeadLockConfig
@@ -214,6 +184,14 @@ namespace protocol {
 		float deltaDeg;
 		float trackerAgeMs;
 		uint32_t configGeneration;
+		float innovationMm;
+		float innovationDeg;
+		float rebaseMm;
+		float rebaseDeg;
+		uint32_t rebaseGeneration;
+		uint32_t reserved;
+		vr::HmdQuaternion_t rebaseRotation;
+		vr::HmdVector3d_t rebaseTranslation;
 	};
 
 	inline constexpr float kHeadLockSlewRotMin = 0.1f, kHeadLockSlewRotMax = 10.0f, kHeadLockSlewRotDefault = 1.5f;
@@ -268,24 +246,10 @@ namespace protocol {
 
 	struct AlignmentSpeedParams
 	{
-		/**
-		 * The threshold at which we adjust the alignment speed based on the position offset
-		 * between current and target calibrations. Generally, we increase the speed if we go
-		 * above small/large, and decrease it only once it's under tiny.
-		 *
-		 * These values are expressed as distance squared
-		 */
 		double thr_trans_tiny, thr_trans_small, thr_trans_large;
 
-		/**
-		 * Similar thresholds for rotation offsets, in radians
-		 */
 		double thr_rot_tiny, thr_rot_small, thr_rot_large;
 
-		/**
-		 * The speed of alignment, expressed as a lerp/slerp factor. 1 will blend most of the way in <1 second.
-		 * (We actually do a lerp(s * delta_t) where s is the speed factor here)
-		 */
 		double align_speed_tiny, align_speed_small, align_speed_large;
 	};
 
@@ -375,10 +339,9 @@ namespace protocol {
 		Response(ResponseType type) : type(type), protocol({}) {}
 	};
 
-	static_assert(sizeof(Response) == 40, "wire size of Response");
+	static_assert(sizeof(Response) == 120, "wire size of Response");
 	static_assert(offsetof(Response, protocol.version) == 8, "wire offset of protocol version");
 	static_assert(sizeof(Protocol) <= sizeof(SmoothingStats), "build id must fit the existing Response payload");
-	static_assert(sizeof(HeadLockStatus) <= sizeof(SmoothingStats), "head-lock status must fit the existing Response payload");
 	static_assert(sizeof(HeadLockConfig) <= sizeof(SetDeviceTransform), "head-lock config must fit the existing Request payload");
 
 	class DriverPoseShmem
@@ -388,26 +351,66 @@ namespace protocol {
 		{
 			LARGE_INTEGER sample_time;
 			int deviceId;
+			uint32_t referenceBasisGeneration;
 			vr::DriverPose_t pose;
 		};
 
 	private:
-		static const uint32_t SYNC_ACTIVE_POSE_B = 0x80000000;
 		static const uint32_t BUFFERED_SAMPLES = 64 * 1024;
+		using SharedWord = std::atomic_ref<uint64_t>;
+		static_assert(SharedWord::is_always_lock_free && SharedWord::required_alignment <= alignof(uint64_t));
+		static_assert(std::is_trivially_copyable_v<AugmentedPose> && sizeof(AugmentedPose) % sizeof(uint64_t) == 0);
+		using PoseWords = std::array<uint64_t, sizeof(AugmentedPose) / sizeof(uint64_t)>;
+
+		struct PoseSlot
+		{
+			uint64_t sequence;
+			PoseWords words;
+
+			void Publish(uint64_t publishedSequence, const PoseWords& pose)
+			{
+				SharedWord(sequence).store(0, std::memory_order_relaxed);
+				std::atomic_thread_fence(std::memory_order_release);
+				for (size_t i = 0; i < words.size(); ++i)
+					SharedWord(words[i]).store(pose[i], std::memory_order_relaxed);
+				SharedWord(sequence).store(publishedSequence, std::memory_order_release);
+			}
+
+			bool Snapshot(uint64_t expectedSequence, AugmentedPose& pose)
+			{
+				if (SharedWord(sequence).load(std::memory_order_acquire) != expectedSequence) return false;
+				PoseWords copy;
+				for (size_t i = 0; i < words.size(); ++i)
+					copy[i] = SharedWord(words[i]).load(std::memory_order_relaxed);
+				std::atomic_thread_fence(std::memory_order_acquire);
+				if (SharedWord(sequence).load(std::memory_order_relaxed) != expectedSequence) return false;
+				std::memcpy(&pose, copy.data(), sizeof(pose));
+				return true;
+			}
+		};
 
 		struct ShmemData
 		{
-			std::atomic<uint64_t> index;
-			AugmentedPose poses[BUFFERED_SAMPLES];
+			uint64_t index;
+			uint64_t sessionStart;
+			PoseSlot poses[BUFFERED_SAMPLES];
 		};
+		static_assert(std::is_trivial_v<ShmemData>);
 
-	private:
 		HANDLE hMapFile;
+		HANDLE writerClaim = nullptr;
 		ShmemData* pData;
 		uint64_t cursor;
+		uint64_t lastSessionStart = 0;
 		SRWLOCK writeLock = SRWLOCK_INIT;
 
 		AugmentedPose lastPose[vr::k_unMaxTrackedDeviceCount] = {0};
+
+		ShmemData* MapPoses(DWORD access) const
+		{
+			void* view = MapViewOfFile(hMapFile, access, 0, 0, sizeof(ShmemData));
+			return view ? ::new (view) ShmemData : nullptr;
+		}
 
 		std::string LastErrorString(DWORD lastError)
 		{
@@ -434,25 +437,44 @@ namespace protocol {
 
 		~DriverPoseShmem() { Close(); }
 
+		DriverPoseShmem(const DriverPoseShmem&) = delete;
+		DriverPoseShmem& operator=(const DriverPoseShmem&) = delete;
+
 		void Close()
 		{
 			if (pData) UnmapViewOfFile(pData);
 			if (hMapFile && hMapFile != INVALID_HANDLE_VALUE) CloseHandle(hMapFile);
+			if (writerClaim) CloseHandle(writerClaim);
 			pData = nullptr;
 			hMapFile = INVALID_HANDLE_VALUE;
+			writerClaim = nullptr;
+			cursor = 0;
+			lastSessionStart = 0;
+			std::memset(lastPose, 0, sizeof(lastPose));
 		}
 
 		bool Create(LPCSTR segment_name)
 		{
 			Close();
 
+			const std::string writerName = std::string(segment_name) + ".writer";
+			writerClaim = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 1, writerName.c_str());
+			if (!writerClaim) return false;
+			if (GetLastError() == ERROR_ALREADY_EXISTS) {
+				Close();
+				return false;
+			}
+
 			hMapFile = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(ShmemData), segment_name);
+			if (hMapFile) pData = MapPoses(FILE_MAP_WRITE);
+			if (!pData) {
+				Close();
+				return false;
+			}
 
-			if (!hMapFile) return false;
-
-			pData = reinterpret_cast<ShmemData*>(MapViewOfFile(hMapFile, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(ShmemData)));
-
-			return !!pData;
+			const uint64_t start = SharedWord(pData->index).load(std::memory_order_acquire);
+			SharedWord(pData->sessionStart).store(start, std::memory_order_release);
+			return true;
 		}
 
 
@@ -460,13 +482,13 @@ namespace protocol {
 		{
 			Close();
 
-			hMapFile = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, segment_name);
+			hMapFile = OpenFileMappingA(FILE_MAP_READ, FALSE, segment_name);
 
 			if (!hMapFile) {
 				throw std::runtime_error("Failed to open pose data shared memory segment: " + LastErrorString(GetLastError()));
 			}
 
-			pData = reinterpret_cast<ShmemData*>(MapViewOfFile(hMapFile, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(ShmemData)));
+			pData = MapPoses(FILE_MAP_READ);
 
 			if (!pData) {
 				throw std::runtime_error("Failed to map pose data shared memory segment: " + LastErrorString(GetLastError()));
@@ -481,20 +503,22 @@ namespace protocol {
 		{
 			if (!pData) throw std::runtime_error("Not open");
 
-			uint64_t cur_index = pData->index.load(std::memory_order_acquire);
-			if (cur_index < cursor || cur_index - cursor > BUFFERED_SAMPLES / 2) {
-				if (cur_index < BUFFERED_SAMPLES / 2)
-					cursor = cur_index;
-				else
-					cursor = cur_index - BUFFERED_SAMPLES / 2;
+			const uint64_t end = SharedWord(pData->index).load(std::memory_order_acquire);
+			const uint64_t start = SharedWord(pData->sessionStart).load(std::memory_order_acquire);
+			if (lastSessionStart != start) {
+				std::memset(lastPose, 0, sizeof(lastPose));
+				lastSessionStart = start;
 			}
+			if (cursor < start) cursor = start;
+			if (end > cursor && end - cursor > BUFFERED_SAMPLES / 2) cursor = end - BUFFERED_SAMPLES / 2;
 
-			while (cursor < cur_index) {
-				cb(pData->poses[cursor % BUFFERED_SAMPLES]);
-				cursor++;
+			for (; cursor < end; ++cursor) {
+				AugmentedPose snapshot;
+				if (pData->poses[cursor % BUFFERED_SAMPLES].Snapshot(cursor + 1, snapshot) &&
+				    cursor >= SharedWord(pData->sessionStart).load(std::memory_order_acquire)) {
+					cb(snapshot);
+				}
 			}
-
-			std::atomic_thread_fence(std::memory_order_release);
 		}
 
 		bool GetPose(int index, vr::DriverPose_t& pose, LARGE_INTEGER* pSampleTime = NULL)
@@ -512,20 +536,24 @@ namespace protocol {
 			return true;
 		}
 
-		void SetPose(int index, const vr::DriverPose_t& pose)
+		void SetPose(int index, const vr::DriverPose_t& pose, uint32_t referenceBasisGeneration = 0, int64_t callbackTime = 0)
 		{
 			if (index < 0 || index >= (int)vr::k_unMaxTrackedDeviceCount) return;
-			if (pData == nullptr) return;
+			if (!writerClaim || !pData) return;
 
 			AugmentedPose augPose = {0};
 			augPose.deviceId = index;
 			augPose.pose = pose;
-			QueryPerformanceCounter(&augPose.sample_time);
+			augPose.referenceBasisGeneration = referenceBasisGeneration;
+			augPose.sample_time.QuadPart = callbackTime;
+			if (callbackTime == 0) QueryPerformanceCounter(&augPose.sample_time);
 
+			PoseWords words;
+			std::memcpy(words.data(), &augPose, sizeof(augPose));
 			AcquireSRWLockExclusive(&writeLock);
-			const uint64_t slot = pData->index.load(std::memory_order_relaxed);
-			pData->poses[slot % BUFFERED_SAMPLES] = augPose;
-			pData->index.store(slot + 1, std::memory_order_release);
+			const uint64_t slot = SharedWord(pData->index).load(std::memory_order_relaxed);
+			pData->poses[slot % BUFFERED_SAMPLES].Publish(slot + 1, words);
+			SharedWord(pData->index).store(slot + 1, std::memory_order_release);
 			ReleaseSRWLockExclusive(&writeLock);
 		}
 	};

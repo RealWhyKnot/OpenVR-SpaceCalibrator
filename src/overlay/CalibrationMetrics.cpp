@@ -1,18 +1,20 @@
 #include "stdafx.h"
 #include "CalibrationMetrics.h"
+#include "HeadLockController.h"
 #include "Version.h"
 #include <shlobj_core.h>
 #include <algorithm>
 #include <cstring>
+#include <cwchar>
 #include <fstream>
 #include <vector>
 
 namespace Metrics {
 	double TimeSpan = 30, CurrentTime = 0;
 
-	TimeSeries<Eigen::Vector3d> posOffset_rawComputed; // , rotOffset_rawComputed;
-	TimeSeries<Eigen::Vector3d> posOffset_currentCal;  // , rotOffset_currentCal;
-	TimeSeries<Eigen::Vector3d> posOffset_lastSample;  // , rotOffset_lastSample;
+	TimeSeries<Eigen::Vector3d> posOffset_rawComputed;
+	TimeSeries<Eigen::Vector3d> posOffset_currentCal;
+	TimeSeries<Eigen::Vector3d> posOffset_lastSample;
 	TimeSeries<Eigen::Vector3d> posOffset_byRelPose;
 
 	TimeSeries<double> error_rawComputed, error_currentCal, error_byRelPose, error_currentCalRelPose;
@@ -22,7 +24,6 @@ namespace Metrics {
 
 	TimeSeries<AppliedSolve> calibrationApplied;
 
-	// https://stackoverflow.com/a/17827724
 	bool IsBrowsePath(const std::wstring& path)
 	{
 		return (path == L"." || path == L"..");
@@ -35,23 +36,18 @@ namespace Metrics {
 		sh = FindFirstFile((path + L"\\*").c_str(), &data);
 
 		if (sh == INVALID_HANDLE_VALUE) {
-			// We should probably return an error, but we don't for the sake of minimising memory allocations
 			return size;
 		}
 
 		do {
-			// skip current and parent
 			if (!IsBrowsePath(data.cFileName)) {
-				// if found object is ...
 				if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == FILE_ATTRIBUTE_DIRECTORY)
-					// directory, then search it recursievly
 					size = CalculateDirSize(path + L"\\" + data.cFileName, size);
 				else
-					// otherwise get object size and add it to directory size
 					size += (uint64_t)(data.nFileSizeHigh * (MAXDWORD) + data.nFileSizeLow);
 			}
 
-		} while (FindNextFile(sh, &data)); // do
+		} while (FindNextFile(sh, &data));
 
 		FindClose(sh);
 
@@ -88,6 +84,14 @@ namespace Metrics {
 	static std::ofstream logFile;
 	static bool logFileIsOpen = false;
 	static bool failedToOpenLogFile = false;
+	static double lastFlush = 0.0;
+	static protocol::HeadLockStatus headLockStatus{};
+	static HeadLockLog headLockLog;
+	static bool haveHeadLockStatus = false;
+	static uint64_t appliedGeneration = 0;
+	static long long shadowGeneration = 0;
+	static bool calibrationFrozen = false;
+	static uint8_t pairStatus = 0;
 
 	struct CsvField
 	{
@@ -109,6 +113,11 @@ namespace Metrics {
 			s << n.last()(2);                                                                                                              \
 		}                                                                                                                                  \
 	}
+
+	static const char* const headLockCsvHeader =
+	    "headLockState,headLockReason,headLockInnovationMm,headLockInnovationDeg,headLockDriftMm,headLockDriftDeg,"
+	    "headLockRebaseMm,headLockRebaseDeg,headLockRebaseGeneration,headLockHolds,headLockQuarantines,appliedGeneration,shadowGeneration,"
+	    "calibrationFrozen,pairState";
 
 	static const CsvField fields[] = {{"Timestamp", [](auto& s) { s << CurrentTime; }},
 
@@ -204,7 +213,8 @@ namespace Metrics {
 			return false;
 		}
 
-		PruneLogs(path, prefix, kLogKeepSeconds, kLogKeepBytes);
+		const uint64_t segment = std::wcscmp(prefix, L"spacecal_replay") == 0 ? kReplaySegmentBytes : kCsvSegmentBytes;
+		PruneLogs(path, prefix, kLogKeepSeconds, kLogKeepBytes - segment);
 
 		SYSTEMTIME now{};
 		GetSystemTime(&now);
@@ -224,9 +234,13 @@ namespace Metrics {
 		path += &dateBuf[0];
 		path += L'T';
 		path += &timeBuf[0];
-		path += L".txt";
+		static uint32_t segmentId = 0;
+		wchar_t suffix[64];
+		swprintf_s(suffix, L".%03u-%lu-%u.txt", (unsigned)now.wMilliseconds, GetCurrentProcessId(), ++segmentId);
+		path += suffix;
 
-		out.open(path);
+		out.clear();
+		out.open(path, std::ios::binary);
 		return !out.fail();
 	}
 
@@ -240,7 +254,7 @@ namespace Metrics {
 			if (i > 0) logFile << ",";
 			logFile << fields[i].name;
 		}
-		logFile << "\n";
+		logFile << ',' << headLockCsvHeader << '\n';
 
 		logFileIsOpen = true;
 
@@ -260,6 +274,10 @@ namespace Metrics {
 		}
 
 		if (failedToOpenLogFile) return false;
+		if (logFileIsOpen && logFile.tellp() >= static_cast<std::streamoff>(kCsvSegmentBytes)) {
+			logFile.close();
+			logFileIsOpen = false;
+		}
 		if (!logFileIsOpen && !OpenLogFile()) {
 			failedToOpenLogFile = true;
 			return false;
@@ -275,17 +293,60 @@ namespace Metrics {
 		logFile.flush();
 	}
 
-	void WriteLogEntry()
+	static void WriteLogRow(double time, const char* annotation = nullptr)
 	{
 		if (!CheckLogOpen()) return;
-
-		if (logFileIsOpen) {
-			for (int i = 0; i < sizeof fields / sizeof fields[0]; i++) {
-				if (i > 0) logFile << ",";
+		if (annotation) {
+			logFile << "# [" << time << "] " << annotation << "\n";
+			logFile << time;
+			for (size_t i = 1; i < std::size(fields); ++i)
+				logFile << ',';
+		}
+		else {
+			for (size_t i = 0; i < std::size(fields); ++i) {
+				if (i > 0) logFile << ',';
 				fields[i].writer(logFile);
 			}
-			logFile << "\n";
 		}
-		logFile.flush();
+		const auto& s = headLockStatus;
+		logFile << ',' << int(s.state) << ',' << int(s.reason) << ',' << s.innovationMm << ',' << s.innovationDeg << ',' << s.deltaMm << ','
+		        << s.deltaDeg << ',' << s.rebaseMm << ',' << s.rebaseDeg << ',' << s.rebaseGeneration << ',' << s.holds << ','
+		        << s.flyawayRejects << ',' << appliedGeneration << ',' << shadowGeneration << ',' << calibrationFrozen << ','
+		        << int(pairStatus) << '\n';
+		const double now = timestamp();
+		if (annotation || now - lastFlush >= 1.0) {
+			logFile.flush();
+			lastFlush = now;
+		}
+	}
+
+	void WriteLogEntry()
+	{
+		WriteLogRow(CurrentTime);
+	}
+
+	void NoteCalibrationGenerations(uint64_t applied, long long shadow, bool frozen, uint8_t pairState)
+	{
+		appliedGeneration = applied;
+		shadowGeneration = shadow;
+		calibrationFrozen = frozen;
+		pairStatus = pairState;
+	}
+
+	void NoteHeadLockStatus(const protocol::HeadLockStatus& status, double time)
+	{
+		const auto decision = headLockLog.Observe(status, time);
+		const bool rebased = haveHeadLockStatus && status.rebaseGeneration != headLockStatus.rebaseGeneration;
+		headLockStatus = status;
+		haveHeadLockStatus = true;
+		if (!decision.immediate && !decision.summary) return;
+		char line[320];
+		snprintf(line, sizeof line,
+		         "Head-Lock %s%s (%s), innovation %.1f mm / %.2f deg, drift %.1f mm / %.2f deg, rebase %.1f mm / %.2f deg, %u transitions, "
+		         "%u holds, %u tracker quarantines",
+		         rebased ? "origin rebase, " : "", spacecal::HeadLockDriverStateName(status.state),
+		         spacecal::HeadLockHoldReasonName(status.reason), status.innovationMm, status.innovationDeg, status.deltaMm,
+		         status.deltaDeg, status.rebaseMm, status.rebaseDeg, decision.transitions, status.holds, status.flyawayRejects);
+		WriteLogRow(timestamp(), line);
 	}
 }

@@ -376,6 +376,7 @@ namespace {
 			return ctl.Phase() == HeadLockPhase::Locked;
 		};
 		const auto slip = [&]() {
+			o.mount.translation().x() += 0.020;
 			o.mountReplaced = true;
 			now += 0.5;
 			o.time = now;
@@ -453,6 +454,7 @@ namespace {
 		};
 
 		CHECK(lockWithin(10.0) > 0.0);
+		o.mount.translation().x() += 0.020;
 		o.mountReplaced = true;
 		CHECK(step() == HeadLockController::Action::Unlock);
 		o.mountReplaced = false;
@@ -517,6 +519,7 @@ namespace {
 		CHECK(ctl.Report(now).stage == spacecal::HeadLockStage::Locked);
 		CHECK(ctl.Report(now).stageSeconds == 0.0);
 
+		o.mount.translation().x() += 0.020;
 		o.mountReplaced = true;
 		CHECK(step() == HeadLockController::Action::Unlock);
 		o.mountReplaced = false;

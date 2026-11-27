@@ -111,7 +111,6 @@ target_include_directories(SpaceCalibratorDriver
     PRIVATE ${CMAKE_SOURCE_DIR}/src/driver
 	PRIVATE ${OPENVR_LIB_DIR}
 	PRIVATE ${CMAKE_SOURCE_DIR}/lib/openvr/headers
-	PRIVATE ${CMAKE_SOURCE_DIR}/lib/minhook/include
     PRIVATE ${CMAKE_SOURCE_DIR}/lib
     PRIVATE ${CMAKE_SOURCE_DIR}/lib/Eigen)
 

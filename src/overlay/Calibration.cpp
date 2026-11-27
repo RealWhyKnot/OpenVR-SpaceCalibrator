@@ -27,11 +27,11 @@ static protocol::DriverPoseShmem shmem;
 static spacecal::DriverRequestCache driverState;
 static spacecal::HeadLockController headLock;
 static double headLockLastPoll = -1.0e9;
-static double headLockLastNote = -1.0e9;
-static uint8_t headLockNotedState = protocol::HeadLockOff;
-static uint8_t headLockNotedReason = protocol::HeadLockReasonNone;
 static constexpr double kHeadLockPollSeconds = 0.25;
-static constexpr double kHeadLockNoteSeconds = 30.0;
+static spacecal::PoseCallbacks poseCallbacks[vr::k_unMaxTrackedDeviceCount];
+static uint32_t driverBasisGeneration = 0;
+static uint64_t appliedCalibrationGeneration = 0;
+static void PollHeadLockStatus(double time);
 static double lastFullProfileApply = -1.0e9;
 static constexpr double kFullProfileApplySeconds = 30.0;
 
@@ -68,15 +68,27 @@ namespace {
 		Metrics::WriteLogAnnotation(buf);
 	}
 
-	bool CollectSample(const CalibrationContext& ctx)
+	double PoseClockSeconds(int64_t ticks)
+	{
+		static const double frequency = [] {
+			LARGE_INTEGER freq;
+			QueryPerformanceFrequency(&freq);
+			return static_cast<double>(freq.QuadPart);
+		}();
+		return ticks / frequency;
+	}
+
+	bool CollectSample(const CalibrationContext& ctx, spacecal::PairAvailability& availability)
 	{
 		vr::DriverPose_t reference = ctx.devicePoses[ctx.referenceID];
 		vr::DriverPose_t target = ctx.devicePoses[ctx.targetID];
 
 		static spacecal::SampleVerdict lastReferenceVerdict = spacecal::SampleVerdict::Use;
 		static spacecal::SampleVerdict lastTargetVerdict = spacecal::SampleVerdict::Use;
-		const spacecal::SampleVerdict referenceVerdict = spacecal::ClassifySamplePose(reference);
-		const spacecal::SampleVerdict targetVerdict = spacecal::ClassifySamplePose(target);
+		const spacecal::SampleVerdict referenceVerdict =
+		    reference.deviceIsConnected ? spacecal::ClassifySamplePose(reference) : spacecal::SampleVerdict::Lost;
+		const spacecal::SampleVerdict targetVerdict =
+		    target.deviceIsConnected ? spacecal::ClassifySamplePose(target) : spacecal::SampleVerdict::Lost;
 		AnnotatePoseHealth("reference", lastReferenceVerdict, referenceVerdict, reference);
 		AnnotatePoseHealth("target", lastTargetVerdict, targetVerdict, target);
 
@@ -98,11 +110,16 @@ namespace {
 			}
 			return false;
 		}
-		if (referenceVerdict != spacecal::SampleVerdict::Use || targetVerdict != spacecal::SampleVerdict::Use) {
-			return false;
-		}
+		if (referenceVerdict != spacecal::SampleVerdict::Use || targetVerdict != spacecal::SampleVerdict::Use) return false;
 
-		// Apply tracker offsets
+		LARGE_INTEGER now;
+		QueryPerformanceCounter(&now);
+		spacecal::MatchedPoses pair;
+		availability = poseCallbacks[ctx.referenceID].Match(poseCallbacks[ctx.targetID], PoseClockSeconds(now.QuadPart), pair);
+		if (availability != spacecal::PairAvailability::Fresh) return false;
+		reference = pair.reference;
+		target = pair.target;
+
 		if (CalCtx.state == CalibrationState::Continuous || CalCtx.state == CalibrationState::ContinuousStandby) {
 			reference.vecPosition[0] += ctx.continuousCalibrationOffset.x();
 			reference.vecPosition[1] += ctx.continuousCalibrationOffset.y();
@@ -110,9 +127,19 @@ namespace {
 		}
 
 		headLockPair = Sample(ConvertPose(reference), ConvertPose(target), glfwGetTime());
-		calibration.PushSample(headLockPair);
-
-		return true;
+		using spacecal::headlock::PairState;
+		const PairState previous = calibration.PairStatus();
+		const bool accepted = calibration.PushSample(headLockPair, pair.referenceTime, pair.targetTime);
+		const PairState state = calibration.PairStatus();
+		if (state != previous) {
+			if (state == PairState::OriginPending) Metrics::WriteLogAnnotation("Head-Lock origin change pending");
+			if (state == PairState::OriginTimeout) Metrics::WriteLogAnnotation("Head-Lock origin change timed out");
+			if (state == PairState::TrackerQuarantine) Metrics::WriteLogAnnotation("Tracker excursion quarantined");
+			if (previous == PairState::TrackerQuarantine && state == PairState::Accept)
+				Metrics::WriteLogAnnotation("Tracker excursion quarantine cleared");
+		}
+		if (accepted) headLockPair = calibration.LastSample();
+		return accepted;
 	}
 
 	bool AssignTargets()
@@ -243,6 +270,11 @@ void DisconnectDriver()
 	shmem.Close();
 	driverState.Clear();
 	headLock.ClearDriverStatus();
+	for (auto& callback : poseCallbacks)
+		callback = {};
+	driverBasisGeneration = 0;
+	calibration.SetReferenceBasis({});
+	headLockLastPoll = -1.0e9;
 }
 
 static void SendDriverState(const protocol::Request& request)
@@ -337,7 +369,6 @@ static void ScanAndApplyProfileImpl(CalibrationContext& ctx)
 			ApplyTrackingSystemFixups(id, deviceClass, trackingSystem);
 
 			if (trackingSystem != ctx.referenceTrackingSystem) {
-				// Currently using an HMD with a different tracking system than the calibration.
 				ctx.enabled = false;
 			}
 
@@ -368,8 +399,6 @@ static void ScanAndApplyProfileImpl(CalibrationContext& ctx)
 		uint32_t quadCount = 0;
 		vr::VRChaperoneSetup()->GetLiveCollisionBoundsInfo(nullptr, &quadCount);
 
-		// Heuristic: when SteamVR resets to a blank-ish chaperone, it uses empty geometry,
-		// but manual adjustments (e.g. via a play space mover) will not touch geometry.
 		if (quadCount != ctx.chaperone.geometry.size()) {
 			ApplyChaperoneBounds();
 		}
@@ -419,7 +448,7 @@ bool QuerySmoothingStats(uint32_t id, protocol::SmoothingStats& stats)
 
 static void PollHeadLockStatus(double time)
 {
-	if (!headLock.StatusWanted() || !Driver.IsConnected()) return;
+	if (!Driver.IsConnected() || !headLock.StatusWanted()) return;
 	if (time - headLockLastPoll < kHeadLockPollSeconds) return;
 	headLockLastPoll = time;
 	try {
@@ -428,22 +457,7 @@ static void PollHeadLockStatus(double time)
 		if (response.type != protocol::ResponseHeadLockStatus) return;
 		const protocol::HeadLockStatus& status = response.headLockStatus;
 		headLock.NoteDriverStatus(status, time);
-		char line[200];
-		if (status.state != headLockNotedState || status.reason != headLockNotedReason) {
-			headLockNotedState = status.state;
-			headLockNotedReason = status.reason;
-			headLockLastNote = time;
-			snprintf(line, sizeof line, "head-lock driver %s (%s), correction %.1f mm / %.2f deg",
-			         spacecal::HeadLockDriverStateName(status.state), spacecal::HeadLockHoldReasonName(status.reason), status.deltaMm,
-			         status.deltaDeg);
-			Metrics::WriteLogAnnotation(line);
-		}
-		else if (status.state == protocol::HeadLockLocked && time - headLockLastNote >= kHeadLockNoteSeconds) {
-			headLockLastNote = time;
-			snprintf(line, sizeof line, "head-lock correction %.1f mm / %.2f deg, tracker age %.0f ms, %u holds", status.deltaMm,
-			         status.deltaDeg, status.trackerAgeMs, (unsigned)status.holds);
-			Metrics::WriteLogAnnotation(line);
-		}
+		Metrics::NoteHeadLockStatus(status, time);
 	}
 	catch (const std::runtime_error& e) {
 		VRSessionDriverLost(glfwGetTime(), e.what());
@@ -454,6 +468,7 @@ static void HeadLockHandOff(CalibrationContext& ctx, const spacecal::HeadLockRel
 {
 	if (!release.released) return;
 	if (release.handedBack) {
+		++appliedCalibrationGeneration;
 		ctx.calibratedRotation = calibration.EulerRotation();
 		ctx.calibratedTranslation = calibration.Transformation().translation() * 100.0;
 	}
@@ -573,7 +588,6 @@ void CalibrationTick(double time)
 		ctx.ClearLogOnMessage();
 
 		if (CalCtx.requireTriggerPressToApply && (time - ctx.timeLastAssign) > 10) {
-			// rescan devices every 10 seconds or so if we are using controller data
 			ctx.timeLastAssign = time;
 			AssignTargets();
 		}
@@ -586,21 +600,19 @@ void CalibrationTick(double time)
 	shmem.ReadNewPoses([&](const protocol::DriverPoseShmem::AugmentedPose& augmented_pose) {
 		if (augmented_pose.deviceId >= 0 && augmented_pose.deviceId < vr::k_unMaxTrackedDeviceCount) {
 			ctx.devicePoses[augmented_pose.deviceId] = augmented_pose.pose;
+			const double callbackTime = PoseClockSeconds(augmented_pose.sample_time.QuadPart);
+			poseCallbacks[augmented_pose.deviceId].Push(spacecal::DevicePoseTime(callbackTime, augmented_pose.pose), augmented_pose.pose,
+			                                            augmented_pose.referenceBasisGeneration);
+			if (augmented_pose.deviceId == ctx.referenceID && augmented_pose.referenceBasisGeneration != driverBasisGeneration) {
+				driverBasisGeneration = augmented_pose.referenceBasisGeneration;
+				calibration.SetReferenceBasis({}, driverBasisGeneration != 0);
+			}
 			lastPoseReadTime[augmented_pose.deviceId] = time;
 		}
 	});
 	RefreshPoseHealth(ctx, time);
 
-	// check for non-updating headset tracking space (caused by quest out of bounds or taken off head for example) and abort everything for
-	// this tick
-	auto p = ctx.devicePoses[vr::k_unTrackedDeviceIndex_Hmd].vecPosition;
-	if ((p[0] == 0.0 && p[1] == 0.0 && p[2] == 0.0) || (ctx.xprev == p[0] && ctx.yprev == p[1] && ctx.zprev == p[2])) {
-		// std::cerr << "HMD tracking didn't update, skipping update" << std::endl;
-		return;
-	}
-	ctx.xprev = (float)p[0];
-	ctx.yprev = (float)p[1];
-	ctx.zprev = (float)p[2];
+	PollHeadLockStatus(time);
 
 	if (ctx.state == CalibrationState::None || ctx.state == CalibrationState::ContinuousStandby ||
 	    (ctx.state == CalibrationState::Continuous && !calibration.isValid())) {
@@ -688,7 +700,6 @@ void CalibrationTick(double time)
 			fail(kFailureTargetNotTracking);
 		}
 
-		// @TOOD: Determine if the tracking is jittery
 		if (calibration.ReferenceJitter() > ctx.jitterThreshold) {
 			CalCtx.Log("Reference device is not tracking\n");
 			fail(kFailureReferenceNotTracking);
@@ -699,7 +710,6 @@ void CalibrationTick(double time)
 		}
 
 		if (ok) {
-			// ResetAndDisableOffsets(ctx.targetID);
 			ctx.state = CalibrationState::Rotation;
 			ctx.wantedUpdateInterval = 0.0;
 
@@ -718,7 +728,19 @@ void CalibrationTick(double time)
 		return;
 	}
 
-	const bool collected = CollectSample(ctx);
+	const bool driverBasisExpected = headLock.Frozen() || headLock.HandbackActive();
+	calibration.SetPairPolicy(true, driverBasisExpected, driverBasisExpected);
+	auto availability = spacecal::PairAvailability::Gap;
+	const bool collected = CollectSample(ctx, availability);
+	static bool collecting = true;
+	if (availability == spacecal::PairAvailability::Gap) {
+		calibration.InterruptSamples();
+		if (collecting && calibration.observer) calibration.observer->OnGap();
+		collecting = false;
+	}
+	else if (availability == spacecal::PairAvailability::Fresh) {
+		collecting = true;
+	}
 	HeadLockStep(ctx, time, collected);
 	if (!collected) {
 		return;
@@ -738,10 +760,8 @@ void CalibrationTick(double time)
 		for (int i = 0; i < CalCtx.MAX_CONTROLLERS; i++) {
 			if (CalCtx.controllerIDs[i] >= 0) {
 				vr::VRSystem()->GetControllerState(CalCtx.controllerIDs[i], &state, sizeof(state));
-				triggerPressed &= state.rAxis[vr::k_eControllerAxis_TrackPad /* matches trigger on Index controllers?? */].x > 0.75f ||
-				                  state.rAxis[vr::k_eControllerAxis_Trigger].x > 0.75f;
-				// printf("Controller %d tracpad: %f\n", i, state.rAxis[vr::k_eControllerAxis_TrackPad].x);
-				// printf("Controller %d trigger: %f\n", i, state.rAxis[vr::k_eControllerAxis_Trigger].x);
+				triggerPressed &=
+				    state.rAxis[vr::k_eControllerAxis_TrackPad].x > 0.75f || state.rAxis[vr::k_eControllerAxis_Trigger].x > 0.75f;
 				if (!triggerPressed) {
 					break;
 				}
@@ -780,6 +800,7 @@ void CalibrationTick(double time)
 
 	if (calibration.isValid()) {
 		if (!headLock.Frozen()) {
+			if (solved) ++appliedCalibrationGeneration;
 			ctx.calibratedRotation = calibration.EulerRotation();
 			ctx.calibratedTranslation = calibration.Transformation().translation() * 100.0;
 		}
@@ -816,6 +837,8 @@ void CalibrationTick(double time)
 	double duration = (end_time.QuadPart - start_time.QuadPart) / (double)freq.QuadPart;
 	Metrics::computationTime.Push(duration * 1000.0);
 
+	Metrics::NoteCalibrationGenerations(appliedCalibrationGeneration, calibration.FilterBatches(), headLock.Frozen(),
+	                                    static_cast<uint8_t>(calibration.PairStatus()));
 	Metrics::WriteLogEntry();
 
 	if (CalCtx.state != CalibrationState::Continuous) {

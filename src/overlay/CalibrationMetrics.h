@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Protocol.h"
+
 #include <cstdint>
 #include <deque>
 #include <iosfwd>
@@ -43,9 +45,9 @@ namespace Metrics {
 	};
 
 
-	extern TimeSeries<Eigen::Vector3d> posOffset_rawComputed; // , rotOffset_rawComputed;
-	extern TimeSeries<Eigen::Vector3d> posOffset_currentCal;  // , rotOffset_currentCal;
-	extern TimeSeries<Eigen::Vector3d> posOffset_lastSample;  // , rotOffset_lastSample;
+	extern TimeSeries<Eigen::Vector3d> posOffset_rawComputed;
+	extern TimeSeries<Eigen::Vector3d> posOffset_currentCal;
+	extern TimeSeries<Eigen::Vector3d> posOffset_lastSample;
 	extern TimeSeries<Eigen::Vector3d> posOffset_byRelPose;
 
 	extern TimeSeries<double> error_rawComputed, error_currentCal, error_byRelPose, error_currentCalRelPose;
@@ -68,6 +70,56 @@ namespace Metrics {
 
 	inline constexpr uint64_t kLogKeepSeconds = 14ULL * 24ULL * 3600ULL;
 	inline constexpr uint64_t kLogKeepBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+
+	inline constexpr uint64_t kCsvSegmentBytes = 12ULL * 1024ULL * 1024ULL;
+	inline constexpr uint64_t kReplaySegmentBytes = 64ULL * 1024ULL * 1024ULL;
+
+	struct HeadLockLogDecision
+	{
+		bool immediate = false;
+		bool summary = false;
+		uint32_t transitions = 0;
+	};
+
+	class HeadLockLog
+	{
+	public:
+		HeadLockLogDecision Observe(const protocol::HeadLockStatus& status, double time)
+		{
+			const auto ordinary = [](uint8_t state) {
+				return state == protocol::HeadLockLocked || state == protocol::HeadLockLocking;
+			};
+			const bool changed = status.state != last_.state || status.reason != last_.reason;
+			if (changed && ordinary(status.state) && ordinary(last_.state)) ++transitions_;
+			const bool holdChanged = changed && (status.state == protocol::HeadLockHolding || last_.state == protocol::HeadLockHolding);
+			holdPending_ |= holdChanged || status.holds != last_.holds || status.flyawayRejects != last_.flyawayRejects;
+			const bool flushHold = holdPending_ && time - lastHoldFlush_ >= 1.0;
+			const bool lifecycle = changed && !holdChanged && (!ordinary(status.state) || !ordinary(last_.state));
+			const bool immediate = lifecycle || status.rebaseGeneration != last_.rebaseGeneration || flushHold;
+			const bool summary = ordinary(status.state) && time - lastSummary_ >= 30.0;
+			last_ = status;
+			if (holdPending_ && immediate) {
+				lastHoldFlush_ = time;
+				holdPending_ = false;
+			}
+			const uint32_t count = transitions_;
+			if (summary || immediate) {
+				lastSummary_ = time;
+				transitions_ = 0;
+			}
+			return {immediate, summary && !immediate, count};
+		}
+
+	private:
+		protocol::HeadLockStatus last_{};
+		double lastSummary_ = -1.0e9;
+		double lastHoldFlush_ = -1.0e9;
+		uint32_t transitions_ = 0;
+		bool holdPending_ = false;
+	};
+
+	void NoteHeadLockStatus(const protocol::HeadLockStatus& status, double time);
+	void NoteCalibrationGenerations(uint64_t applied, long long shadow, bool frozen, uint8_t pairState);
 
 	void PruneLogs(const std::wstring& folder, const wchar_t* prefix, uint64_t maxAgeSeconds, uint64_t maxBytes);
 	bool OpenLogStream(const wchar_t* prefix, std::ofstream& out);

@@ -5,10 +5,24 @@
 #endif
 
 #include <cmath>
+#include <cstdint>
+#include "HeadLockFilter.h"
 
 namespace spacecal {
 
-	inline constexpr double kStalePoseSec = 1.0;
+	inline constexpr double kStalePoseSec = headlock::kPairAgeSeconds;
+
+	inline double DevicePoseTime(double callbackTime, const vr::DriverPose_t& pose)
+	{
+		return callbackTime + (std::isfinite(pose.poseTimeOffset) ? pose.poseTimeOffset : 0.0);
+	}
+
+	inline bool FreshPosePair(double now, double referenceTime, double targetTime)
+	{
+		return std::isfinite(referenceTime) && std::isfinite(targetTime) && std::fabs(now - referenceTime) <= headlock::kPairAgeSeconds &&
+		       std::fabs(now - targetTime) <= headlock::kPairAgeSeconds &&
+		       std::fabs(referenceTime - targetTime) <= headlock::kPairSkewSeconds;
+	}
 
 	enum class SampleVerdict
 	{
@@ -49,6 +63,60 @@ namespace spacecal {
 		return SampleVerdict::Skip;
 	}
 
+	enum class PairAvailability
+	{
+		Gap,
+		Waiting,
+		Fresh
+	};
+
+	struct MatchedPoses
+	{
+		vr::DriverPose_t reference, target;
+		double referenceTime = 0.0, targetTime = 0.0;
+	};
+
+	class PoseCallbacks
+	{
+	public:
+		void Push(double time, const vr::DriverPose_t& pose, uint32_t referenceBasisGeneration)
+		{
+			const bool usable = pose.deviceIsConnected && ClassifySamplePose(pose) == SampleVerdict::Use;
+			if (!usable || (std::isfinite(latestTime_) && time - latestTime_ > kStalePoseSec) ||
+			    referenceBasisGeneration != basisGeneration_) {
+				gap_ = true;
+				history_.Clear();
+			}
+			basisGeneration_ = referenceBasisGeneration;
+			if (time > latestTime_) latestTime_ = time;
+			if (usable) history_.Push(time, pose);
+		}
+
+		PairAvailability Match(PoseCallbacks& target, double now, MatchedPoses& pair)
+		{
+			if (gap_ || target.gap_) {
+				gap_ = target.gap_ = false;
+				return PairAvailability::Gap;
+			}
+			if (std::fabs(now - latestTime_) > kStalePoseSec || std::fabs(now - target.latestTime_) > kStalePoseSec)
+				return PairAvailability::Gap;
+			const auto* tracking = target.history_.Nearest(target.latestTime_, target.consumedTime_ + headlock::kMinStep);
+			if (!tracking) return PairAvailability::Waiting;
+			const auto* reference = history_.Nearest(tracking->time, consumedTime_ + headlock::kMinStep);
+			if (!reference || !FreshPosePair(now, reference->time, tracking->time)) return PairAvailability::Waiting;
+			consumedTime_ = reference->time;
+			target.consumedTime_ = tracking->time;
+			pair = {reference->pose, tracking->pose, reference->time, tracking->time};
+			return PairAvailability::Fresh;
+		}
+
+	private:
+		headlock::PoseHistory<vr::DriverPose_t> history_;
+		double latestTime_ = -INFINITY, consumedTime_ = -INFINITY;
+		uint32_t basisGeneration_ = 0;
+		bool gap_ = false;
+	};
+
 	inline const char* SampleVerdictName(SampleVerdict verdict)
 	{
 		switch (verdict) {
@@ -62,7 +130,7 @@ namespace spacecal {
 	inline void ApplyRuntimePoseState(vr::DriverPose_t& pose, bool runtimeConnected, bool runtimePoseValid,
 	                                  vr::ETrackingResult runtimeResult)
 	{
-		if (runtimeConnected && runtimePoseValid) return;
+		if (runtimeConnected && runtimePoseValid && runtimeResult == vr::TrackingResult_Running_OK) return;
 		pose.deviceIsConnected = runtimeConnected;
 		pose.poseIsValid = false;
 		pose.result = runtimeResult;

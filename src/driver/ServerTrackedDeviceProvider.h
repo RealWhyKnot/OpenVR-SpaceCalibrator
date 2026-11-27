@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 
 namespace spacecal {
 
@@ -35,32 +36,20 @@ namespace spacecal {
 class ServerTrackedDeviceProvider : public vr::IServerTrackedDeviceProvider
 {
 public:
-	////// Start vr::IServerTrackedDeviceProvider functions
-
-	/** initializes the driver. This will be called before any other methods are called. */
 	virtual vr::EVRInitError Init(vr::IVRDriverContext* pDriverContext) override;
 
-	/** cleans up the driver right before it is unloaded */
 	virtual void Cleanup() override;
 
-	/** Returns the version of the ITrackedDeviceServerDriver interface used by this driver */
 	virtual const char* const* GetInterfaceVersions() { return vr::k_InterfaceVersions; }
 
-	/** Allows the driver do to some work in the main loop of the server. */
 	virtual void RunFrame() override;
 
-	/** Returns true if the driver wants to block Standby mode. */
 	virtual bool ShouldBlockStandbyMode() { return false; }
 
-	/** Called when the system is entering Standby mode. The driver should switch itself into whatever sort of low-power
-	 * state it has. */
 	virtual void EnterStandby() {}
 
-	/** Called when the system is leaving Standby mode. The driver should switch itself back to
-	full operation. */
 	virtual void LeaveStandby() {}
 
-	////// End vr::IServerTrackedDeviceProvider functions
 
 	ServerTrackedDeviceProvider() : server(this) {}
 	void SetDeviceTransform(const protocol::SetDeviceTransform& newTransform);
@@ -81,8 +70,14 @@ public:
 	}
 
 private:
+	vr::EVRInitError InitSession(vr::IVRDriverContext* context);
+	void CleanupSession();
+
+	std::mutex lifecycleMutex;
 	IPCServer server;
 	protocol::DriverPoseShmem shmem;
+	bool sessionActive = false;
+	bool retainedHookState = false;
 
 	enum DeltaSize
 	{
@@ -149,6 +144,7 @@ private:
 	};
 
 	DeviceTransform transforms[vr::k_unMaxTrackedDeviceCount];
+	std::mutex poseMutexes[vr::k_unMaxTrackedDeviceCount];
 
 	DeltaSize currentDeltaSpeed[vr::k_unMaxTrackedDeviceCount];
 
@@ -166,6 +162,7 @@ private:
 		double pos[3] = {0.0, 0.0, 0.0};
 		double rot[4] = {1.0, 0.0, 0.0, 0.0};
 		int64_t qpc = 0;
+		double poseSeconds = 0.0;
 		uint8_t healthy = 0;
 		uint8_t calibrated = 0;
 		uint8_t _pad[6] = {};
@@ -193,6 +190,9 @@ private:
 		uint32_t appliedGeneration = 0;
 		protocol::HeadLockConfig config{};
 		spacecal::headlock::Pose mount;
+		spacecal::headlock::Pose rawOrigin;
+		bool haveRawOrigin = false;
+		double originHintUntil = 0.0;
 		spacecal::headlock::Vec3 offset;
 		uint32_t trackerId = UINT32_MAX;
 		TrackerSnapshot snapshot;
@@ -209,12 +209,13 @@ private:
 	spacecal::Seqlock<HeadLockDesired> headLockCfgLock;
 	spacecal::Seqlock<protocol::HeadLockStatus> headLockStatusLock;
 	spacecal::Seqlock<TrackerSnapshot> trackerSnapshots[vr::k_unMaxTrackedDeviceCount];
+	std::atomic<int64_t> headLockOriginEvent{0};
 	std::atomic<uint32_t> headLockTracker{UINT32_MAX};
 	int64_t (*headLockClock)() = nullptr;
 
 	int64_t HeadLockNow() const;
 	void ApplyHeadLockConfig(const HeadLockDesired& desired);
-	void StepHeadLock(vr::DriverPose_t& pose);
+	bool StepHeadLock(vr::DriverPose_t& pose, int64_t now);
 	void PublishHeadLockStatus(const protocol::HeadLockStatus& status, int64_t now, bool force);
 	void PublishTrackerSnapshot(const DeviceTransform& device, uint32_t openVRID, const vr::DriverPose_t& pose);
 

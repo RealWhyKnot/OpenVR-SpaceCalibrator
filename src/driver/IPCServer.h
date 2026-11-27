@@ -18,7 +18,7 @@ public:
 	IPCServer(ServerTrackedDeviceProvider* driver) : driver(driver) {}
 	~IPCServer();
 
-	void Run();
+	bool Run();
 	void Stop();
 
 private:
@@ -37,11 +37,14 @@ private:
 	PipeInstance* CreatePipeInstance(HANDLE pipe);
 	void ClosePipeInstance(PipeInstance* pipeInst);
 
-	static void RunThread(IPCServer* _this);
-	static bool CreateAndConnectInstance(LPOVERLAPPED overlap, HANDLE& pipe, bool& connectPending);
+	static void RunThread(IPCServer* server, HANDLE nextPipe, bool connectPending);
+	static bool CreateAndConnectInstance(OVERLAPPED& overlap, HANDLE& pipe, bool& connectPending, bool first = false);
 	static void WINAPI CompletedReadCallback(DWORD err, DWORD bytesRead, LPOVERLAPPED overlap);
 	static void WINAPI CompletedWriteCallback(DWORD err, DWORD bytesWritten, LPOVERLAPPED overlap);
 
+	std::thread (*startWorker)(IPCServer*, HANDLE, bool) = [](IPCServer* server, HANDLE pipe, bool pending) {
+		return std::thread(RunThread, server, pipe, pending);
+	};
 	std::thread mainThread;
 
 	std::atomic<bool> stop{false};
@@ -49,6 +52,7 @@ private:
 	std::set<PipeInstance*> pipes;
 	HANDLE connectEvent = nullptr;
 	HANDLE stopEvent = nullptr;
+	OVERLAPPED connectOverlap{};
 
 	ServerTrackedDeviceProvider* driver;
 };

@@ -21,6 +21,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -32,6 +33,20 @@ namespace driver_access {
 		friend type Get(ProviderShmem);
 	};
 	template struct Grant<ProviderShmem, &ServerTrackedDeviceProvider::shmem>;
+
+	struct ProviderServer
+	{
+		using type = IPCServer ServerTrackedDeviceProvider::*;
+		friend type Get(ProviderServer);
+	};
+	template struct Grant<ProviderServer, &ServerTrackedDeviceProvider::server>;
+
+	struct WorkerStarter
+	{
+		using type = std::thread (*IPCServer::*)(IPCServer*, HANDLE, bool);
+		friend type Get(WorkerStarter);
+	};
+	template struct Grant<WorkerStarter, &IPCServer::startWorker>;
 
 }
 
@@ -138,7 +153,8 @@ namespace {
 		driverlat::Stats writerTail;
 	};
 
-	template <class Write> RingResult RunRing(const std::string& name, int writers, uint64_t perWriter, double periodNs, Write&& write)
+	template <class Write>
+	RingResult RunRing(const std::string& name, int writers, uint64_t perWriter, double periodNs, bool catchUp, Write&& write)
 	{
 		RingResult result;
 		protocol::DriverPoseShmem reader;
@@ -148,23 +164,40 @@ namespace {
 		std::vector<uint64_t> tail(perWriter);
 		std::atomic<int> running{writers};
 		std::atomic<bool> go{false};
+		std::array<std::atomic<uint64_t>, 3> readThrough{};
+		std::array<uint64_t, 3> written{};
+		const uint64_t backlogPerWriter = kRingSlots / (4 * writers);
 		const uint64_t period = (uint64_t)(periodNs * driverlat::TicksPerNs());
 		std::vector<std::thread> threads;
 		for (int w = 1; w <= writers; ++w) {
 			threads.emplace_back([&, w] {
 				while (!go.load(std::memory_order_acquire)) {}
 				uint64_t next = driverlat::Ticks();
-				for (uint64_t s = 0; s < perWriter; ++s) {
+				uint64_t writable = backlogPerWriter;
+				uint64_t s = 0;
+				for (; s < perWriter; ++s) {
+					if (s >= writable) {
+						const ULONGLONG deadline = GetTickCount64() + 10000;
+						while (s >= writable && GetTickCount64() < deadline) {
+							writable = readThrough[w].load(std::memory_order_acquire) + backlogPerWriter;
+							if (s >= writable) Sleep(1);
+						}
+						if (s >= writable) break;
+					}
 					if (period) {
-						while (__rdtsc() < next)
+						uint64_t now = __rdtsc();
+						while (now < next) {
 							_mm_pause();
-						next += period;
+							now = __rdtsc();
+						}
+						next = (catchUp ? next : now) + period;
 					}
 					const vr::DriverPose_t pose = TaggedPose(w, s);
 					const uint64_t t0 = driverlat::Ticks();
 					write(w, pose);
 					if (w == 1) tail[s] = driverlat::Ticks() - t0;
 				}
+				written[w] = s;
 				running.fetch_sub(1, std::memory_order_release);
 			});
 		}
@@ -173,18 +206,24 @@ namespace {
 		auto cb = [&](const AugmentedPose& a) {
 			audit.Check(a);
 		};
-		while (running.load(std::memory_order_acquire) > 0)
+		while (running.load(std::memory_order_acquire) > 0) {
 			reader.ReadNewPoses(cb);
+			for (int w = 1; w <= writers; ++w) {
+				const uint64_t next = audit.any[w] ? audit.last[w] + 1 : 0;
+				if (next != readThrough[w].load(std::memory_order_relaxed)) readThrough[w].store(next, std::memory_order_release);
+			}
+		}
 		for (auto& t : threads)
 			t.join();
 		reader.ReadNewPoses(cb);
 		result.seconds = perf::QpcSeconds() - start;
-		result.written = perWriter * writers;
+		for (int w = 1; w <= writers; ++w)
+			result.written += written[w];
 		result.delivered = audit.delivered;
 		result.torn = audit.torn;
 		result.wrongDevice = audit.wrongDevice;
 		result.outOfOrder = audit.outOfOrder;
-		result.lost = result.written - audit.Distinct();
+		result.lost = perWriter * writers - audit.Distinct();
 		result.writerTail = driverlat::Summarize(tail);
 		return result;
 	}
@@ -213,12 +252,13 @@ namespace {
 			writer.SetPose(w, p);
 		};
 
-		const auto dual = RunRing(name, 2, perWriter, 250.0, write);
+		const auto dual = RunRing(name, 2, perWriter, 250.0, true, write);
 		PrintRing("SetPose, 2 writers @4 MHz each", dual);
 		perf::Budget("ring @4 MHz: torn poses, 2 writers", (double)dual.torn, 0.0, "poses");
 		perf::Budget("ring @4 MHz: wrong-device poses, 2 writers", (double)dual.wrongDevice, 0.0, "poses");
+		perf::Budget("ring @4 MHz: poses never delivered, 2 writers", (double)dual.lost, 0.0, "poses");
 
-		const auto dualSlow = RunRing(name, 2, 200000, 20000.0, write);
+		const auto dualSlow = RunRing(name, 2, 200000, 20000.0, false, write);
 		PrintRing("SetPose, 2 writers @50 kHz each", dualSlow);
 		perf::Budget("ring @50 kHz: torn+wrong-device poses, 2 writers", (double)(dualSlow.torn + dualSlow.wrongDevice), 0.0, "poses");
 		perf::Budget("ring @50 kHz: out-of-order poses, 2 writers", (double)dualSlow.outOfOrder, 0.0, "poses");
@@ -227,6 +267,92 @@ namespace {
 		const auto pose = TaggedPose(1, 7);
 		const double ns = 1e9 * perf::BestSecondsPerOp(7, 200000, [&](int i) { writer.SetPose(1 + i % 8, pose); });
 		perf::Report("ring write, 1 thread (ns/pose)", ns, "ns");
+	}
+
+	void TestRingReaderResumesAfterOverrun()
+	{
+		const std::string name = UniqueName("overrun");
+		protocol::DriverPoseShmem writer, reader;
+		PERF_CHECK(writer.Create(name.c_str()));
+		if (!writer) return;
+		reader.Open(name.c_str());
+		const uint64_t total = kRingSlots + 130;
+		for (uint64_t seq = 0; seq < total; ++seq)
+			writer.SetPose(1, TaggedPose(1, seq));
+		uint64_t expected = total - kRingSlots / 2;
+		reader.ReadNewPoses([&](const AugmentedPose& sample) {
+			double tag = 0;
+			PERF_CHECK(TagOf(sample.pose, tag) && sample.deviceId == 1 && tag == kWriterStride + static_cast<double>(expected));
+			++expected;
+		});
+		PERF_CHECK(expected == total);
+	}
+
+	void TestRingSnapshotSurvivesConcurrentWrap()
+	{
+		const std::string name = UniqueName("wrap");
+		protocol::DriverPoseShmem writer, reader;
+		PERF_CHECK(writer.Create(name.c_str()));
+		if (!writer) return;
+		reader.Open(name.c_str());
+		for (uint64_t seq = 0; seq < 3; ++seq)
+			writer.SetPose(1, TaggedPose(1, seq), 1);
+
+		std::atomic<bool> reading{false}, wrapped{false};
+		std::thread wrap([&] {
+			reading.wait(false);
+			for (uint64_t seq = 0; seq < kRingSlots; ++seq)
+				writer.SetPose(2, TaggedPose(2, seq), 2);
+			wrapped.store(true);
+			wrapped.notify_one();
+		});
+		unsigned delivered = 0;
+		reader.ReadNewPoses([&](const AugmentedPose& sample) {
+			if (++delivered != 1) return;
+			PERF_CHECK(sample.deviceId == 1 && sample.referenceBasisGeneration == 1);
+			reading.store(true);
+			reading.notify_one();
+			wrapped.wait(false);
+			double tag = 0;
+			PERF_CHECK(sample.deviceId == 1 && sample.referenceBasisGeneration == 1 && TagOf(sample.pose, tag) && tag == kWriterStride);
+		});
+		reading.store(true);
+		reading.notify_one();
+		wrap.join();
+		PERF_CHECK(delivered == 1);
+
+		uint64_t expected = kRingSlots / 2;
+		reader.ReadNewPoses([&](const AugmentedPose& sample) {
+			double tag = 0;
+			PERF_CHECK(sample.deviceId == 2 && sample.referenceBasisGeneration == 2 && TagOf(sample.pose, tag) &&
+			           tag == 2 * kWriterStride + static_cast<double>(expected));
+			++expected;
+		});
+		PERF_CHECK(expected == kRingSlots);
+	}
+
+	void TestRingHasOneWriterWhileReadersStayConnected()
+	{
+		const std::string name = UniqueName("writer");
+		protocol::DriverPoseShmem first, second, reader;
+		PERF_CHECK(first.Create(name.c_str()));
+		if (!first) return;
+		reader.Open(name.c_str());
+		first.SetPose(1, TaggedPose(1, 0), 1);
+		PERF_CHECK(!second.Create(name.c_str()));
+		reader.SetPose(1, TaggedPose(1, 1), 1);
+		unsigned samples = 0;
+		reader.ReadNewPoses([&](const AugmentedPose&) { ++samples; });
+		PERF_CHECK(samples == 1);
+		first.SetPose(1, TaggedPose(1, 2), 1);
+		first.Close();
+		PERF_CHECK(second.Create(name.c_str()));
+		second.SetPose(2, TaggedPose(2, 0), 2);
+		reader.ReadNewPoses([&](const AugmentedPose& sample) {
+			++samples;
+			PERF_CHECK(sample.deviceId == 2 && sample.referenceBasisGeneration == 2);
+		});
+		PERF_CHECK(samples == 2);
 	}
 
 	void TestRingFirstLap()
@@ -571,13 +697,13 @@ namespace {
 		auto& shmem = g_provider.*Get(driver_access::ProviderShmem{});
 		const int iterations = 100;
 		uint64_t posesSeen = 0;
-		double slowestCleanup = 0.0;
+		std::array<double, iterations> cleanupMs{};
 		for (int it = 0; it < iterations; ++it) {
 			if (InitContext() != vr::VRInitError_None) return 2;
 			spacecal::skeletal_hook::Init(&g_provider);
 			spacecal::stick_hook::Init();
-			InjectHooks(&g_provider, g_contextBase);
-			if (!shmem.Create(name.c_str())) return 3;
+			if (!shmem.Create(name.c_str()) || !InstallHooks(g_contextBase)) return 3;
+			OpenHooks(&g_provider);
 			auto* host =
 			    static_cast<vr::IVRServerDriverHost*>(g_contextBase->GetGenericInterface(vr::IVRServerDriverHost_Version, nullptr));
 			if (!host) return 4;
@@ -586,36 +712,40 @@ namespace {
 			std::thread poseThread([&] {
 				const vr::DriverPose_t pose = InputPose();
 				vr::IVRServerDriverHost* volatile target = host;
+				target->TrackedDevicePoseUpdated(1, pose, sizeof pose);
+				started.store(true);
+				started.notify_one();
 				while (!stop.load(std::memory_order_relaxed)) {
 					target->TrackedDevicePoseUpdated(1, pose, sizeof pose);
-					started.store(true, std::memory_order_relaxed);
 				}
 			});
-			while (!started.load())
-				_mm_pause();
-			Sleep(1);
+			started.wait(false);
 			const double cleanupStart = perf::QpcSeconds();
 			g_provider.Cleanup();
-			slowestCleanup = std::max(slowestCleanup, perf::QpcSeconds() - cleanupStart);
+			cleanupMs[it] = 1000.0 * (perf::QpcSeconds() - cleanupStart);
 			stop.store(true);
 			poseThread.join();
 			posesSeen = g_context.host.poses;
 		}
-		std::printf("cleanup race child: %d Init/Cleanup cycles with a live pose thread survived (%llu poses, slowest Cleanup %.1f ms)\n",
-		            iterations, (unsigned long long)posesSeen, slowestCleanup * 1000.0);
-		return slowestCleanup < 5.0 ? 0 : 5;
+		std::sort(cleanupMs.begin(), cleanupMs.end());
+		std::printf("cleanup race child: %d Init/Cleanup cycles, %llu poses, min %.3f ms, median %.3f ms, p95 %.3f ms, max %.3f ms\n",
+		            iterations, (unsigned long long)posesSeen, cleanupMs.front(), (cleanupMs[49] + cleanupMs[50]) / 2.0, cleanupMs[94],
+		            cleanupMs.back());
+		return cleanupMs.back() < 5000.0 ? 0 : 5;
 	}
 
-	int LateHookInstallChild()
+	int LateHookInstallChild(bool closedBeforeEntry)
 	{
 		QuietCrashes();
 		if (InitContext() != vr::VRInitError_None) return 2;
-		InjectHooks(&g_provider, g_contextBase);
+		if (!InstallHooks(g_contextBase)) return 3;
+		OpenHooks(&g_provider);
 		g_context.releaseQuery = CreateEventA(nullptr, TRUE, FALSE, nullptr);
 		if (!g_context.releaseQuery) return 3;
 		g_context.blockNextQuery.store(true);
 		const uint64_t posesBefore = g_context.host.poses;
 		std::atomic<vr::IVRServerDriverHost*> host{nullptr};
+		if (closedBeforeEntry) spacecal::hook_gate::Close();
 		std::thread late([&] {
 			auto* found =
 			    static_cast<vr::IVRServerDriverHost*>(g_contextBase->GetGenericInterface(vr::IVRServerDriverHost_Version, nullptr));
@@ -628,15 +758,15 @@ namespace {
 		while (!g_context.queryBlocked.load() && GetTickCount64() < deadline)
 			SwitchToThread();
 		const bool blocked = g_context.queryBlocked.load();
-		DisableHooks();
+		const bool drained = CloseAndDrainHooks() && spacecal::hook_gate::InFlight() == 0;
+		const bool stillBlocked = host.load() == nullptr;
 		SetEvent(g_context.releaseQuery);
 		late.join();
-		const bool removed = RemoveHooks();
 		const uint64_t delivered = g_context.host.poses - posesBefore;
 		CloseHandle(g_context.releaseQuery);
-		std::printf("late hook child: blocked=%d host=%p delivered=%llu removed=%d\n", (int)blocked, (void*)host.load(),
-		            (unsigned long long)delivered, (int)removed);
-		return blocked && host.load() && delivered == 1 && removed ? 0 : 7;
+		std::printf("hook child: closed at entry=%d blocked=%d drained=%d host=%p delivered=%llu\n", (int)closedBeforeEntry,
+		            (int)(blocked && stillBlocked), (int)drained, (void*)host.load(), (unsigned long long)delivered);
+		return blocked && stillBlocked && drained && host.load() && delivered == 1 ? 0 : 7;
 	}
 
 	DWORD RunChild(const char* flag, DWORD timeoutMs)
@@ -646,15 +776,34 @@ namespace {
 		std::string cmd = std::string("\"") + exe + "\" " + flag;
 		STARTUPINFOA si{};
 		si.cb = sizeof si;
+		SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+		HANDLE reader = nullptr, writer = nullptr;
+		if (!CreatePipe(&reader, &writer, &security, 4096)) return 0xFFFFFFFF;
+		SetHandleInformation(reader, HANDLE_FLAG_INHERIT, 0);
+		si.dwFlags = STARTF_USESTDHANDLES;
+		si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+		si.hStdOutput = writer;
+		si.hStdError = writer;
 		PROCESS_INFORMATION pi{};
-		if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return 0xFFFFFFFF;
+		const BOOL started = CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+		CloseHandle(writer);
 		DWORD code = 0xFFFFFFFE;
-		if (WaitForSingleObject(pi.hProcess, timeoutMs) == WAIT_OBJECT_0)
+		if (!started)
+			code = 0xFFFFFFFF;
+		else if (WaitForSingleObject(pi.hProcess, timeoutMs) == WAIT_OBJECT_0)
 			GetExitCodeProcess(pi.hProcess, &code);
 		else
 			TerminateProcess(pi.hProcess, 0xFFFFFFFD);
-		CloseHandle(pi.hThread);
-		CloseHandle(pi.hProcess);
+		char output[4096];
+		DWORD available = 0, length = 0;
+		while (PeekNamedPipe(reader, nullptr, 0, nullptr, &available, nullptr) && available &&
+		       ReadFile(reader, output, std::min(available, static_cast<DWORD>(sizeof(output))), &length, nullptr))
+			std::fwrite(output, 1, length, stdout);
+		CloseHandle(reader);
+		if (started) {
+			CloseHandle(pi.hThread);
+			CloseHandle(pi.hProcess);
+		}
 		return code;
 	}
 
@@ -669,10 +818,11 @@ namespace {
 
 	void TestLateHookInstallDuringTeardown()
 	{
-		const DWORD code = RunChild("--late-hook-child", 60000);
-		std::printf("INFO late hook install child exit code 0x%08lX%s\n", (unsigned long)code,
-		            code == 0xC00000FD ? "  <-- a hook created during teardown recursed into itself" : "");
-		PERF_CHECK(code == 0);
+		for (const char* flag : {"--late-hook-child", "--closed-hook-child"}) {
+			const DWORD code = RunChild(flag, 60000);
+			std::printf("INFO %s exit code 0x%08lX\n", flag, (unsigned long)code);
+			PERF_CHECK(code == 0);
+		}
 	}
 
 	bool WriteFileOfSize(const std::string& path, size_t bytes)
@@ -732,7 +882,7 @@ namespace {
 	}
 
 	static_assert(alignof(spacecal::hook_gate::detail::Shard) == 64 && sizeof(spacecal::hook_gate::detail::Shard) == 64);
-	static_assert(alignof(spacecal::hook_gate::detail::OpenFlag) == 64 && sizeof(spacecal::hook_gate::detail::OpenFlag) == 64);
+	static_assert(alignof(spacecal::hook_gate::detail::SessionEpoch) == 64 && sizeof(spacecal::hook_gate::detail::SessionEpoch) == 64);
 
 	void TestHookGateStripedDrain()
 	{
@@ -770,12 +920,12 @@ namespace {
 		PERF_CHECK(enters.load() > 0);
 
 		hg::Close();
+		stop.store(true);
 		PERF_CHECK(hg::Drain(2000));
 		for (int i = 0; i < 20; ++i) {
 			PERF_CHECK(openInside.load() == 0);
 			Sleep(1);
 		}
-		stop.store(true);
 		for (auto& worker : workers)
 			worker.join();
 		PERF_CHECK(hg::InFlight() == 0);
@@ -789,6 +939,8 @@ namespace {
 		{
 			hg::Scope closed;
 			PERF_CHECK(!closed.Open());
+			PERF_CHECK(hg::InFlight() == 0);
+			PERF_CHECK(hg::Drain(0));
 		}
 		hg::Reopen();
 		{
@@ -797,6 +949,14 @@ namespace {
 			PERF_CHECK(hg::InFlight() == 1);
 		}
 		PERF_CHECK(hg::InFlight() == 0);
+		{
+			const hg::Invocation oldSession;
+			hg::Close();
+			hg::Reopen();
+			const hg::Invocation nested;
+			const hg::Scope access(nested.Session());
+			PERF_CHECK(nested.Session() == oldSession.Session() && !access.Open());
+		}
 	}
 
 	std::string ReadTextFile(const std::string& path)
@@ -910,7 +1070,8 @@ namespace {
 	void TestGetGenericInterfaceAllocs()
 	{
 		PERF_CHECK(InitContext() == vr::VRInitError_None);
-		InjectHooks(&g_provider, g_contextBase);
+		PERF_CHECK(InstallHooks(g_contextBase));
+		OpenHooks(&g_provider);
 		PERF_CHECK(perf::InstallHeapMeter());
 		g_contextBase->GetGenericInterface(vr::IVRServerDriverHost_Version, nullptr);
 		const auto heap = perf::MeasureHeap([&] {
@@ -918,10 +1079,45 @@ namespace {
 				g_contextBase->GetGenericInterface(vr::IVRServerDriverHost_Version, nullptr);
 		});
 		perf::Report("GetGenericInterface detour: heap allocations per 1000 calls", (double)heap.allocations, "allocs");
+		PERF_CHECK(heap.allocations == 0);
 		const double ns = 1e9 * perf::BestSecondsPerOp(
 		                            5, 20000, [&](int) { g_contextBase->GetGenericInterface(vr::IVRServerDriverHost_Version, nullptr); });
 		perf::Report("GetGenericInterface detour (ns/call)", ns, "ns");
 		perf::RemoveHeapMeter();
+		g_provider.Cleanup();
+	}
+
+	void TestWorkerStartupFailureCanRetry()
+	{
+		auto& server = g_provider.*Get(driver_access::ProviderServer{});
+		auto& startWorker = server.*Get(driver_access::WorkerStarter{});
+		const auto original = startWorker;
+		startWorker = [](IPCServer*, HANDLE, bool) -> std::thread {
+			throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+		};
+		const auto failed = g_provider.Init(g_contextBase);
+		startWorker = original;
+		PERF_CHECK(failed == vr::VRInitError_Driver_Failed);
+		if (failed == vr::VRInitError_None) g_provider.Cleanup();
+		PERF_CHECK(!WaitNamedPipeA(OPENVR_SPACECALIBRATOR_PIPE_NAME, 1) && GetLastError() == ERROR_FILE_NOT_FOUND);
+		protocol::DriverPoseShmem ring;
+		PERF_CHECK(ring.Create(OPENVR_SPACECALIBRATOR_SHMEM_NAME));
+		ring.Close();
+
+		const auto started = g_provider.Init(g_contextBase);
+		PERF_CHECK(started == vr::VRInitError_None);
+		if (started != vr::VRInitError_None) return;
+		PERF_CHECK(WaitNamedPipeA(OPENVR_SPACECALIBRATOR_PIPE_NAME, 50));
+		ring.Open(OPENVR_SPACECALIBRATOR_SHMEM_NAME);
+		vr::IVRServerDriverHost* volatile host = &g_context.host;
+		host->TrackedDevicePoseUpdated(1, InputPose(), sizeof(vr::DriverPose_t));
+		size_t samples = 0;
+		ring.ReadNewPoses([&](const auto& pose) {
+			PERF_CHECK(pose.deviceId == 1);
+			++samples;
+		});
+		PERF_CHECK(samples == 1);
+		std::printf("Worker startup failure released the pipe and writer claim; retry published %zu pose(s)\n", samples);
 		g_provider.Cleanup();
 	}
 
@@ -939,15 +1135,22 @@ int main(int argc, char** argv)
 		rc = CleanupRaceChild();
 	}
 	else if (argc > 1 && std::strcmp(argv[1], "--late-hook-child") == 0) {
-		rc = LateHookInstallChild();
+		rc = LateHookInstallChild(false);
+	}
+	else if (argc > 1 && std::strcmp(argv[1], "--closed-hook-child") == 0) {
+		rc = LateHookInstallChild(true);
 	}
 	else {
 		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 		TestRingFirstLap();
 		TestRingMultiWriter();
+		TestRingReaderResumesAfterOverrun();
+		TestRingSnapshotSurvivesConcurrentWrap();
+		TestRingHasOneWriterWhileReadersStayConnected();
 		TestTransformRace();
 		TestMailboxPrototype();
 		TestGetGenericInterfaceAllocs();
+		TestWorkerStartupFailureCanRetry();
 		TestLogRotation();
 		TestHookGateStripedDrain();
 		TestLogConcurrentWritesAndClose();

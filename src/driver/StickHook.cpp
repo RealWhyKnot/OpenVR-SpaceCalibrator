@@ -1,5 +1,6 @@
 #include "StickHook.h"
 #include "DriverInputVTable.h"
+#include "ForwardingScope.h"
 #include "Hooking.h"
 #include "HookGate.h"
 #include "Logging.h"
@@ -9,7 +10,9 @@
 #include <cmath>
 #include <exception>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #define WIN32_LEAN_AND_MEAN
@@ -21,6 +24,11 @@ namespace spacecal::stick_hook {
 
 		namespace math = spacecal::stick;
 
+		using CreateScalarFn = vr::EVRInputError (*)(vr::IVRDriverInput*, vr::PropertyContainerHandle_t, const char*,
+		                                             vr::VRInputComponentHandle_t*, vr::EVRScalarType, vr::EVRScalarUnits);
+		using UpdateScalarFn = vr::EVRInputError (*)(vr::IVRDriverInput*, vr::VRInputComponentHandle_t, float, double);
+		thread_local ForwardingScope<vr::VRInputComponentHandle_t>* scalarUpdate = nullptr;
+
 		struct AxisState
 		{
 			vr::PropertyContainerHandle_t container = vr::k_ulInvalidPropertyContainer;
@@ -28,6 +36,7 @@ namespace spacecal::stick_hook {
 			int64_t nextRoleQueryQpc = 0;
 			int roleAttempts = 0;
 			vr::IVRDriverInput* iface = nullptr;
+			UpdateScalarFn update = nullptr;
 			math::AxisFilter filter;
 			float lastInput = 0.0f;
 			int64_t lastStepQpc = 0;
@@ -40,6 +49,7 @@ namespace spacecal::stick_hook {
 		struct PendingUpdate
 		{
 			vr::IVRDriverInput* iface;
+			UpdateScalarFn update;
 			vr::VRInputComponentHandle_t handle;
 			float value;
 		};
@@ -60,18 +70,10 @@ namespace spacecal::stick_hook {
 		constexpr int kRoleSlowAttempts = 32;
 		constexpr int kRoleMaxAttempts = 64;
 
-		using CreateScalarFn = vr::EVRInputError (*)(vr::IVRDriverInput*, vr::PropertyContainerHandle_t, const char*,
-		                                             vr::VRInputComponentHandle_t*, vr::EVRScalarType, vr::EVRScalarUnits);
-		using UpdateScalarFn = vr::EVRInputError (*)(vr::IVRDriverInput*, vr::VRInputComponentHandle_t, float, double);
-
-		Hook<CreateScalarFn> CreateScalarHook("IVRDriverInput::CreateScalarComponent");
-		Hook<UpdateScalarFn> UpdateScalarHook("IVRDriverInput::UpdateScalarComponent");
-
 		std::atomic<bool> g_armed{false};
 		protocol::StickSmoothingConfig g_config{};
 		math::Ramp g_ramps[math::kHandCount]{math::Ramp{}, math::Ramp{}};
 		std::atomic<bool> g_faulted{false};
-		void* g_rejectedIface = nullptr;
 		std::unordered_map<vr::VRInputComponentHandle_t, AxisState> g_axes;
 		std::mutex g_axesMutex;
 		LARGE_INTEGER g_qpcFreq{};
@@ -142,16 +144,22 @@ namespace spacecal::stick_hook {
 			    HandName(hand));
 		}
 
-		vr::EVRInputError DetourCreateScalarComponent(vr::IVRDriverInput* _this, vr::PropertyContainerHandle_t ulContainer,
-		                                              const char* pchName, vr::VRInputComponentHandle_t* pHandle, vr::EVRScalarType eType,
+		vr::EVRInputError DetourCreateScalarComponent(hook_gate::Epoch epoch, CreateScalarFn original, vr::IVRDriverInput* _this,
+		                                              vr::PropertyContainerHandle_t ulContainer, const char* pchName,
+		                                              vr::VRInputComponentHandle_t* pHandle, vr::EVRScalarType eType,
 		                                              vr::EVRScalarUnits eUnits)
 		{
-			hook_gate::Scope gate;
-			auto result = CreateScalarHook.Original()(_this, ulContainer, pchName, pHandle, eType, eUnits);
-			if (!gate.Open() || result != vr::VRInputError_None || !pHandle || *pHandle == vr::k_ulInvalidInputComponentHandle ||
-			    !math::IsStickAxisPath(pchName) || g_faulted.load(std::memory_order_relaxed)) {
+			if (!hook_gate::IsOpen(epoch) || !math::IsStickAxisPath(pchName))
+				return original(_this, ulContainer, pchName, pHandle, eType, eUnits);
+			using ScalarPath = std::pair<vr::PropertyContainerHandle_t, std::string_view>;
+			static thread_local ForwardingScope<ScalarPath>* scalarCreate = nullptr;
+			const ForwardingScope scope(scalarCreate, ScalarPath{ulContainer, pchName});
+			auto result = original(_this, ulContainer, pchName, pHandle, eType, eUnits);
+			if (scope.IsNested() || result != vr::VRInputError_None || !pHandle || *pHandle == vr::k_ulInvalidInputComponentHandle) {
 				return result;
 			}
+			const hook_gate::Scope access(epoch);
+			if (!access.Open() || g_faulted.load(std::memory_order_relaxed)) return result;
 			try {
 				RegisterAxis(ulContainer, pchName, *pHandle);
 			}
@@ -164,7 +172,7 @@ namespace spacecal::stick_hook {
 			return result;
 		}
 
-		float EasedValue(vr::IVRDriverInput* iface, vr::VRInputComponentHandle_t handle, float value)
+		float EasedValue(vr::IVRDriverInput* iface, UpdateScalarFn original, vr::VRInputComponentHandle_t handle, float value)
 		{
 			if (!g_armed.load(std::memory_order_acquire)) return value;
 			const int64_t now = NowQpc();
@@ -179,6 +187,7 @@ namespace spacecal::stick_hook {
 				if (it == g_axes.end()) return value;
 				AxisState& state = it->second;
 				state.iface = iface;
+				state.update = original;
 				state.lastDriverUpdateQpc = now;
 				state.lastInput = value;
 				state.configChanged = false;
@@ -199,25 +208,26 @@ namespace spacecal::stick_hook {
 			return eased;
 		}
 
-		vr::EVRInputError DetourUpdateScalarComponent(vr::IVRDriverInput* _this, vr::VRInputComponentHandle_t ulComponent, float fNewValue,
-		                                              double fTimeOffset)
+		vr::EVRInputError DetourUpdateScalarComponent(hook_gate::Epoch epoch, UpdateScalarFn original, vr::IVRDriverInput* _this,
+		                                              vr::VRInputComponentHandle_t ulComponent, float fNewValue, double fTimeOffset)
 		{
-			hook_gate::Scope gate;
+			const ForwardingScope scope(scalarUpdate, ulComponent);
 			float value = fNewValue;
-			if (gate.Open() && !g_faulted.load(std::memory_order_relaxed) && std::isfinite(fNewValue)) {
-				try {
-					value = EasedValue(_this, ulComponent, fNewValue);
-				}
-				catch (const std::exception& ex) {
-					ContainmentFault("UpdateScalarComponent", ex.what());
-					value = fNewValue;
-				}
-				catch (...) {
-					ContainmentFault("UpdateScalarComponent", nullptr);
-					value = fNewValue;
+			if (!scope.IsNested() && std::isfinite(fNewValue)) {
+				const hook_gate::Scope access(epoch);
+				if (access.Open() && !g_faulted.load(std::memory_order_relaxed)) {
+					try {
+						value = EasedValue(_this, original, ulComponent, fNewValue);
+					}
+					catch (const std::exception& ex) {
+						ContainmentFault("UpdateScalarComponent", ex.what());
+					}
+					catch (...) {
+						ContainmentFault("UpdateScalarComponent", nullptr);
+					}
 				}
 			}
-			return UpdateScalarHook.Original()(_this, ulComponent, value, fTimeOffset);
+			return original(_this, ulComponent, value, fTimeOffset);
 		}
 
 		void PumpImpl()
@@ -251,7 +261,7 @@ namespace spacecal::stick_hook {
 					}
 					const double eased =
 					    resend ? math::OnDriverSample(state.filter, state.lastInput, dt, ramp) : math::Advance(state.filter, dt, ramp);
-					g_pumpUpdates.push_back({state.iface, handle, (float)eased});
+					g_pumpUpdates.push_back({state.iface, state.update, handle, (float)eased});
 				}
 			}
 
@@ -273,7 +283,8 @@ namespace spacecal::stick_hook {
 			}
 
 			for (const auto& update : g_pumpUpdates) {
-				UpdateScalarHook.Original()(update.iface, update.handle, update.value, 0.0);
+				const ForwardingScope scope(scalarUpdate, update.handle);
+				update.update(update.iface, update.handle, update.value, 0.0);
 			}
 		}
 
@@ -293,7 +304,13 @@ namespace spacecal::stick_hook {
 		{
 			std::lock_guard<std::mutex> lk(g_axesMutex);
 			g_axes.clear();
+			g_config = {};
+			for (auto& ramp : g_ramps)
+				ramp = {};
 		}
+		g_pumpUpdates.clear();
+		g_pumpRoleQueries.clear();
+		g_pumpQuietLogs.clear();
 		LOG("%s", "[stick] Shutdown: joystick acceleration disarmed");
 	}
 
@@ -330,8 +347,7 @@ namespace spacecal::stick_hook {
 	void Pump()
 	{
 		hook_gate::Scope gate;
-		if (!gate.Open() || !g_armed.load(std::memory_order_acquire) || !UpdateScalarHook.originalFunc ||
-		    g_faulted.load(std::memory_order_relaxed)) {
+		if (!gate.Open() || !g_armed.load(std::memory_order_acquire) || g_faulted.load(std::memory_order_relaxed)) {
 			return;
 		}
 		try {
@@ -345,35 +361,11 @@ namespace spacecal::stick_hook {
 		}
 	}
 
-	void TryInstallPublicHooks(void* iface)
+	bool TryInstallPublicHooks(void* iface, size_t requiredSlots)
 	{
-		if (!iface) return;
-
-		{
-			std::lock_guard<std::mutex> lock(hook_gate::InstallMutex());
-			if (!hook_gate::IsOpen()) return;
-
-			const bool createAlready = IHook::Exists(CreateScalarHook.name);
-			const bool updateAlready = IHook::Exists(UpdateScalarHook.name);
-			if (createAlready && updateAlready) return;
-
-			if (iface == g_rejectedIface) return;
-			if (!IsDriverInputVTableSane(iface, "stick")) {
-				g_rejectedIface = iface;
-				return;
-			}
-
-			if (!createAlready) {
-				CreateScalarHook.CreateHookInObjectVTable(iface, 2, &DetourCreateScalarComponent);
-				IHook::Register(&CreateScalarHook);
-			}
-			if (!updateAlready) {
-				UpdateScalarHook.CreateHookInObjectVTable(iface, 3, &DetourUpdateScalarComponent);
-				IHook::Register(&UpdateScalarHook);
-			}
-		}
-
-		LOG("%s", "[stick] installed PUBLIC IVRDriverInput hooks: vtable[2]=CreateScalar, vtable[3]=UpdateScalar");
+		return method_hooks::Install(
+		    iface, requiredSlots,
+		    {method_hooks::Method<2, &DetourCreateScalarComponent>, method_hooks::Method<3, &DetourUpdateScalarComponent>});
 	}
 
 }

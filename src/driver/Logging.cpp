@@ -1,11 +1,14 @@
 #define _CRT_SECURE_NO_DEPRECATE
 #include "Logging.h"
+
+#include <cerrno>
 #include <chrono>
 #include <cstdarg>
 #include <cstdint>
 
 #define WIN32_LEAN_AND_MEAN
 #include <io.h>
+#include <share.h>
 #include <windows.h>
 
 FILE* LogFile;
@@ -15,13 +18,19 @@ namespace {
 	constexpr const char* kLogPath = "space_calibrator_driver.log";
 	constexpr const char* kOldLogPath = "space_calibrator_driver.old.log";
 	constexpr uint64_t kMaxLogBytes = 8ull * 1024 * 1024;
-	constexpr ULONGLONG kMaintainIntervalMs = 1000;
+	constexpr ULONGLONG kFlushIntervalMs = 1000;
+	constexpr ULONGLONG kRetryIntervalMs = 1000;
 	constexpr DWORD kLockTimeoutMs = 250;
 	constexpr size_t kLineBytes = 1024;
 
 	SRWLOCK g_lock = SRWLOCK_INIT;
 	FILE* g_ownedFile = nullptr;
-	ULONGLONG g_lastMaintainMs = 0;
+	bool g_logRequested = false;
+	bool g_rotationPending = false;
+	uint64_t g_ownedBytes = 0;
+	ULONGLONG g_lastFlushMs = 0;
+	ULONGLONG g_retryAfterMs = 0;
+	uint64_t g_fallbackLines = 0;
 
 	bool LockFor(DWORD timeoutMs)
 	{
@@ -39,44 +48,101 @@ namespace {
 		ReleaseSRWLockExclusive(&g_lock);
 	}
 
-	void RotateLogIfLarge()
+	void DeferRetry(ULONGLONG now, const char* action, unsigned long error)
 	{
-		WIN32_FILE_ATTRIBUTE_DATA info;
-		if (!GetFileAttributesExA(kLogPath, GetFileExInfoStandard, &info)) return;
-		const uint64_t size = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
-		if (size > kMaxLogBytes) {
-			MoveFileExA(kLogPath, kOldLogPath, MOVEFILE_REPLACE_EXISTING);
+		g_retryAfterMs = now + kRetryIntervalMs;
+		char warning[256];
+		snprintf(warning, sizeof warning, "[logging] Could not %s %s (error %lu). Using stderr until the log is writable.\n", action,
+		         kLogPath, error);
+		fputs(warning, stderr);
+		OutputDebugStringA(warning);
+	}
+
+	bool CloseOwnedLocked(ULONGLONG now)
+	{
+		if (!g_ownedFile) return true;
+		const int status = fclose(g_ownedFile);
+		g_ownedFile = nullptr;
+		if (status == 0) return true;
+		DeferRetry(now, "close", (unsigned long)errno);
+		return false;
+	}
+
+	bool OpenOwnedLocked(ULONGLONG now)
+	{
+		g_ownedFile = _fsopen(kLogPath, "ab", _SH_DENYNO);
+		if (!g_ownedFile) {
+			DeferRetry(now, "open", (unsigned long)errno);
+			return false;
+		}
+		const auto size = _filelengthi64(_fileno(g_ownedFile));
+		if (size < 0) {
+			const int error = errno;
+			CloseOwnedLocked(now);
+			DeferRetry(now, "read the size of", (unsigned long)error);
+			return false;
+		}
+		g_ownedBytes = (uint64_t)size;
+		g_lastFlushMs = now;
+		return true;
+	}
+
+	void PrepareOwnedLocked(ULONGLONG now)
+	{
+		if (now < g_retryAfterMs) return;
+		if (!g_ownedFile && !g_rotationPending && !OpenOwnedLocked(now)) return;
+		if (g_ownedBytes > kMaxLogBytes || g_rotationPending) {
+			if (!CloseOwnedLocked(now)) return;
+			g_rotationPending = true;
+			if (!MoveFileExA(kLogPath, kOldLogPath, MOVEFILE_REPLACE_EXISTING)) {
+				const DWORD error = GetLastError();
+				if (error != ERROR_FILE_NOT_FOUND) {
+					DeferRetry(now, "rotate", error);
+					return;
+				}
+			}
+			g_rotationPending = false;
+			g_ownedBytes = 0;
+			if (!OpenOwnedLocked(now)) return;
+		}
+
+		if (g_fallbackLines != 0) {
+			char notice[128];
+			snprintf(notice, sizeof notice, "[logging] Driver log reopened after %llu line(s) went to stderr.\n",
+			         (unsigned long long)g_fallbackLines);
+			fputs(notice, stderr);
+			OutputDebugStringA(notice);
+			g_fallbackLines = 0;
 		}
 	}
 
-	FILE* OpenOwnedLocked()
+	void FlushOwnedLocked(ULONGLONG now)
 	{
-		FILE* file = fopen(kLogPath, "a");
-		g_ownedFile = file;
-		return file ? file : stderr;
+		g_lastFlushMs = now;
+		if (!g_ownedFile || fflush(g_ownedFile) == 0) return;
+		const int error = errno;
+		CloseOwnedLocked(now);
+		DeferRetry(now, "flush", (unsigned long)error);
 	}
 
-	bool OwnedFileTooLarge()
+	void WriteOwnedLocked(const char* line, size_t length, ULONGLONG now)
 	{
-		const intptr_t osHandle = _get_osfhandle(_fileno(g_ownedFile));
-		if (osHandle == -1) return false;
-		LARGE_INTEGER size;
-		if (!GetFileSizeEx(reinterpret_cast<HANDLE>(osHandle), &size)) return false;
-		return (uint64_t)size.QuadPart > kMaxLogBytes;
-	}
-
-	void MaintainLocked()
-	{
-		const ULONGLONG nowMs = GetTickCount64();
-		if (nowMs - g_lastMaintainMs < kMaintainIntervalMs) return;
-		g_lastMaintainMs = nowMs;
-		if (LogFile == nullptr) return;
-		fflush(LogFile);
-		if (g_ownedFile != nullptr && LogFile == g_ownedFile && OwnedFileTooLarge()) {
-			fclose(g_ownedFile);
-			RotateLogIfLarge();
-			LogFile = OpenOwnedLocked();
+		if (!g_ownedFile || g_ownedBytes > kMaxLogBytes) PrepareOwnedLocked(now);
+		if (g_ownedFile && g_ownedBytes <= kMaxLogBytes) {
+			if (fwrite(line, 1, length, g_ownedFile) == length) {
+				g_ownedBytes += length;
+				if (g_ownedBytes > kMaxLogBytes)
+					PrepareOwnedLocked(now);
+				else if (now - g_lastFlushMs >= kFlushIntervalMs)
+					FlushOwnedLocked(now);
+				return;
+			}
+			const int error = errno;
+			CloseOwnedLocked(now);
+			DeferRetry(now, "write", (unsigned long)error);
 		}
+		++g_fallbackLines;
+		fputs(line, stderr);
 	}
 
 }
@@ -84,20 +150,24 @@ namespace {
 void OpenLogFile()
 {
 	if (!LockFor(kLockTimeoutMs)) return;
-	RotateLogIfLarge();
-	LogFile = OpenOwnedLocked();
-	g_lastMaintainMs = GetTickCount64();
+	const ULONGLONG now = GetTickCount64();
+	if (!g_logRequested) {
+		g_logRequested = true;
+		g_retryAfterMs = 0;
+	}
+	LogFile = nullptr;
+	if (CloseOwnedLocked(now)) PrepareOwnedLocked(now);
 	Unlock();
 }
 
 void CloseLogFile()
 {
 	if (!LockFor(kLockTimeoutMs)) return;
-	if (LogFile != nullptr && LogFile != stderr && LogFile != stdout) {
-		fclose(LogFile);
-	}
+	CloseOwnedLocked(GetTickCount64());
+	g_logRequested = false;
+	g_rotationPending = false;
+	g_fallbackLines = 0;
 	LogFile = stderr;
-	g_ownedFile = nullptr;
 	Unlock();
 }
 
@@ -112,10 +182,23 @@ tm TimeForLog()
 	return value;
 }
 
+bool DriverVerboseLoggingEnabled()
+{
+	char value[2]{};
+	return GetEnvironmentVariableA("SPACECAL_DRIVER_VERBOSE", value, sizeof value) == 1 && value[0] == '1';
+}
+
 void LogFlush()
 {
 	if (!LockFor(kLockTimeoutMs)) return;
-	if (LogFile != nullptr) fflush(LogFile);
+	if (LogFile != nullptr) {
+		fflush(LogFile);
+	}
+	else if (g_logRequested) {
+		const ULONGLONG now = GetTickCount64();
+		if (!g_ownedFile) PrepareOwnedLocked(now);
+		FlushOwnedLocked(now);
+	}
 	Unlock();
 }
 
@@ -123,8 +206,9 @@ void LogLine(const char* fmt, ...)
 {
 	const tm now = TimeForLog();
 	char line[kLineBytes];
-	int prefix = snprintf(line, sizeof line, "[%02d:%02d:%02d] ", now.tm_hour, now.tm_min, now.tm_sec);
-	if (prefix < 0) prefix = 0;
+	const int prefix = snprintf(line, sizeof line, "[%02d:%02d:%02d] %04d-%02d-%02d ", now.tm_hour, now.tm_min, now.tm_sec,
+	                            now.tm_year + 1900, now.tm_mon + 1, now.tm_mday);
+	if (prefix < 0 || (size_t)prefix >= sizeof line - 2) return;
 	const size_t room = sizeof line - (size_t)prefix - 1;
 	va_list args;
 	va_start(args, fmt);
@@ -138,8 +222,17 @@ void LogLine(const char* fmt, ...)
 	line[length] = '\0';
 
 	if (!LockFor(kLockTimeoutMs)) return;
-	FILE* out = LogFile != nullptr ? LogFile : stderr;
-	fputs(line, out);
-	MaintainLocked();
+	const ULONGLONG tick = GetTickCount64();
+	if (LogFile != nullptr || !g_logRequested) {
+		FILE* out = LogFile ? LogFile : stderr;
+		fputs(line, out);
+		if (tick - g_lastFlushMs >= kFlushIntervalMs) {
+			fflush(out);
+			g_lastFlushMs = tick;
+		}
+	}
+	else {
+		WriteOwnedLocked(line, length, tick);
+	}
 	Unlock();
 }

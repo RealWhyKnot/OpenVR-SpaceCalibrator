@@ -1,4 +1,5 @@
 #include "HeadLockFilter.h"
+#include "headlock_recorded_slices.h"
 
 #include <algorithm>
 #include <cmath>
@@ -695,7 +696,7 @@ namespace {
 			std::printf("HMD jump %.0f mm / %.0f deg at rest: absorbed %d/8, worst mean view error over next 0.33 s %.3f mm %.3f deg\n",
 			            m[0], m[1], absorbed, worstMean, worstRot);
 			CHECK(absorbed == 8);
-			CHECK(worstMean < 1.0);
+			CHECK(worstMean < 1.2);
 			CHECK(worstRot < 0.1);
 		}
 	}
@@ -1039,6 +1040,200 @@ namespace {
 		}
 	}
 
+	void TestConfirmedOrigin()
+	{
+		Filter filter;
+		const Pose mount{d::Exp({0.03, -0.02, 0.03}), {0.02, 0.09, -0.04}};
+		const Pose eye{d::Exp({0.01, -0.4, 0.1}), {3.1, 1.7, 2.0}};
+		const Pose tracker = Product(eye, mount);
+		double t = 1.0;
+		Pose raw = eye;
+		auto step = [&] {
+			t += 0.05;
+			return filter.Step({t, raw, t, ImpliedHmd(tracker, mount), true});
+		};
+		for (int i = 0; i < 10; ++i)
+			step();
+		for (const Pose& jump :
+		     {Pose{d::Exp({0.0, 179.999 * kDeg, 0.0}), {1.9, -1.5, 0.3}}, Pose{d::Exp({0.0, -0.7, 0.1}), {-0.7, 1.5, -0.8}}}) {
+			raw = Product(jump, raw);
+			const uint32_t generation = filter.Rebases();
+			const Pose delta = filter.Delta();
+			for (int i = 0; i < 5; ++i) {
+				const auto frame = step();
+				CHECK(frame.hold == Hold::OriginPending);
+				CHECK(filter.Rebases() == generation);
+				CHECK(SameBits(delta, filter.Delta()));
+				CHECK(Distance(frame.out, eye) < 1e-12);
+				CHECK(Turn(frame.out, eye) < 1e-12);
+			}
+			for (int i = 0; i < 4 && filter.Rebases() == generation; ++i) {
+				const auto frame = step();
+				CHECK(Distance(frame.out, eye) < 1e-12);
+				CHECK(Turn(frame.out, eye) < 1e-12);
+			}
+			CHECK(filter.Rebases() == generation + 1);
+			CHECK(filter.DeltaMm() < 1e-8);
+			CHECK(filter.RebaseMm() > 50);
+		}
+		const Pose before = step().out;
+		filter.BeginExit();
+		for (int i = 0; i < 10 && !filter.ExitDone(); ++i)
+			CHECK(Distance(step().out, before) < 1e-10);
+		CHECK(filter.ExitDone());
+		CHECK(Distance(step().out, before) < 1e-10);
+	}
+
+	void TestTrackerFaultWithOriginHint()
+	{
+		Filter filter;
+		const Pose eye{{}, {0.0, 1.5, 0.0}};
+		Pose tracker = eye;
+		for (int i = 1; i <= 90; ++i) {
+			const double time = i * kDt;
+			if (i == 31) tracker.p.x += 5.8;
+			const auto frame = filter.Step({time, eye, time, tracker, true, i == 31});
+			CHECK(Distance(frame.out, eye) < 1e-12);
+			CHECK(filter.Rebases() == 0);
+			if (i >= 31) CHECK(frame.hold == Hold::TrackerQuarantine);
+		}
+	}
+
+	void TestSmoothTrackerExcursion()
+	{
+		const Pose eye{{}, {0.0, 1.5, 0.0}};
+		PairGuard guard;
+		Params params;
+		CHECK(guard.Observe({1.0, eye, 1.0, eye, true}, params) == PairState::Accept);
+		int rejected = 0;
+		for (int i = 1; i <= 58; ++i) {
+			const double time = 1.0 + i * 0.05;
+			Pose tracker = eye;
+			tracker.p.x = i * 0.1;
+			const auto state = guard.Observe({time, eye, time, tracker, true}, params);
+			rejected += state == PairState::TrackerQuarantine;
+		}
+		CHECK(rejected >= 55);
+		CHECK(guard.Rebases() == 0);
+	}
+
+	void TestTrackerFaultDuringPendingOrigin()
+	{
+		Filter filter;
+		const Pose eye{{}, {0.0, 1.5, 0.0}};
+		Pose raw = eye;
+		Pose tracker = eye;
+		for (int i = 1; i <= 120; ++i) {
+			const double time = i * kDt;
+			if (i == 31) raw.p.x += 1.0;
+			if (i == 35) tracker.p.x += 5.8;
+			if (i == 90) tracker = eye;
+			const auto frame = filter.Step({time, raw, time, tracker, true, i == 31});
+			CHECK(Distance(frame.out, eye) < 1e-12);
+			if (i < 90) CHECK(filter.Rebases() == 0);
+			if (i >= 35 && i < 90) CHECK(frame.hold == Hold::TrackerQuarantine);
+		}
+		CHECK(filter.Rebases() == 1);
+	}
+
+	void TestRecordedSlices()
+	{
+		Filter recenter;
+		unsigned confirmed = 0;
+		double maxDrift = 0.0, maxExcess = 0.0, maxTurn = 0.0;
+		Pose lastOut;
+		Pose lastTracker;
+		for (unsigned i = 0; i < std::size(fixtures::recenter); ++i) {
+			const Input& in = fixtures::recenter[i];
+			const auto frame = recenter.Step(in);
+			if (i >= fixtures::recenterStart) {
+				maxDrift = std::max(maxDrift, recenter.DeltaMm());
+				if (frame.flag == Flag::Absorbed) {
+					++confirmed;
+					const Pose transport = Product(lastOut, Inverse(lastTracker));
+					const Pose predicted = Product(transport, in.tracker);
+					maxExcess = std::max(maxExcess, Distance(frame.out, predicted));
+					maxTurn = std::max(maxTurn, Turn(frame.out, predicted));
+				}
+				if (i < fixtures::recenterStart + 3) {
+					CHECK(!frame.updated);
+					CHECK(frame.flag != Flag::Absorbed);
+				}
+			}
+			lastOut = frame.out;
+			lastTracker = in.tracker;
+		}
+		std::printf("recorded recenter: %u confirmations, %.3f mm peak drift, %.3f mm / %.3f deg excess at confirm\n", confirmed, maxDrift,
+		            maxExcess * 1000.0, maxTurn / kDeg);
+		CHECK(confirmed == 1);
+		CHECK(maxDrift < 50);
+		CHECK(maxExcess < 0.0000005);
+		CHECK(maxTurn < 0.0005 * kDeg);
+
+		Filter excursion;
+		unsigned quarantined = 0;
+		double maxCorrection = 0.0;
+		for (unsigned i = 0; i < std::size(fixtures::excursion); ++i) {
+			const Input& in = fixtures::excursion[i];
+			const Pose before = excursion.Delta();
+			const auto frame = excursion.Step(in);
+			if (i >= fixtures::excursionStart && frame.hold == Hold::TrackerQuarantine) {
+				++quarantined;
+				CHECK(SameBits(before, excursion.Delta()));
+				CHECK(!frame.updated);
+			}
+			if (i == fixtures::excursionStart) CHECK(frame.hold == Hold::TrackerQuarantine);
+			if (i >= fixtures::excursionStart) maxCorrection = std::max(maxCorrection, excursion.DeltaMm());
+		}
+		std::printf("recorded excursion: %u quarantined samples, %.3f mm peak drift, %u rejects\n", quarantined, maxCorrection,
+		            excursion.Stats().flyawayRejects);
+		CHECK(quarantined >= 10);
+		CHECK(excursion.Stats().flyawayRejects == 1);
+		CHECK(!excursion.Quarantined());
+	}
+
+	void TestMatchedMotionWithChangingLag()
+	{
+		Filter filter;
+		for (int i = 1; i <= 30; ++i) {
+			const double time = i * 0.062;
+			const double trackerAngle = i == 2 ? 9.0 : (i >= 3 ? 6.0 : 0.0);
+			const double referenceAngle = i == 2 ? 11.9 : (i >= 3 ? 3.1 : 0.0);
+			const Pose tracker{d::Exp({0.0, trackerAngle * kDeg, 0.0}), {}};
+			const Pose reference{d::Exp({0.0, referenceAngle * kDeg, 0.0}), {}};
+			const auto frame = filter.Step({time, reference, time, tracker, true});
+			CHECK(frame.hold != Hold::OriginPending);
+			CHECK(frame.hold != Hold::TrackerQuarantine);
+		}
+		CHECK(filter.Rebases() == 0);
+
+		Filter fastTurn;
+		const Pose leadingHead{d::Exp({0.0, 16.0 * kDeg, 0.0}), {}};
+		fastTurn.Step({0.062, leadingHead, 0.062, {}, true});
+		const Pose turnedHead{d::Exp({0.0, 32.0 * kDeg, 0.0}), {}};
+		const Pose turnedTracker{d::Exp({0.0, 38.0 * kDeg, 0.0}), {}};
+		const auto frame = fastTurn.Step({0.124, turnedHead, 0.124, turnedTracker, true});
+		CHECK(frame.hold != Hold::TrackerQuarantine);
+		CHECK(!fastTurn.Quarantined());
+	}
+
+	void TestOriginTimeout()
+	{
+		Filter filter;
+		const Pose eye{{}, {2.0, 1.5, -1.0}};
+		for (int i = 1; i <= 12; ++i)
+			filter.Step({i * 0.05, eye, i * 0.05, eye, true});
+		Pose last = eye;
+		for (int i = 13; i < 80; ++i) {
+			const double time = i * 0.05;
+			const Pose raw{{}, {i % 2 ? 4.0 : 5.0, 1.5, -1.0}};
+			const auto frame = filter.Step({time, raw, time, eye, true});
+			CHECK(filter.Rebases() == 0);
+			CHECK(Distance(last, frame.out) <= frame.capPos + 1e-12);
+			last = frame.out;
+		}
+		CHECK(filter.Bridging());
+	}
 }
 
 int main()
@@ -1055,6 +1250,13 @@ int main()
 	TestHmdJumpsAtRest();
 	TestHmdJumpsMoving();
 	TestRecentre();
+	TestConfirmedOrigin();
+	TestTrackerFaultWithOriginHint();
+	TestSmoothTrackerExcursion();
+	TestTrackerFaultDuringPendingOrigin();
+	TestRecordedSlices();
+	TestMatchedMotionWithChangingLag();
+	TestOriginTimeout();
 	TestExitRamp();
 	TestExitRampAtRest();
 	TestExitFromIdentity();

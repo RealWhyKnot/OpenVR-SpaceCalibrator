@@ -7,11 +7,137 @@
 
 const double CalibrationCalc::AxisVarianceThreshold = 0.001;
 
-void CalibrationCalc::PushSample(const Sample& sample)
+namespace hl = spacecal::headlock;
+
+namespace {
+	hl::Pose FilterPose(const Eigen::Matrix3d& rot, const Eigen::Vector3d& pos)
+	{
+		const Eigen::Quaterniond q = Eigen::Quaterniond(rot).normalized();
+		return {{q.w(), q.x(), q.y(), q.z()}, {pos.x(), pos.y(), pos.z()}};
+	}
+
+	Pose BasisPose(const hl::Pose& pose)
+	{
+		Pose out;
+		out.rot = Eigen::Quaterniond(pose.q.w, pose.q.x, pose.q.y, pose.q.z).toRotationMatrix();
+		out.trans = Eigen::Vector3d(pose.p.x, pose.p.y, pose.p.z);
+		return out;
+	}
+}
+
+bool CalibrationCalc::PushSample(const Sample& raw, double referenceTime, double trackerTime)
 {
+	if (observer) observer->OnMountCheckMode(asyncMountCheck);
+	const bool accepted = AdmitSample(raw, referenceTime, trackerTime);
+	if (observer) {
+		if (std::isfinite(referenceTime) && std::isfinite(trackerTime))
+			observer->OnTimedSample(raw, referenceTime, trackerTime);
+		else
+			observer->OnSample(raw);
+	}
+	return accepted;
+}
+
+bool CalibrationCalc::AdmitSample(Sample sample, double referenceTime, double trackerTime)
+{
+	if (engine == ContinuousEngine::Filter && guardPairMotion) {
+		if (!sample.valid || !std::isfinite(sample.timestamp) || !sample.ref.rot.allFinite() || !sample.ref.trans.allFinite() ||
+		    !sample.target.rot.allFinite() || !sample.target.trans.allFinite()) {
+			InterruptSamples();
+			return false;
+		}
+		if (sample.timestamp <= m_lastPairTime ||
+		    (std::isfinite(referenceTime) && std::isfinite(trackerTime) && std::fabs(referenceTime - trackerTime) > hl::kPairSkewSeconds))
+			return false;
+		const bool gap = sample.timestamp - m_lastPairTime > 0.100001;
+		m_lastPairTime = sample.timestamp;
+		if (gap) InterruptSamples(false);
+		if (m_waitForDriverBasis && useDriverBasis) return false;
+		if (!m_guardMountSet) {
+			m_guardMount = FilterPose(m_refToTargetPose.linear(), m_refToTargetPose.translation());
+			m_guardMountSet = true;
+		}
+		hl::Input pair;
+		pair.ta = std::isfinite(referenceTime) ? referenceTime : sample.timestamp;
+		pair.tb = std::isfinite(trackerTime) ? trackerTime : sample.timestamp;
+		pair.hmd = FilterPose(sample.ref.rot, sample.ref.trans);
+		pair.tracker = hl::ImpliedHmd(FilterPose(sample.target.rot, sample.target.trans), m_guardMount);
+		pair.trackerOk = true;
+		hl::Params params;
+		params.absorb = guardOrigin;
+		if (m_isValid) {
+			const hl::Pose normalizedHead = hl::Product(m_pairGuard.Basis(), pair.hmd);
+			const hl::Pose calibratedTracker =
+			    hl::Product(FilterPose(m_estimatedTransformation.linear(), m_estimatedTransformation.translation()), pair.tracker);
+			pair.calibratedPos = hl::Distance(normalizedHead, calibratedTracker);
+			pair.calibratedRot = hl::Turn(normalizedHead, calibratedTracker);
+			pair.originPlausible = pair.calibratedPos > params.jumpPos || pair.calibratedRot > params.jumpRot;
+		}
+		const hl::PairState previous = m_pairStatus;
+		const auto state = m_pairGuard.Observe(pair, params);
+		if (state == hl::PairState::Duplicate) return false;
+		m_pairStatus = state;
+		const bool origin = m_pairStatus == hl::PairState::OriginConfirmed;
+		const bool boundary =
+		    m_pairStatus != previous && (m_pairStatus == hl::PairState::OriginPending || m_pairStatus == hl::PairState::TrackerQuarantine);
+		if (boundary || origin) {
+			m_filter.Interrupt(true);
+			m_filterFresh = false;
+		}
+		if (origin) BeginRebaseRecovery();
+		if (origin && useDriverBasis) m_waitForDriverBasis = true;
+		if ((m_pairStatus != hl::PairState::Accept && !origin) || m_waitForDriverBasis) {
+			m_filter.Interrupt();
+			m_filterFresh = false;
+			return false;
+		}
+	}
+	const hl::Pose& referenceBasis = m_pairGuard.Basis();
+	if (sample.valid && (hl::Distance(referenceBasis, {}) > 0.0 || hl::Turn(referenceBasis, {}) > 0.0)) {
+		const Pose basis = BasisPose(referenceBasis);
+		sample.ref.trans = basis.rot * sample.ref.trans + basis.trans;
+		sample.ref.rot = basis.rot * sample.ref.rot;
+	}
 	m_samples.push_back(sample);
 	if (engine == ContinuousEngine::Filter && sample.valid) FeedFilter(sample);
-	if (observer) observer->OnSample(sample);
+	return true;
+}
+
+void CalibrationCalc::InterruptSamples(bool boundary)
+{
+	if (engine != ContinuousEngine::Filter) return;
+	m_pairGuard.Interrupt();
+	m_filter.Interrupt(boundary);
+	m_filterFresh = false;
+}
+
+void CalibrationCalc::SetPairPolicy(bool guardMotion, bool originGuard, bool driverBasis)
+{
+	if (guardPairMotion == guardMotion && guardOrigin == originGuard && useDriverBasis == driverBasis) return;
+	guardPairMotion = guardMotion;
+	guardOrigin = originGuard;
+	useDriverBasis = driverBasis;
+	if (!useDriverBasis && m_waitForDriverBasis) SetReferenceBasis(m_driverBasis);
+	if (observer) observer->OnPairPolicy(guardPairMotion, guardOrigin, useDriverBasis);
+}
+
+void CalibrationCalc::SetReferenceBasis(const hl::Pose& basis, bool confirmedRebase)
+{
+	if (!hl::detail::Usable(basis)) return;
+	m_driverBasis = {hl::detail::Normalize(basis.q), basis.p};
+	m_pairGuard.SetBasis(m_driverBasis);
+	m_waitForDriverBasis = false;
+	m_pairStatus = hl::PairState::Accept;
+	InterruptSamples(true);
+	if (confirmedRebase) BeginRebaseRecovery();
+	if (observer) observer->OnReferenceBasis(basis, confirmedRebase);
+}
+
+void CalibrationCalc::BeginRebaseRecovery()
+{
+	m_filterAge = 0;
+	m_filterHeld = 0;
+	m_recoveringRebase = engine == ContinuousEngine::Filter && m_isValid;
 }
 
 void CalibrationCalc::Clear()
@@ -28,10 +154,48 @@ void CalibrationCalc::Clear()
 	if (observer) observer->OnClear();
 }
 
+bool CalibrationCalc::RestoreFilter(const jointcal::FilterCheckpoint& snapshot)
+{
+	if (!m_filter.Restore(snapshot)) return false;
+	m_filterBatches = snapshot.batches;
+	m_filterAge = kFilterConfirmBatches;
+	m_filterFresh = false;
+	return true;
+}
+
+CalibrationCalc::FilterContinuity CalibrationCalc::GetFilterContinuity() const
+{
+	return {m_pairGuard.Checkpoint(), m_guardMount,         m_driverBasis, m_pairStatus,
+	        m_lastPairTime,           m_filterBatches,      m_filterAge,   m_filterHeld,
+	        m_guardMountSet,          m_waitForDriverBasis, m_filterFresh, m_recoveringRebase};
+}
+
+void CalibrationCalc::RestoreFilterContinuity(const FilterContinuity& continuity)
+{
+	m_pairGuard.Restore(continuity.guard);
+	m_guardMount = continuity.guardMount;
+	m_driverBasis = continuity.driverBasis;
+	m_pairStatus = continuity.pairStatus;
+	m_lastPairTime = continuity.lastPairTime;
+	m_filterBatches = continuity.batches;
+	m_filterAge = continuity.age;
+	m_filterHeld = continuity.held;
+	m_guardMountSet = continuity.guardMountSet;
+	m_waitForDriverBasis = continuity.waitForDriverBasis;
+	m_filterFresh = continuity.fresh;
+	m_recoveringRebase = continuity.recoveringRebase;
+}
+
 void CalibrationCalc::SeedFilter()
 {
 	m_filter.Reset();
+	m_pairGuard.Reseed();
+	m_guardMountSet = false;
+	m_waitForDriverBasis = false;
+	m_lastPairTime = -INFINITY;
+	m_pairStatus = hl::PairState::Accept;
 	m_filterFresh = false;
+	m_recoveringRebase = false;
 	m_filterAge = 0;
 	m_filterHeld = 0;
 	m_filter.cfg.lockRelative = lockRelativePosition;
@@ -53,7 +217,10 @@ void CalibrationCalc::FeedFilter(const Sample& sample)
 	js.t = sample.timestamp;
 	m_filter.cfg.lockRelative = lockRelativePosition;
 	m_filter.cfg.asyncCheck = asyncMountCheck;
+	m_filter.cfg.guardedPairs = guardPairMotion;
 	if (!m_filter.Push(js)) return;
+	const auto consumption = m_filter.LastMountConsumption();
+	if (observer && consumption.batch) observer->OnMountConsumption(consumption);
 	m_filterFresh = true;
 	++m_filterBatches;
 	const jointcal::FilterEvent event = m_filter.LastEvent();
@@ -62,6 +229,10 @@ void CalibrationCalc::FeedFilter(const Sample& sample)
 	}
 	else if (m_filterAge < kFilterConfirmBatches) {
 		++m_filterAge;
+	}
+	if (event.kind == jointcal::FilterEvent::MountReplace) {
+		m_pairGuard.Reseed();
+		m_guardMount = FilterPose(m_filter.Get().Rx, m_filter.Get().x);
 	}
 	AnnotateFilterEvent(event);
 }
@@ -88,6 +259,17 @@ void CalibrationCalc::AnnotateFilterEvent(const jointcal::FilterEvent& event) co
 	Metrics::WriteLogAnnotation(line);
 }
 
+bool CalibrationCalc::RebaseCorrectionIsSafe(const Eigen::AffineCompact3d& calibration) const
+{
+	const Sample& sample = m_samples.back();
+	if (!sample.valid) return false;
+	const Eigen::Vector3d eye =
+	    sample.target.trans - sample.target.rot * (m_refToTargetPose.linear().transpose() * m_refToTargetPose.translation());
+	const double moved = (calibration * eye - m_estimatedTransformation * eye).norm();
+	const double turned = Eigen::AngleAxisd(calibration.linear() * m_estimatedTransformation.linear().transpose()).angle();
+	return moved <= kFilterHoldMetres && turned <= kFilterHoldRadians;
+}
+
 CalibrationCalc::FilterOutcome CalibrationCalc::ApplyFilter(bool& lerp)
 {
 	if (!FilterActive()) return FilterOutcome::Unavailable;
@@ -104,7 +286,8 @@ CalibrationCalc::FilterOutcome CalibrationCalc::ApplyFilter(bool& lerp)
 	relative.translation() = state.x;
 	if (!calibration.matrix().allFinite() || !relative.matrix().allFinite()) return FilterOutcome::Unavailable;
 
-	if (m_isValid && m_filterAge < kFilterConfirmBatches) {
+	if (m_recoveringRebase && !RebaseCorrectionIsSafe(calibration)) return FilterOutcome::Held;
+	if (!m_recoveringRebase && m_isValid && m_filterAge < kFilterConfirmBatches) {
 		const double moved = (calibration.translation() - m_estimatedTransformation.translation()).norm();
 		const double turned = Eigen::AngleAxisd(calibration.linear() * m_estimatedTransformation.linear().transpose()).angle();
 		if (moved > kFilterHoldMetres || turned > kFilterHoldRadians) {
@@ -116,10 +299,12 @@ CalibrationCalc::FilterOutcome CalibrationCalc::ApplyFilter(bool& lerp)
 	double error = INFINITY;
 	Eigen::Vector3d posOffset = Eigen::Vector3d::Zero();
 	if (!ValidateCalibration(calibration, &error, &posOffset)) return FilterOutcome::Unavailable;
+	if (m_recoveringRebase && error > kFilterHoldMetres) return FilterOutcome::Held;
 	Metrics::posOffset_rawComputed.Push(posOffset * 1000);
 	Metrics::error_rawComputed.Push(error * 1000);
 
 	m_filterHeld = 0;
+	if (m_recoveringRebase && m_filter.HasRecoveryWindow()) m_recoveringRebase = false;
 	lerp = m_isValid;
 	m_isValid = true;
 	m_estimatedTransformation = calibration;
@@ -219,7 +404,6 @@ Eigen::Vector3d CalibrationCalc::CalibrateRotation(const bool ignoreOutliers) co
 	std::vector<bool> valids;
 	if (ignoreOutliers) valids = DetectOutliers();
 
-	// Kabsch algorithm
 	Eigen::Vector2d refCentroid(0, 0), targetCentroid(0, 0);
 	Eigen::Matrix2d crossCV = Eigen::Matrix2d::Zero();
 	double count = 0.0;
@@ -242,18 +426,14 @@ Eigen::Vector3d CalibrationCalc::CalibrateRotation(const bool ignoreOutliers) co
 		}
 	}
 
-	// Singular Value Decomposition (SVD)
 	Eigen::JacobiSVD<Eigen::Matrix2d> svd(crossCV, Eigen::ComputeFullU | Eigen::ComputeFullV);
 
-	// Calculate 2D rotation matrix
 	Eigen::Matrix2d flip = Eigen::Matrix2d::Identity();
 	if ((svd.matrixV() * svd.matrixU().transpose()).determinant() < 0) flip(1, 1) = -1;
 	Eigen::Matrix2d rot = svd.matrixV() * flip * svd.matrixU().transpose();
 
-	// Calculate yaw angle in radians
 	double yaw = std::atan2(rot(1, 0), rot(0, 0));
 
-	// Convert to degrees
 	Eigen::Vector3d euler(0.0, yaw * 180.0 / EIGEN_PI, 0.0);
 
 	return euler;
@@ -317,16 +497,6 @@ Eigen::AffineCompact3d CalibrationCalc::ComputeCalibration(const bool ignoreOutl
 	return trans * rot;
 }
 
-// Given:
-//   R - the reference pose (in reference world space)
-//   T - the target pose (in target world space)
-//   C - the true calibration (target world -> reference world)
-// We assume that there is some "static target pose" S s.t.:
-// R * S = C * T (we'll call this the static target pose)
-// To compute S:
-// S = R^-1 * C * T
-// To compute C:
-// R * S * T^-1 = C
 
 namespace {
 	class PoseAverager
@@ -348,7 +518,6 @@ namespace {
 
 		Eigen::AffineCompact3d Average()
 		{
-			// https://stackoverflow.com/a/27410865/36723
 			auto quatT = quatAvg.transpose();
 			Eigen::Matrix4d quatMul = quatAvg * quatT;
 			Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d> solver;
@@ -387,7 +556,6 @@ namespace {
 	};
 }
 
-// S = R^-1 * C * T
 Eigen::AffineCompact3d CalibrationCalc::EstimateRefToTargetPose(const Eigen::AffineCompact3d& calibration) const
 {
 	return PoseAverager::AverageFor(m_samples, [&](const auto& sample) {
@@ -395,14 +563,8 @@ Eigen::AffineCompact3d CalibrationCalc::EstimateRefToTargetPose(const Eigen::Aff
 	});
 }
 
-/*
- * This calibration routine attempts to use the estimated refToTargetPose to derive the
- * playspace calibration based on the relative position of reference and target device.
- * This computation can be performed even when the devices are not moving.
- */
 bool CalibrationCalc::CalibrateByRelPose(Eigen::AffineCompact3d& out) const
 {
-	// R * S * T^-1 = C
 	out = PoseAverager::AverageFor(m_samples, [&](const auto& sample) {
 		return Eigen::AffineCompact3d(sample.ref.ToAffine() * m_refToTargetPose * sample.target.ToAffine().inverse());
 	});
@@ -477,7 +639,6 @@ void CalibrationCalc::ComputeInstantOffset()
 
 	const auto updatedPose = ApplyTransform(latestSample.target, m_estimatedTransformation);
 
-	// Now move the transform from world to HMD space
 	const auto hmdOriginPos = updatedPose.trans - latestSample.ref.trans;
 	const auto hmdSpace = latestSample.ref.rot.inverse() * hmdOriginPos;
 
@@ -487,11 +648,13 @@ void CalibrationCalc::ComputeInstantOffset()
 bool CalibrationCalc::ComputeIncrementalImpl(bool& lerp, double threshold, double relPoseMaxError, const bool ignoreOutliers)
 {
 	Metrics::RecordTimestamp();
+	if (m_samples.size() < 3) return false;
 
 	if (engine == ContinuousEngine::Filter) {
 		const FilterOutcome outcome = ApplyFilter(lerp);
 		if (outcome == FilterOutcome::Applied) return true;
 		if (outcome == FilterOutcome::Held) return false;
+		if (m_recoveringRebase) return false;
 	}
 
 	double priorCalibrationError = INFINITY;
@@ -574,7 +737,6 @@ bool CalibrationCalc::ComputeIncrementalImpl(bool& lerp, double threshold, doubl
 
 		if (m_isValid) {
 			if (priorCalibrationError < newError * threshold) {
-				// If we have a more noisy calibration than before, avoid updating.
 				newCalibrationValid = false;
 				shouldRapidCorrect = false;
 				if (rejection == SolveRejection::None) {
@@ -587,7 +749,6 @@ bool CalibrationCalc::ComputeIncrementalImpl(bool& lerp, double threshold, doubl
 		ComputeInstantOffset();
 	}
 
-	// Now, can we use the relative pose to perform a rapid correction?
 	if (!newCalibrationValid && shouldRapidCorrect) {
 		double existingPoseErrorUsingRelPosition = RetargetingErrorRMS(m_refToTargetPose.translation(), m_estimatedTransformation);
 		Metrics::error_currentCalRelPose.Push(existingPoseErrorUsingRelPosition * 1000);

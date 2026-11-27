@@ -1,103 +1,57 @@
 #pragma once
 
-#include "Logging.h"
-#include <MinHook.h>
+#include "HookGate.h"
+
+#include <array>
 #include <atomic>
-#include <map>
-#include <string>
+#include <cstddef>
+#include <initializer_list>
+#include <utility>
 
-class IHook
-{
-public:
-	const std::string name;
+namespace spacecal::method_hooks {
 
-	IHook(const std::string& name) : name(name) {}
-	virtual ~IHook() {}
-
-	virtual void QueueDisable() = 0;
-	virtual void MarkUnhooked() = 0;
-	virtual bool DisableNow() = 0;
-	virtual void Destroy() = 0;
-
-	bool IsRegistered() const noexcept { return registered.load(std::memory_order_acquire); }
-
-	static bool Exists(const std::string& name);
-	static void Register(IHook* hook);
-	static void Unregister(IHook* hook);
-	static bool DisableAll();
-	static void DestroyAll();
-
-private:
-	std::atomic<bool> registered{false};
-	static std::map<std::string, IHook*> hooks;
-};
-
-template <class FuncType> class Hook : public IHook
-{
-public:
-	FuncType originalFunc = nullptr;
-	Hook(const std::string& name) : IHook(name) {}
-
-	FuncType Original() const { return unhooked.load(std::memory_order_seq_cst) ? reinterpret_cast<FuncType>(targetFunc) : originalFunc; }
-
-	bool CreateHookInObjectVTable(void* object, int vtableOffset, void* detourFunction)
+	struct Patch
 	{
-		// For virtual objects, VC++ adds a pointer to the vtable as the first member.
-		// To access the vtable, we simply dereference the object.
-		void** vtable = *((void***)object);
+		size_t slot;
+		bool (*create)(void*);
+	};
 
-		// The vtable itself is an array of pointers to member functions,
-		// in the order they were declared in.
-		unhooked.store(false, std::memory_order_seq_cst);
-		targetFunc = vtable[vtableOffset];
+	bool Install(void* object, size_t requiredSlots, std::initializer_list<Patch> patches);
+	bool CreateTrampoline(void* target, void* detour, void** trampoline);
 
-		auto err = MH_CreateHook(targetFunc, detourFunction, (LPVOID*)&originalFunc);
-		if (err != MH_OK) {
-			LOG("Failed to create hook for %s, error: %s", name.c_str(), MH_StatusToString(err));
-			return false;
+	template <auto Handler> struct MethodBinding;
+
+	template <class Result, class Interface, class... Args,
+	          Result (*Handler)(hook_gate::Epoch, Result (*)(Interface*, Args...), Interface*, Args...)>
+	struct MethodBinding<Handler>
+	{
+		using Method = Result (*)(Interface*, Args...);
+		static constexpr size_t kTargetLimit = 128;
+		static inline std::array<std::atomic<Method>, kTargetLimit> originals{};
+		static inline size_t targetCount = 0;
+
+		template <size_t Index> static Result Invoke(Interface* object, Args... args)
+		{
+			const hook_gate::Invocation invocation;
+			return Handler(invocation.Session(), originals[Index].load(std::memory_order_acquire), object, args...);
 		}
 
-		err = MH_EnableHook(targetFunc);
-		if (err != MH_OK) {
-			LOG("Failed to enable hook for %s, error: %s", name.c_str(), MH_StatusToString(err));
-			MH_RemoveHook(targetFunc);
-			return false;
+		template <size_t... Index> static constexpr auto Entries(std::index_sequence<Index...>)
+		{
+			return std::array<Method, sizeof...(Index)>{&Invoke<Index>...};
 		}
 
-		LOG("Enabled hook for %s", name.c_str());
-		enabled = true;
-		return true;
-	}
-
-	void QueueDisable() override
-	{
-		if (enabled) MH_QueueDisableHook(targetFunc);
-	}
-
-	void MarkUnhooked() override
-	{
-		if (enabled) unhooked.store(true, std::memory_order_seq_cst);
-	}
-
-	bool DisableNow() override
-	{
-		if (!enabled) return true;
-		const MH_STATUS status = MH_DisableHook(targetFunc);
-		if (status != MH_OK && status != MH_ERROR_DISABLED) return false;
-		unhooked.store(true, std::memory_order_seq_cst);
-		return true;
-	}
-
-	void Destroy() override
-	{
-		if (enabled) {
-			MH_RemoveHook(targetFunc);
-			enabled = false;
+		static bool Create(void* target)
+		{
+			static constexpr auto entries = Entries(std::make_index_sequence<kTargetLimit>{});
+			if (targetCount == originals.size()) return false;
+			void* trampoline = nullptr;
+			if (!CreateTrampoline(target, reinterpret_cast<void*>(entries[targetCount]), &trampoline)) return false;
+			originals[targetCount++].store(reinterpret_cast<Method>(trampoline), std::memory_order_release);
+			return true;
 		}
-	}
+	};
 
-private:
-	bool enabled = false;
-	std::atomic<bool> unhooked{false};
-	void* targetFunc = nullptr;
-};
+	template <size_t Slot, auto Handler> inline constexpr Patch Method{Slot, &MethodBinding<Handler>::Create};
+
+}

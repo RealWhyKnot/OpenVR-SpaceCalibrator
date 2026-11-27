@@ -5,16 +5,17 @@
 
 #include <atomic>
 #include <cstdint>
-#include <mutex>
 
 namespace spacecal::hook_gate {
+
+	using Epoch = uint64_t;
 
 	namespace detail {
 		constexpr unsigned kShardCount = 16;
 
-		struct alignas(64) OpenFlag
+		struct alignas(64) SessionEpoch
 		{
-			std::atomic<bool> value{true};
+			std::atomic<Epoch> value{0};
 		};
 
 		struct alignas(64) Shard
@@ -22,9 +23,8 @@ namespace spacecal::hook_gate {
 			std::atomic<int64_t> count{0};
 		};
 
-		inline OpenFlag open;
+		inline SessionEpoch epoch;
 		inline Shard shards[kShardCount];
-		inline std::mutex installMutex;
 
 		inline unsigned ShardIndex()
 		{
@@ -42,55 +42,70 @@ namespace spacecal::hook_gate {
 		}
 	}
 
-	struct Scope
+	inline Epoch Current()
 	{
-		Scope() : shard(detail::ShardIndex()), open(false), counted(false)
+		return detail::epoch.value.load(std::memory_order_seq_cst);
+	}
+
+	inline bool IsOpen(Epoch epoch)
+	{
+		return (epoch & 1) != 0;
+	}
+
+	class Invocation
+	{
+	public:
+		Invocation() : previous(current), epoch(previous ? previous->epoch : Current()) { current = this; }
+		~Invocation() { current = previous; }
+		Invocation(const Invocation&) = delete;
+		Invocation& operator=(const Invocation&) = delete;
+
+		Epoch Session() const { return epoch; }
+
+	private:
+		static inline thread_local const Invocation* current = nullptr;
+		const Invocation* const previous;
+		const Epoch epoch;
+	};
+
+	class Scope
+	{
+	public:
+		explicit Scope(Epoch epoch = Current())
 		{
-			if (!detail::open.value.load(std::memory_order_seq_cst)) return;
-			detail::shards[shard].count.fetch_add(1, std::memory_order_seq_cst);
-			if (detail::open.value.load(std::memory_order_seq_cst)) {
-				open = true;
-				counted = true;
-			}
-			else {
-				detail::shards[shard].count.fetch_sub(1, std::memory_order_seq_cst);
-			}
+			if (!IsOpen(epoch) || epoch != Current()) return;
+			auto& candidate = detail::shards[detail::ShardIndex()].count;
+			candidate.fetch_add(1, std::memory_order_seq_cst);
+			if (epoch == Current())
+				count = &candidate;
+			else
+				candidate.fetch_sub(1, std::memory_order_seq_cst);
 		}
 
 		~Scope()
 		{
-			if (counted) detail::shards[shard].count.fetch_sub(1, std::memory_order_seq_cst);
+			if (count) count->fetch_sub(1, std::memory_order_seq_cst);
 		}
 
 		Scope(const Scope&) = delete;
 		Scope& operator=(const Scope&) = delete;
 
-		bool Open() const { return open; }
+		bool Open() const { return count != nullptr; }
 
 	private:
-		unsigned shard;
-		bool open;
-		bool counted;
+		std::atomic<int64_t>* count = nullptr;
 	};
-
-	inline std::mutex& InstallMutex()
-	{
-		return detail::installMutex;
-	}
-
-	inline bool IsOpen()
-	{
-		return detail::open.value.load(std::memory_order_seq_cst);
-	}
 
 	inline void Close()
 	{
-		detail::open.value.store(false, std::memory_order_seq_cst);
+		const Epoch epoch = Current();
+		if (IsOpen(epoch)) detail::epoch.value.store(epoch + 1, std::memory_order_seq_cst);
 	}
 
 	inline void Reopen()
 	{
-		detail::open.value.store(true, std::memory_order_seq_cst);
+		const Epoch epoch = Current();
+		if (!IsOpen(epoch)) detail::epoch.value.store(epoch + 1, std::memory_order_seq_cst);
 	}
 
 	inline int64_t InFlight()
@@ -101,17 +116,11 @@ namespace spacecal::hook_gate {
 	inline bool Drain(unsigned timeoutMs)
 	{
 		const ULONGLONG deadline = GetTickCount64() + timeoutMs;
-		int quietPolls = 0;
-		for (;;) {
-			if (detail::Total() == 0) {
-				if (++quietPolls >= 2) return true;
-			}
-			else {
-				quietPolls = 0;
-			}
+		while (detail::Total() != 0) {
 			if (GetTickCount64() >= deadline) return false;
 			Sleep(1);
 		}
+		return true;
 	}
 
 }

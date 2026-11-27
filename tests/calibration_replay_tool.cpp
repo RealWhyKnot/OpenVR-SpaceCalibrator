@@ -2,6 +2,7 @@
 
 #include "Calibration.h"
 #include "CalibrationRecording.h"
+#include "CalibrationMetrics.h"
 #include "calibration_replay_score.h"
 
 #include <algorithm>
@@ -100,6 +101,7 @@ namespace {
 
 int main(int argc, char** argv)
 {
+	Metrics::enableLogs = false;
 	calrec::ReplayOptions options;
 	std::optional<bool> tilt;
 	bool score = false;
@@ -119,6 +121,7 @@ int main(int argc, char** argv)
 		}
 	}
 	options.keepSamples = score;
+	options.guardPairs = true;
 
 	if (firstFile >= argc || std::string_view(argv[firstFile]).substr(0, 2) == "--") {
 		std::fprintf(stderr, "usage: calibration_replay_tool [--lock=0|1] [--static=0|1] [--tilt=0|1] [--solver=legacy|filter] "
@@ -173,6 +176,17 @@ int main(int argc, char** argv)
 			}
 		}
 		if (score) {
+			std::vector<double> rms;
+			for (const calrec::ReplayedSolve& solve : report.solves) {
+				if (std::isfinite(solve.rmsMm)) rms.push_back(solve.rmsMm);
+			}
+			if (!rms.empty())
+				std::printf("  solve RMS: median %.3f mm, p95 %.3f mm, max %.3f mm (%zu solves)\n", Middle(rms, 0.50), Middle(rms, 0.95),
+				            *std::max_element(rms.begin(), rms.end()), rms.size());
+			std::printf("  filter: %zu samples admitted, %zu restarts, %zu mount replacements, %zu simulated Head-Lock releases, "
+			            "%zu origin rebases, %zu tracker quarantines\n",
+			            report.acceptedSamples, report.filterRestarts, report.mountReplacements, report.headLockReleases,
+			            report.originRebases, report.trackerQuarantines);
 			const std::vector<calref::Fit> reference = BuildReference(report);
 			PrintScore(calscore::ScoreReplay(report, &reference));
 		}

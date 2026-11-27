@@ -1,0 +1,595 @@
+#include <iostream>
+
+#include "Calibration.h"
+#include "CalibrationMetrics.h"
+#include "CalibrationRecording.h"
+#include "HeadLockObserve.h"
+#include "PoseHealth.h"
+#include "headlock_recorded_slices.h"
+
+#include <cstdio>
+#include <sstream>
+
+CalibrationContext CalCtx;
+
+namespace jointcal {
+	template <class Tag, typename Tag::Member member> struct TestAccess
+	{
+		friend typename Tag::Member Get(Tag) { return member; }
+	};
+
+	struct MountJobField
+	{
+		using Member = std::shared_ptr<MountJob> JointFilter::*;
+		friend Member Get(MountJobField);
+	};
+
+	struct MountAdvance
+	{
+		using Member = void (JointFilter::*)();
+		friend Member Get(MountAdvance);
+	};
+
+	struct EvaluateMountJob
+	{
+		using Member = void (*)(MountJob&);
+		friend Member Get(EvaluateMountJob);
+	};
+
+	struct FilterEstimate
+	{
+		using Member = State JointFilter::*;
+		friend Member Get(FilterEstimate);
+	};
+
+	template struct TestAccess<MountJobField, &JointFilter::job_>;
+	template struct TestAccess<MountAdvance, &JointFilter::AdvanceMountCheck>;
+	template struct TestAccess<EvaluateMountJob, &JointFilter::EvaluateMountJob>;
+	template struct TestAccess<FilterEstimate, &JointFilter::st_>;
+}
+
+namespace {
+	using namespace spacecal::headlock;
+	int failures = 0;
+
+	void Check(bool ok, const char* expression, int line)
+	{
+		if (ok) return;
+		std::printf("line %d: %s\n", line, expression);
+		++failures;
+	}
+
+#define CHECK(condition) Check(condition, #condition, __LINE__)
+
+	::Pose ToPose(const spacecal::headlock::Pose& pose)
+	{
+		::Pose result;
+		result.rot = Eigen::Quaterniond(pose.q.w, pose.q.x, pose.q.y, pose.q.z).normalized().toRotationMatrix();
+		result.trans = {pose.p.x, pose.p.y, pose.p.z};
+		return result;
+	}
+
+	Sample ToSample(const Input& frame)
+	{
+		return {ToPose(frame.hmd), ToPose(frame.tracker), frame.ta};
+	}
+
+	void TestExcursionAdmission()
+	{
+		CalibrationCalc calc;
+		calc.engine = ContinuousEngine::Filter;
+		calc.guardPairMotion = true;
+		calc.setRelativeTransformation(Eigen::AffineCompact3d::Identity(), true);
+		long long before = 0;
+		uint64_t generation = 0;
+		for (unsigned i = 0; i < std::size(fixtures::excursion); ++i) {
+			const Sample sample = ToSample(fixtures::excursion[i]);
+			const size_t initialCount = calc.SampleCount();
+			if (i == fixtures::excursionStart) {
+				before = calc.FilterBatches();
+				generation = calc.Filter().Generation();
+			}
+			const bool accepted = calc.PushSample(sample);
+			if (i >= fixtures::excursionStart && i < fixtures::excursionStart + 15) {
+				CHECK(!accepted);
+				CHECK(calc.SampleCount() == initialCount);
+				CHECK(calc.FilterBatches() == before);
+				CHECK(calc.Filter().Generation() > generation);
+				CHECK(calc.PairStatus() == PairState::TrackerQuarantine);
+				CHECK(calc.Filter().LastEvent().kind == jointcal::FilterEvent::None);
+			}
+		}
+		CHECK(calc.PairStatus() == PairState::Accept);
+		CHECK(calc.Filter().LastEvent().kind != jointcal::FilterEvent::MountReplace);
+	}
+
+	void TestDropoutAndFreshness()
+	{
+		CHECK(spacecal::FreshPosePair(2.0, 1.901, 1.915));
+		CHECK(!spacecal::FreshPosePair(2.0, 1.899, 1.912));
+		CHECK(!spacecal::FreshPosePair(2.0, 1.97, 1.996));
+		vr::DriverPose_t pose{};
+		pose.poseTimeOffset = -0.101;
+		CHECK(!spacecal::FreshPosePair(2.0, spacecal::DevicePoseTime(2.0, pose), 1.99));
+
+		for (const double gap : {0.10, 0.434, 1.20}) {
+			CalibrationCalc calc;
+			calc.engine = ContinuousEngine::Filter;
+			calc.guardPairMotion = true;
+			calc.setRelativeTransformation(Eigen::AffineCompact3d::Identity(), true);
+			double time = 1.0;
+			const spacecal::headlock::Pose eye{{}, {0.0, 1.5, 0.0}};
+			auto push = [&] {
+				time += 0.04;
+				return calc.PushSample(ToSample({time, eye, time, eye, true}));
+			};
+			for (int i = 0; i < 9; ++i)
+				CHECK(push());
+			CHECK(!calc.PushSample(calc.LastSample()));
+			const size_t count = calc.SampleCount();
+			const Sample stale = ToSample({time + 0.01, eye, time - 0.101, eye, true});
+			CHECK(!calc.PushSample(stale, time + 0.01, time - 0.101));
+			CHECK(calc.SampleCount() == count);
+			calc.InterruptSamples();
+			time += gap;
+			for (int i = 0; i < 9; ++i)
+				CHECK(push());
+			CHECK(calc.FilterBatches() == 0);
+			CHECK(push());
+			CHECK(calc.FilterBatches() == 1);
+			const auto generation = calc.Filter().Generation();
+			calc.InterruptSamples(true);
+			CHECK(calc.Filter().Generation() == generation + 1);
+			CHECK(calc.Filter().HasCalibration());
+		}
+	}
+
+	jointcal::Sample MountSample(int i, const Eigen::AffineCompact3d& mount)
+	{
+		const double t = i * 0.03;
+		const Eigen::Quaterniond motion = Eigen::AngleAxisd(0.8 * std::sin(t * 2.0), Eigen::Vector3d::UnitX()) *
+		                                  Eigen::AngleAxisd(1.2 * std::cos(t * 1.1), Eigen::Vector3d::UnitZ()) *
+		                                  Eigen::AngleAxisd(1.5 * std::sin(t * 1.7), Eigen::Vector3d::UnitY());
+		const Eigen::Vector3d eye(0.3 * std::sin(t), 1.5 + 0.4 * std::cos(t * 2.1), 0.4 * std::sin(t * 0.47));
+		jointcal::Sample sample;
+		sample.R = motion.toRotationMatrix();
+		sample.p = eye;
+		sample.Q = sample.R * mount.linear();
+		sample.q = eye + sample.R * mount.translation();
+		sample.t = t;
+		return sample;
+	}
+
+	Sample ToOverlaySample(const jointcal::Sample& sample)
+	{
+		::Pose reference, tracker;
+		reference.rot = sample.R;
+		reference.trans = sample.p;
+		tracker.rot = sample.Q;
+		tracker.trans = sample.q;
+		return {reference, tracker, sample.t};
+	}
+
+	void TestAsynchronousOverlayBatch()
+	{
+		CalibrationCalc calc;
+		calc.engine = ContinuousEngine::Filter;
+		calc.SetPairPolicy(true, false, false);
+		spacecal::PoseCallbacks reference, tracker;
+		vr::DriverPose_t pose{};
+		pose.poseIsValid = pose.deviceIsConnected = true;
+		pose.result = vr::TrackingResult_Running_OK;
+		const auto tick = [&](double time) {
+			spacecal::MatchedPoses pair;
+			const auto availability = reference.Match(tracker, time, pair);
+			if (availability == spacecal::PairAvailability::Gap) calc.InterruptSamples();
+			if (availability == spacecal::PairAvailability::Fresh) {
+				const spacecal::headlock::Pose eye{{}, {pair.reference.vecPosition[0], 1.5, 0.0}};
+				CHECK(calc.PushSample(ToSample({time, eye, time, eye, true}), pair.referenceTime, pair.targetTime));
+			}
+			return availability;
+		};
+		int waiting = 0;
+		for (int i = 0; i < 22; ++i) {
+			const double time = 1.0 + i * 0.015;
+			reference.Push(time, pose, 0);
+			if (i % 2 == 0) tracker.Push(time - 0.005, pose, 0);
+			waiting += tick(time) == spacecal::PairAvailability::Waiting;
+		}
+		CHECK(waiting >= 9);
+		CHECK(calc.SampleCount() == 11);
+		CHECK(calc.FilterBatches() == 1);
+		CHECK(tick(1.5) == spacecal::PairAvailability::Gap);
+	}
+
+	void TestCalibrationAfterRebase(bool incremental)
+	{
+		using hlPose = spacecal::headlock::Pose;
+		Filter driver;
+		const hlPose origin{detail::Exp({0.0, 0.8, 0.0}), {1.2, -0.6, 0.4}};
+		const hlPose eye{{}, {0.0, 1.5, 0.0}};
+		for (int i = 1; i <= 35; ++i) {
+			const double time = i * 0.02;
+			const auto step = driver.Step({time, i < 10 ? eye : Product(origin, eye), time, eye, true});
+			CHECK(Distance(step.out, eye) < 1e-10);
+		}
+		CHECK(driver.Rebases() == 1);
+		driver.BeginExit();
+		for (int i = 36; i <= 45 && !driver.ExitDone(); ++i) {
+			const double time = i * 0.02;
+			const auto step = driver.Step({time, Product(origin, eye), time, eye, true});
+			CHECK(Distance(step.out, eye) < 1e-10);
+		}
+		CHECK(driver.ExitDone());
+
+		const Eigen::AffineCompact3d expected(Eigen::Translation3d(0.35, -0.26, 0.16) * Eigen::AngleAxisd(0.6, Eigen::Vector3d::UnitY()));
+		const Eigen::AffineCompact3d mount(Eigen::Translation3d(0.02, 0.09, -0.04));
+		const auto inverse = expected.inverse();
+		CalibrationCalc calc;
+		calc.engine = ContinuousEngine::Legacy;
+		calc.SetReferenceBasis(driver.Basis());
+		calc.Clear();
+		calc.setRelativeTransformation(mount, true);
+		for (int i = 0; i < 160; ++i) {
+			const auto sample = MountSample(i, mount);
+			const Eigen::Quaterniond rotation(sample.R);
+			const hlPose reference{{rotation.w(), rotation.x(), rotation.y(), rotation.z()}, {sample.p.x(), sample.p.y(), sample.p.z()}};
+			::Pose target;
+			target.rot = inverse.linear() * sample.Q;
+			target.trans = inverse * sample.q;
+			CHECK(calc.PushSample({ToPose(Product(origin, reference)), target, sample.t}));
+			CHECK((calc.LastSample().ref.trans - sample.p).norm() < 1e-10);
+			CHECK((calc.LastSample().ref.rot - sample.R).norm() < 1e-10);
+		}
+		bool lerp = false;
+		CHECK(incremental ? calc.ComputeIncremental(lerp, 1.0, 0.05, false) : calc.ComputeOneshot(false));
+		CHECK(calrec::TranslationGapMm(calc.Transformation(), expected) < 1e-7);
+		CHECK(calrec::RotationGapDeg(calc.Transformation(), expected) < 1e-8);
+	}
+
+	void TestPhysicalMountEvidence(double metres, double degrees, bool physical)
+	{
+		using spacecal::HeadLockController;
+		{
+			jointcal::JointFilter filter;
+			filter.cfg.lockRelative = true;
+			filter.cfg.guardedPairs = true;
+			filter.SetMountPrior(Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), true);
+			HeadLockController lock;
+			lock.SetMode(spacecal::CalibrationMode::HeadLock, 0.0);
+			lock.Start();
+			Eigen::AffineCompact3d moved = Eigen::AffineCompact3d::Identity();
+			moved.linear() = Eigen::AngleAxisd(degrees * jointcal::kDeg, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+			moved.translation().x() = metres;
+			unsigned replaced = 0, restarts = 0, releases = 0;
+			for (int i = 0; i < 1800; ++i) {
+				if (i == 400) CHECK(lock.Frozen());
+				const auto sample = MountSample(i, i >= 400 ? moved : Eigen::AffineCompact3d::Identity());
+				if (!filter.Push(sample)) continue;
+				const auto event = filter.LastEvent().kind;
+				const auto& state = filter.Get();
+				spacecal::HeadLockObservation o;
+				o.time = sample.t;
+				o.running = true;
+				o.filterActive = filter.Trusted() && filter.HasCalibration();
+				o.batchCount = (i + 1) / jointcal::FilterConfig::kBatch;
+				o.restarted = event == jointcal::FilterEvent::Start || event == jointcal::FilterEvent::Jump;
+				o.mountReplaced = event == jointcal::FilterEvent::MountReplace;
+				o.mountVerified = o.mountReplaced;
+				o.calibration.linear() = state.Rc;
+				o.calibration.translation() = state.tc;
+				o.mount.linear() = state.Rx;
+				o.mount.translation() = state.x;
+				o.sigmaRotDeg = 0.1;
+				o.sigmaPosMm = 1.0;
+				restarts += event == jointcal::FilterEvent::Jump;
+				replaced += o.mountReplaced;
+				releases += lock.Observe(o) == HeadLockController::Action::Unlock;
+			}
+			std::printf("mount evidence %.1f mm / %.1f deg: %u restarts, %u replacements, %u releases\n", metres * 1000.0, degrees,
+			            restarts, replaced, releases);
+			CHECK(replaced == (physical ? 1u : 0u));
+			CHECK(releases == (physical ? 1u : 0u));
+			if (!physical) CHECK(restarts == 0 && lock.Frozen());
+			CHECK((filter.Get().x - moved.translation()).norm() < 0.004);
+			const auto verified = filter.Checkpoint().verifiedMount;
+			const Eigen::AffineCompact3d expected = physical ? moved : Eigen::AffineCompact3d::Identity();
+			CHECK((verified.x - expected.translation()).norm() < 1e-9);
+			CHECK((verified.Rx - expected.linear()).norm() < 1e-9);
+		}
+	}
+
+	void TestPostRebaseCorrectionAtEye()
+	{
+		CalibrationCalc calc;
+		calc.engine = ContinuousEngine::Filter;
+		calc.SetPairPolicy(true, true, true);
+		const Eigen::AffineCompact3d mount = Eigen::AffineCompact3d::Identity();
+		calc.setRelativeTransformation(mount, true);
+		bool lerp = false;
+		const double angle = 0.99 * jointcal::kDeg;
+		const double translation = 0.084108034;
+		const double eyeJump = 0.044028814;
+		const Eigen::Vector3d eye(0, (translation - eyeJump) / std::sin(angle), 0);
+		const Eigen::Vector3d offset = eye - MountSample(799, mount).p;
+		const auto push = [&](int i) {
+			auto sample = MountSample(i, mount);
+			sample.p += offset;
+			sample.q += offset;
+			if (i >= 160) sample.p.x() += 0.004;
+			CHECK(calc.PushSample(ToOverlaySample(sample)));
+			if (calc.SampleCount() > 80) calc.ShiftSample();
+		};
+
+		for (int i = 0; i < 160; ++i)
+			push(i);
+		CHECK(calc.ComputeIncremental(lerp, 1.0, 0.05, false));
+		calc.SetReferenceBasis({}, true);
+		for (int i = 160; i < 799; ++i) {
+			push(i);
+			if ((i + 1) % 10 == 0) calc.ComputeIncremental(lerp, 1.0, 0.05, false);
+		}
+		push(799);
+		CHECK(calc.GetFilterContinuity().recoveringRebase);
+		const auto previous = calc.Transformation();
+		auto& filter = const_cast<jointcal::JointFilter&>(calc.Filter());
+		auto& estimate = filter.*Get(jointcal::FilterEstimate{});
+		const auto genuine = estimate;
+		const Eigen::AffineCompact3d correction(Eigen::Translation3d(translation, 0., 0.) *
+		                                        Eigen::AngleAxisd(angle, Eigen::Vector3d::UnitZ()));
+		const Eigen::AffineCompact3d faulty = previous * correction;
+		estimate.Rc = faulty.linear();
+		estimate.tc = faulty.translation();
+		CHECK(std::fabs((faulty * eye - previous * eye).norm() - eyeJump) < 0.001);
+		CHECK(!calc.ComputeIncremental(lerp, 1.0, 0.05, false));
+		CHECK(calc.Transformation().matrix() == previous.matrix());
+
+		estimate = genuine;
+		for (int i = 800; i < 1450; ++i) {
+			push(i);
+			if ((i + 1) % 10 == 0) CHECK(calc.ComputeIncremental(lerp, 1.0, 0.05, false));
+		}
+		CHECK(!calc.GetFilterContinuity().recoveringRebase);
+		CHECK((calc.Transformation().translation() - Eigen::Vector3d(0.004, 0., 0.)).norm() < 0.002);
+	}
+
+	void TestLateMountJob()
+	{
+		jointcal::JointFilter filter;
+		filter.cfg.asyncCheck = true;
+		filter.SetMountPrior(Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), true);
+		const Eigen::AffineCompact3d mount = Eigen::AffineCompact3d::Identity();
+		for (int i = 0; i < 10; ++i)
+			filter.Push(MountSample(i, mount));
+		CHECK(filter.HasCalibration());
+		const auto estimate = filter.Get();
+		auto& queued = filter.*Get(jointcal::MountJobField{});
+		auto job = std::make_shared<jointcal::MountJob>();
+		job->generation = filter.Generation();
+		job->result.ok = true;
+		job->result.verified = true;
+		job->result.r.state = estimate;
+		job->result.r.state.x.x() += 0.030;
+		job->result.P = filter.Covariance();
+		queued = job;
+		filter.Interrupt(true);
+		CHECK(!queued);
+		CHECK(filter.Generation() != job->generation);
+		job->done.store(true, std::memory_order_release);
+		queued = std::move(job);
+		(filter.*Get(jointcal::MountAdvance{}))();
+		CHECK(!queued);
+		CHECK((filter.Get().x - estimate.x).norm() == 0.0);
+		CHECK(filter.LastEvent().kind == jointcal::FilterEvent::None);
+	}
+
+	void TestHeadLockReleaseThreshold()
+	{
+		using spacecal::HeadLockController;
+		for (const bool rotate : {false, true}) {
+			HeadLockController lock;
+			lock.SetMode(spacecal::CalibrationMode::HeadLock, 0.0);
+			lock.Start();
+			spacecal::HeadLockObservation o;
+			o.running = true;
+			o.filterActive = true;
+			o.sigmaRotDeg = 0.1;
+			o.sigmaPosMm = 1.0;
+			const auto step = [&] {
+				o.time += 0.5;
+				++o.batchCount;
+				return lock.Observe(o);
+			};
+			for (int i = 0; i <= HeadLockController::kSettleBatches; ++i)
+				step();
+			CHECK(lock.Frozen());
+			o.mountReplaced = true;
+			o.mount.translation().x() = 0.0149;
+			o.mount.linear() = Eigen::AngleAxisd(1.99 * jointcal::kDeg, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+			CHECK(step() == HeadLockController::Action::None);
+			CHECK(lock.Frozen());
+			if (rotate)
+				o.mount.linear() = Eigen::AngleAxisd(2.0 * jointcal::kDeg, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+			else
+				o.mount.translation().x() = 0.015;
+			CHECK(step() == HeadLockController::Action::Unlock);
+			CHECK(lock.LastFallback() == spacecal::HeadLockFallback::MountReplaced);
+		}
+	}
+
+	void TestLoggingAndSegments()
+	{
+		Metrics::HeadLockLog log;
+		protocol::HeadLockStatus status{};
+		status.state = protocol::HeadLockLocking;
+		CHECK(log.Observe(status, 0.0).immediate);
+		for (int i = 1; i < 120; ++i) {
+			status.state = i % 2 ? protocol::HeadLockLocked : protocol::HeadLockLocking;
+			const auto decision = log.Observe(status, i * 0.25);
+			CHECK(!decision.immediate && !decision.summary);
+		}
+		status.state = protocol::HeadLockLocking;
+		const auto summary = log.Observe(status, 30.0);
+		CHECK(summary.summary && summary.transitions == 120);
+		status.state = protocol::HeadLockHolding;
+		status.reason = protocol::HeadLockReasonTrackerQuarantine;
+		status.innovationMm = 34.0f;
+		status.rebaseMm = 1550.0f;
+		CHECK(log.Observe(status, 30.25).immediate);
+		spacecal::HeadLockController controller;
+		controller.NoteDriverStatus(status, 30.25);
+		CHECK(controller.Report(30.25).holdReason == status.reason);
+		++status.rebaseGeneration;
+		++status.holds;
+		CHECK(log.Observe(status, 30.5).immediate);
+		int poll = 0;
+		for (const auto state : {protocol::HeadLockLocked, protocol::HeadLockHolding, protocol::HeadLockOff}) {
+			status.state = state;
+			++status.holds;
+			CHECK(!log.Observe(status, 30.5 + ++poll * 0.25).immediate);
+		}
+		CHECK(log.Observe(status, 31.5).immediate);
+		CHECK(!log.Observe(status, 31.75).immediate);
+	}
+
+	void TestRolloverResumesPartialBatch(int split)
+	{
+		const Eigen::AffineCompact3d mount(Eigen::Translation3d(0.02, 0.09, -0.04));
+		CalibrationCalc calc;
+		calc.engine = ContinuousEngine::Filter;
+		calc.SetPairPolicy(true, false, false);
+		calc.setRelativeTransformation(mount, true);
+		std::ostringstream original, resumed;
+		calrec::Recorder first(original), second(resumed);
+		first.Begin(calc);
+		calc.observer = &first;
+		size_t preambleSize = 0;
+		for (int i = 0; i < 60; ++i) {
+			if (i == split) {
+				CHECK(first.NeedsSegment(100));
+				second.Begin(calc);
+				preambleSize = static_cast<size_t>(resumed.tellp());
+				calc.observer = &second;
+			}
+			const auto sample = MountSample(i, mount);
+			::Pose reference, tracker;
+			reference.rot = sample.R;
+			reference.trans = sample.p;
+			tracker.rot = sample.Q;
+			tracker.trans = sample.q;
+			CHECK(calc.PushSample({reference, tracker, sample.t}, sample.t, sample.t));
+			bool lerp = false;
+			if (i == split + 7 || i == 59) CHECK(calc.ComputeIncremental(lerp, 1.0, 0.05, false));
+		}
+		CHECK(calc.FilterBatches() == 6);
+		for (const auto& contents : {original.str() + resumed.str().substr(preambleSize), resumed.str()}) {
+			CalibrationCalc replay;
+			std::istringstream input(contents);
+			const auto report = calrec::Replay(input, replay);
+			CHECK(report.ok);
+			CHECK(report.samples == 60);
+			CHECK(replay.SampleCount() == 60);
+			CHECK(replay.Filter().HasCalibration());
+			CHECK(replay.FilterBatches() == calc.FilterBatches());
+			CHECK(replay.Filter().Covariance() == calc.Filter().Covariance());
+			CHECK(replay.Transformation().matrix() == calc.Transformation().matrix());
+			CHECK(report.solves.size() == 2);
+			for (const auto& solve : report.solves)
+				CHECK(calrec::SameOutcome(solve.recorded, solve.replayed));
+		}
+	}
+
+	void TestRolloverResumesPendingMountCheck(bool replacement)
+	{
+		const Eigen::AffineCompact3d mount(Eigen::Translation3d(replacement ? 0.023 : 0.0, 0.0, 0.0));
+		CalibrationCalc calc;
+		calc.engine = ContinuousEngine::Filter;
+		calc.setRelativeTransformation(mount, true);
+		for (int i = 0; i < 600; ++i) {
+			CHECK(calc.PushSample(ToOverlaySample(MountSample(i, mount))));
+			if (calc.SampleCount() > 80) calc.ShiftSample();
+		}
+		bool lerp = false;
+		CHECK(calc.ComputeIncremental(lerp, 1.0, 0.05, false));
+		auto snapshot = calc.Filter().Checkpoint();
+		snapshot.armed = true;
+		snapshot.verifiedMount = jointcal::State();
+		CHECK(calc.RestoreFilter(snapshot));
+		calc.asyncMountCheck = true;
+
+		auto& filter = const_cast<jointcal::JointFilter&>(calc.Filter());
+		auto job = std::make_shared<jointcal::MountJob>();
+		job->window.assign(snapshot.samples.begin(), snapshot.samples.end());
+		job->m = static_cast<int>(job->window.size());
+		job->prior = snapshot.verifiedMount;
+		job->generation = filter.Generation();
+		job->verify = true;
+		filter.*Get(jointcal::MountJobField{}) = job;
+
+		std::ostringstream original, resumed;
+		calrec::Recorder first(original), second(resumed);
+		first.Begin(calc);
+		calc.observer = &first;
+		size_t resumedHeader = 0;
+		const auto compare = [&] {
+			const auto liveEvent = filter.LastEvent();
+			for (const std::string& recording : {original.str() + resumed.str().substr(resumedHeader), resumed.str()}) {
+				CalibrationCalc replay;
+				std::istringstream input(recording);
+				const auto report = calrec::Replay(input, replay);
+				CHECK(report.ok);
+				CHECK(replay.FilterBatches() == calc.FilterBatches());
+				CHECK(replay.Filter().Covariance() == filter.Covariance());
+				CHECK(replay.Transformation().matrix() == calc.Transformation().matrix());
+				const auto event = replay.Filter().LastEvent();
+				CHECK(event.kind == liveEvent.kind && event.window == liveEvent.window && event.stat == liveEvent.stat);
+				CHECK(static_cast<bool>(replay.Filter().Checkpoint().job) == static_cast<bool>(filter.Checkpoint().job));
+				CHECK(!report.solves.empty());
+				for (const auto& solve : report.solves)
+					CHECK(calrec::SameOutcome(solve.recorded, solve.replayed));
+			}
+		};
+
+		for (int i = 600; i < 620; ++i) {
+			if (i == 602) {
+				second.Begin(calc);
+				resumedHeader = static_cast<size_t>(resumed.tellp());
+				calc.observer = &second;
+			}
+			if (i == 610) Get(jointcal::EvaluateMountJob{})(*job);
+			CHECK(calc.PushSample(ToOverlaySample(MountSample(i, mount))));
+			calc.ShiftSample();
+			if ((i + 1) % 10 == 0) {
+				CHECK(calc.ComputeIncremental(lerp, 1.0, 0.05, false));
+				CHECK(filter.LastEvent().kind == (i == 609      ? jointcal::FilterEvent::None
+				                                  : replacement ? jointcal::FilterEvent::MountReplace
+				                                                : jointcal::FilterEvent::MountConfirm));
+				compare();
+			}
+		}
+	}
+}
+
+int main()
+{
+	Metrics::enableLogs = false;
+	TestExcursionAdmission();
+	TestDropoutAndFreshness();
+	TestAsynchronousOverlayBatch();
+	TestCalibrationAfterRebase(false);
+	TestCalibrationAfterRebase(true);
+	TestPostRebaseCorrectionAtEye();
+	TestPhysicalMountEvidence(0.023, 3.0, true);
+	TestPhysicalMountEvidence(0.015, 0.0, true);
+	TestPhysicalMountEvidence(0.0, 2.0, true);
+	TestPhysicalMountEvidence(0.008, 1.0, false);
+	TestLateMountJob();
+	TestHeadLockReleaseThreshold();
+	TestLoggingAndSegments();
+	TestRolloverResumesPartialBatch(2);
+	TestRolloverResumesPendingMountCheck(false);
+	TestRolloverResumesPendingMountCheck(true);
+	TestRolloverResumesPartialBatch(12);
+	TestRolloverResumesPartialBatch(32);
+	return failures ? 1 : 0;
+}

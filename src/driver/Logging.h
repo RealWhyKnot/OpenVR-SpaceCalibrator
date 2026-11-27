@@ -10,6 +10,7 @@ void CloseLogFile();
 tm TimeForLog();
 void LogFlush();
 void LogLine(const char* fmt, ...);
+bool DriverVerboseLoggingEnabled();
 
 #ifndef LOG
 #define LOG(...)                                                                                                                           \

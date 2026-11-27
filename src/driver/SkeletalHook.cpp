@@ -1,4 +1,5 @@
 #include "SkeletalHook.h"
+#include "ForwardingScope.h"
 #include "DriverInputVTable.h"
 #include "Hooking.h"
 #include "HookGate.h"
@@ -7,10 +8,13 @@
 #include "SkeletalSmoothingMath.h"
 
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -24,257 +28,137 @@ namespace spacecal::skeletal_hook {
 
 		namespace math = spacecal::skeletal;
 
+		struct MotionRangeState
+		{
+			math::FingerFrameState frame;
+			uint64_t reseedGeneration[math::kFingersPerHand]{};
+			uint16_t activeFingers = 0;
+		};
+
+		struct Entry
+		{
+			Entry(vr::VRInputComponentHandle_t handle, int handedness, vr::PropertyContainerHandle_t container)
+			    : handle(handle), handedness(handedness), container(container)
+			{
+			}
+
+			const vr::VRInputComponentHandle_t handle;
+			const int handedness;
+			const vr::PropertyContainerHandle_t container;
+			std::mutex mutex;
+			MotionRangeState range[math::kMotionRangeCount];
+		};
+
+		struct FaultCounter
+		{
+			std::atomic<uint64_t> count{0};
+			std::atomic<ULONGLONG> lastLogMs{0};
+		};
+
 		ServerTrackedDeviceProvider* g_driver = nullptr;
-
-		int64_t QpcFrequency()
-		{
-			static const int64_t frequency = [] {
-				LARGE_INTEGER value{};
-				QueryPerformanceFrequency(&value);
-				return (int64_t)value.QuadPart;
-			}();
-			return frequency;
-		}
-
+		std::unordered_map<vr::VRInputComponentHandle_t, std::shared_ptr<Entry>> g_entries;
+		std::shared_mutex g_entriesMutex;
+		std::atomic<uint64_t> g_reseedGeneration[2 * math::kFingersPerHand]{};
 		std::atomic<bool> g_skeletalFaulted{false};
-
-		struct HandState
-		{
-			math::FingerFrameState frame[math::kMotionRangeCount];
-
-			float windowMaxPosDelta = 0.0f;
-			int windowMaxPosDeltaBone = -1;
-			float windowMinQuatDot = 1.0f;
-			int windowMinQuatDotBone = -1;
-		};
-		HandState g_handState[2];
-
-		std::unordered_map<vr::VRInputComponentHandle_t, int> g_handleToHandedness;
-
-		std::shared_mutex g_handednessMutex;
-		std::mutex g_handStateMutex;
-
-		struct PerHandStats
-		{
-			std::atomic<uint64_t> totalCalls{0};
-			std::atomic<uint64_t> smoothedCalls{0};
-			std::atomic<uint64_t> passthroughCalls{0};
-			std::atomic<bool> firstCallLogged{false};
-		};
-		PerHandStats g_stats[2];
-		std::atomic<uint64_t> g_unknownHandleCalls{0};
-		std::atomic<uint64_t> g_invalidTransformCalls{0};
-		std::atomic<int64_t> g_lastStatsLogQpc{0};
-		std::atomic<int64_t> g_lastDeepStateLogQpc{0};
-		std::atomic<int64_t> g_subsystemInitQpc{0};
-		std::atomic<uint64_t> g_disabledPassthroughCalls{0};
-		constexpr int kDisabledFullPathCalls = 256;
-		std::atomic<int> g_disabledFullPathBudget{kDisabledFullPathCalls};
-		std::atomic<bool> g_lastGlobalSmoothing{false};
-		constexpr double kStatsLogIntervalSec = 30.0;
-		constexpr double kDeepStateLogIntervalSec = 60.0;
-
-		constexpr int kVerboseFirstCalls = 3;
-		std::atomic<int> g_verboseCallsRemaining[2] = {{kVerboseFirstCalls}, {kVerboseFirstCalls}};
-
-		std::atomic<bool> g_firstUnknownHandleLogged{false};
-		std::atomic<bool> g_firstCreateSkeletonLogged{false};
-		std::atomic<bool> g_lastAnySmoothing[2] = {{false}, {false}};
-		void* g_rejectedIface = nullptr;
-
-		Hook<vr::EVRInputError (*)(vr::IVRDriverInput*, vr::VRInputComponentHandle_t, vr::EVRSkeletalMotionRange,
-		                           const vr::VRBoneTransform_t*, uint32_t)>
-		    PublicUpdateSkeletonHook("IVRDriverInput::UpdateSkeletonComponent");
-		Hook<vr::EVRInputError (*)(vr::IVRDriverInput*, vr::PropertyContainerHandle_t, const char*, const char*, const char*,
-		                           vr::EVRSkeletalTrackingLevel, const vr::VRBoneTransform_t*, uint32_t, vr::VRInputComponentHandle_t*)>
-		    PublicCreateSkeletonHook("IVRDriverInput::CreateSkeletonComponent");
+		FaultCounter g_unknownHandles;
+		FaultCounter g_invalidTransforms;
+		bool g_verbose = false;
+		std::atomic<ULONGLONG> g_lastVerboseLogMs{0};
+		using UpdateSkeletonFn = vr::EVRInputError (*)(vr::IVRDriverInput*, vr::VRInputComponentHandle_t, vr::EVRSkeletalMotionRange,
+		                                               const vr::VRBoneTransform_t*, uint32_t);
+		using CreateSkeletonFn = vr::EVRInputError (*)(vr::IVRDriverInput*, vr::PropertyContainerHandle_t, const char*, const char*,
+		                                               const char*, vr::EVRSkeletalTrackingLevel, const vr::VRBoneTransform_t*, uint32_t,
+		                                               vr::VRInputComponentHandle_t*);
+		using LegacyCreateSkeletonFn = vr::EVRInputError (*)(void*, vr::PropertyContainerHandle_t, const char*, const char*, const char*,
+		                                                     const vr::VRBoneTransform_t*, uint32_t, vr::VRInputComponentHandle_t*);
+		using SkeletonPath = std::pair<vr::PropertyContainerHandle_t, std::string_view>;
+		thread_local ForwardingScope<SkeletonPath>* skeletonCreate = nullptr;
 
 		void SkeletalContainmentFault(const char* what)
 		{
 			if (g_skeletalFaulted.exchange(true, std::memory_order_relaxed)) return;
-			LOG("[skeletal] finger-smoothing detour threw: %s -- passing fingers through unsmoothed",
-			    (what && what[0]) ? what : "(unknown exception)");
+			LOG("[skeletal] Passing fingers through after a smoothing exception (%s)", what ? what : "unknown exception");
 		}
 
-		void DumpHandleMap(const char* callerTag)
+		bool LogIntervalElapsed(std::atomic<ULONGLONG>& lastLogMs, ULONGLONG intervalMs)
 		{
-			std::vector<std::pair<vr::VRInputComponentHandle_t, int>> entries;
-			{
-				std::shared_lock<std::shared_mutex> lk(g_handednessMutex);
-				entries.assign(g_handleToHandedness.begin(), g_handleToHandedness.end());
-			}
-			if (entries.empty()) {
-				LOG("[skeletal]   handle_map(%s): EMPTY -- CreateSkeleton never matched /left or /right", callerTag);
-				return;
-			}
-			LOG("[skeletal]   handle_map(%s): %zu entries:", callerTag, entries.size());
-			for (const auto& kv : entries) {
-				LOG("[skeletal]     handle=%llu -> %s", (unsigned long long)kv.first,
-				    kv.second == 0 ? "left" : (kv.second == 1 ? "right" : "?"));
-			}
+			const ULONGLONG now = GetTickCount64();
+			ULONGLONG last = lastLogMs.load(std::memory_order_relaxed);
+			return (last == 0 || now - last >= intervalMs) && lastLogMs.compare_exchange_strong(last, now, std::memory_order_relaxed);
 		}
 
-		void MaybeLogStats(const char* callerTag)
+		void RecordUpdateFault(FaultCounter& fault, const char* reason, vr::VRInputComponentHandle_t handle, uint32_t count,
+		                       vr::EVRSkeletalMotionRange range)
 		{
-			const int64_t qpcFreq = QpcFrequency();
-			if (qpcFreq == 0) return;
-			LARGE_INTEGER now;
-			QueryPerformanceCounter(&now);
-			int64_t last = g_lastStatsLogQpc.load(std::memory_order_relaxed);
-			if (last == 0) {
-				g_lastStatsLogQpc.compare_exchange_strong(last, now.QuadPart);
-				return;
-			}
-			double elapsedSec = (double)(now.QuadPart - last) / (double)qpcFreq;
-			if (elapsedSec < kStatsLogIntervalSec) return;
-			if (!g_lastStatsLogQpc.compare_exchange_strong(last, now.QuadPart)) return;
+			fault.count.fetch_add(1, std::memory_order_relaxed);
+			if (!LogIntervalElapsed(fault.lastLogMs, 30000)) return;
+			LOG("[skeletal] %s UpdateSkeleton handle=%llu transforms=%u range=%d session_total=%llu", reason, (unsigned long long)handle,
+			    count, (int)range, (unsigned long long)fault.count.load(std::memory_order_relaxed));
+		}
 
-			uint64_t l_total = g_stats[0].totalCalls.load();
-			uint64_t l_smooth = g_stats[0].smoothedCalls.load();
-			uint64_t l_pass = g_stats[0].passthroughCalls.load();
-			uint64_t r_total = g_stats[1].totalCalls.load();
-			uint64_t r_smooth = g_stats[1].smoothedCalls.load();
-			uint64_t r_pass = g_stats[1].passthroughCalls.load();
+		const char* HandName(int handedness)
+		{
+			if (handedness == 0) return "left";
+			if (handedness == 1) return "right";
+			return "unclassified";
+		}
 
-			LOG("[skeletal] stats(%s, %.1fs window) L:%llu(s%llu/p%llu) R:%llu(s%llu/p%llu) unknown_handle=%llu "
-			    "invalid_transforms=%llu",
-			    callerTag, elapsedSec, (unsigned long long)l_total, (unsigned long long)l_smooth, (unsigned long long)l_pass,
-			    (unsigned long long)r_total, (unsigned long long)r_smooth, (unsigned long long)r_pass,
-			    (unsigned long long)g_unknownHandleCalls.load(), (unsigned long long)g_invalidTransformCalls.load());
-			const uint64_t disabledCalls = g_disabledPassthroughCalls.load(std::memory_order_relaxed);
-			if (disabledCalls != 0) {
-				LOG("[skeletal] stats(%s) smoothing_off_passthrough=%llu", callerTag, (unsigned long long)disabledCalls);
-			}
+		int SkeletonHand(const char* path)
+		{
+			if (path && std::strstr(path, "/left")) return 0;
+			if (path && std::strstr(path, "/right")) return 1;
+			return -1;
+		}
 
-			float l_posDelta, r_posDelta, l_quatDot, r_quatDot;
-			int l_posBone, r_posBone, l_quatBone, r_quatBone;
+		void LogVerboseState(const Entry& entry, vr::EVRSkeletalMotionRange motionRange, const math::FingerFrameResult& result)
+		{
+			std::vector<std::shared_ptr<Entry>> entries;
 			{
-				std::lock_guard<std::mutex> lk(g_handStateMutex);
-				l_posDelta = g_handState[0].windowMaxPosDelta;
-				l_posBone = g_handState[0].windowMaxPosDeltaBone;
-				l_quatDot = g_handState[0].windowMinQuatDot;
-				l_quatBone = g_handState[0].windowMinQuatDotBone;
-				r_posDelta = g_handState[1].windowMaxPosDelta;
-				r_posBone = g_handState[1].windowMaxPosDeltaBone;
-				r_quatDot = g_handState[1].windowMinQuatDot;
-				r_quatBone = g_handState[1].windowMinQuatDotBone;
-				for (int h = 0; h < 2; ++h) {
-					g_handState[h].windowMaxPosDelta = 0.0f;
-					g_handState[h].windowMaxPosDeltaBone = -1;
-					g_handState[h].windowMinQuatDot = 1.0f;
-					g_handState[h].windowMinQuatDotBone = -1;
+				std::shared_lock lock(g_entriesMutex);
+				entries.reserve(g_entries.size());
+				for (const auto& item : g_entries) {
+					entries.push_back(item.second);
 				}
 			}
-			LOG("[skeletal] motion(%s, %.1fs window) L:maxPosDelta=%.4fm(bone=%d) minQuatDot=%.4f(bone=%d)  "
-			    "R:maxPosDelta=%.4fm(bone=%d) minQuatDot=%.4f(bone=%d)",
-			    callerTag, elapsedSec, l_posDelta, l_posBone, l_quatDot, l_quatBone, r_posDelta, r_posBone, r_quatDot, r_quatBone);
-		}
-
-		void MaybeLogDeepState(const char* callerTag)
-		{
-			const int64_t qpcFreq = QpcFrequency();
-			if (qpcFreq == 0) return;
-			LARGE_INTEGER now;
-			QueryPerformanceCounter(&now);
-			int64_t last = g_lastDeepStateLogQpc.load(std::memory_order_relaxed);
-			if (last == 0) {
-				g_lastDeepStateLogQpc.compare_exchange_strong(last, now.QuadPart);
-				return;
-			}
-			double elapsedSec = (double)(now.QuadPart - last) / (double)qpcFreq;
-			if (elapsedSec < kDeepStateLogIntervalSec) return;
-			if (!g_lastDeepStateLogQpc.compare_exchange_strong(last, now.QuadPart)) return;
-
-			uint64_t l_total = g_stats[0].totalCalls.load();
-			uint64_t r_total = g_stats[1].totalCalls.load();
-			const int64_t initQpc = g_subsystemInitQpc.load(std::memory_order_relaxed);
-			const double sinceInitSec = initQpc != 0 ? (double)(now.QuadPart - initQpc) / (double)qpcFreq : 0.0;
-
-			LOG("[skeletal] deep_state(%s, %.1fs window): hooks create=%d update=%d L=%llu(%.1fHz) R=%llu(%.1fHz)", callerTag, elapsedSec,
-			    (int)PublicCreateSkeletonHook.IsRegistered(), (int)PublicUpdateSkeletonHook.IsRegistered(), (unsigned long long)l_total,
-			    math::ComputeRateHz(l_total, sinceInitSec), (unsigned long long)r_total, math::ComputeRateHz(r_total, sinceInitSec));
-
-			if (g_driver) {
-				auto cfg = g_driver->GetFingerSmoothingConfig();
-				LOG("[skeletal]   cfg: strength=%u mask=0x%04x", (unsigned)cfg.strength, (unsigned)cfg.fingerMask);
-			}
-
-			DumpHandleMap("deep_state");
-		}
-
-		void MapCreatedSkeleton(vr::EVRInputError result, const char* pchSkeletonPath, const vr::VRInputComponentHandle_t* pHandle)
-		{
-			bool firstCreateExpected = false;
-			if (g_firstCreateSkeletonLogged.compare_exchange_strong(firstCreateExpected, true)) {
-				LOG("[skeletal] FIRST CreateSkeleton call: result=%d path='%s' outHandle=%llu", (int)result,
-				    pchSkeletonPath ? pchSkeletonPath : "(null)", pHandle ? (unsigned long long)*pHandle : 0ULL);
-			}
-
-			if (result == vr::VRInputError_None && pHandle && *pHandle != vr::k_ulInvalidInputComponentHandle && pchSkeletonPath) {
-				int handedness = -1;
-				if (std::strstr(pchSkeletonPath, "/left"))
-					handedness = 0;
-				else if (std::strstr(pchSkeletonPath, "/right"))
-					handedness = 1;
-				if (handedness >= 0) {
-					size_t evicted = 0;
-					size_t mapSize = 0;
-					{
-						std::unique_lock<std::shared_mutex> hlk(g_handednessMutex);
-						std::lock_guard<std::mutex> slk(g_handStateMutex);
-
-						for (auto it = g_handleToHandedness.begin(); it != g_handleToHandedness.end();) {
-							if (it->second == handedness && it->first != *pHandle) {
-								it = g_handleToHandedness.erase(it);
-								++evicted;
-							}
-							else {
-								++it;
-							}
-						}
-
-						g_handleToHandedness[*pHandle] = handedness;
-						for (int range = 0; range < math::kMotionRangeCount; ++range) {
-							g_handState[handedness].frame[range].initialized = false;
-						}
-						g_verboseCallsRemaining[handedness].store(kVerboseFirstCalls);
-						mapSize = g_handleToHandedness.size();
-					}
-					LOG("[skeletal] CreateSkeleton MAPPED handle=%llu -> %s (path=%s evicted=%zu map_size_now=%zu)",
-					    (unsigned long long)*pHandle, handedness == 0 ? "left" : "right", pchSkeletonPath, evicted, mapSize);
-				}
+			LOG("[skeletal] motion handle=%llu range=%d max_pos_delta=%.4fm bone=%d min_quat_dot=%.4f bone=%d",
+			    (unsigned long long)entry.handle, (int)motionRange, result.maxPosDelta, result.maxPosDeltaBone, result.minQuatDot,
+			    result.minQuatDotBone);
+			LOG("[skeletal] handle_map(%zu entries)", entries.size());
+			for (const auto& item : entries) {
+				LOG("[skeletal] handle=%llu hand=%s container=%llu", (unsigned long long)item->handle, HandName(item->handedness),
+				    (unsigned long long)item->container);
 			}
 		}
 
-		void ResetHandsAfterDisable()
+		void RegisterSkeleton(vr::VRInputComponentHandle_t handle, int handedness, vr::PropertyContainerHandle_t container,
+		                      const char* path)
 		{
+			size_t entryCount;
+			bool inserted;
 			{
-				std::lock_guard<std::mutex> lk(g_handStateMutex);
-				for (int h = 0; h < 2; ++h) {
-					for (int range = 0; range < math::kMotionRangeCount; ++range) {
-						g_handState[h].frame[range].initialized = false;
-					}
-				}
+				std::unique_lock lock(g_entriesMutex);
+				inserted = g_entries.find(handle) == g_entries.end();
+				if (inserted) g_entries.emplace(handle, std::make_shared<Entry>(handle, handedness, container));
+				entryCount = g_entries.size();
 			}
-			for (int h = 0; h < 2; ++h) {
-				g_lastAnySmoothing[h].store(false, std::memory_order_relaxed);
-			}
-			LOG("%s", "[skeletal] smoothing disabled on every finger; hand state reset, passing fingers through");
+			LOG("[skeletal] %s skeleton handle=%llu hand=%s container=%llu path=%s handles=%zu", inserted ? "Registered" : "Reused",
+			    (unsigned long long)handle, HandName(handedness), (unsigned long long)container, path ? path : "(null)", entryCount);
 		}
 
-		vr::EVRInputError DetourPublicCreateSkeletonComponent(vr::IVRDriverInput* _this, vr::PropertyContainerHandle_t ulContainer,
-		                                                      const char* pchName, const char* pchSkeletonPath, const char* pchBasePosePath,
-		                                                      vr::EVRSkeletalTrackingLevel eSkeletalTrackingLevel,
-		                                                      const vr::VRBoneTransform_t* pGripLimitTransforms,
-		                                                      uint32_t unGripLimitTransformCount, vr::VRInputComponentHandle_t* pHandle)
+		template <class Create>
+		vr::EVRInputError CreateAndRegisterSkeleton(hook_gate::Epoch epoch, vr::PropertyContainerHandle_t container, const char* name,
+		                                            const char* skeletonPath, vr::VRInputComponentHandle_t* handle, Create create)
 		{
-			hook_gate::Scope gate;
-			auto result =
-			    PublicCreateSkeletonHook.Original()(_this, ulContainer, pchName, pchSkeletonPath, pchBasePosePath, eSkeletalTrackingLevel,
-				                                    pGripLimitTransforms, unGripLimitTransformCount, pHandle);
-			if (!gate.Open()) return result;
+			if (!hook_gate::IsOpen(epoch)) return create();
+			const ForwardingScope scope(skeletonCreate, SkeletonPath{container, name ? name : ""});
+			const auto result = create();
+			if (scope.IsNested() || result != vr::VRInputError_None || !handle || *handle == vr::k_ulInvalidInputComponentHandle) {
+				return result;
+			}
+			const hook_gate::Scope access(epoch);
+			if (!access.Open()) return result;
 			try {
-				MapCreatedSkeleton(result, pchSkeletonPath, pHandle);
+				RegisterSkeleton(*handle, SkeletonHand(skeletonPath), container, skeletonPath);
 			}
 			catch (const std::exception& ex) {
 				SkeletalContainmentFault(ex.what());
@@ -285,151 +169,110 @@ namespace spacecal::skeletal_hook {
 			return result;
 		}
 
-		vr::EVRInputError DetourPublicUpdateSkeletonComponentImpl(vr::IVRDriverInput* _this, vr::VRInputComponentHandle_t ulComponent,
-		                                                          vr::EVRSkeletalMotionRange eMotionRange,
-		                                                          const vr::VRBoneTransform_t* pTransforms, uint32_t unTransformCount)
+		vr::EVRInputError DetourPublicCreateSkeletonComponent(hook_gate::Epoch epoch, CreateSkeletonFn original, vr::IVRDriverInput* input,
+		                                                      vr::PropertyContainerHandle_t container, const char* name,
+		                                                      const char* skeletonPath, const char* basePosePath,
+		                                                      vr::EVRSkeletalTrackingLevel trackingLevel, const vr::VRBoneTransform_t* grip,
+		                                                      uint32_t count, vr::VRInputComponentHandle_t* handle)
 		{
-			if (!g_driver || !pTransforms || unTransformCount != math::kFingerBoneCount) {
-				if (!pTransforms || unTransformCount != math::kFingerBoneCount) {
-					g_invalidTransformCalls.fetch_add(1, std::memory_order_relaxed);
-				}
-				return PublicUpdateSkeletonHook.Original()(_this, ulComponent, eMotionRange, pTransforms, unTransformCount);
-			}
-			const auto cfg = g_driver->GetFingerSmoothingConfig();
-
-			bool globalSmoothing = false;
-			for (int f = 0; f < math::kFingersPerHand * 2 && !globalSmoothing; ++f) {
-				const uint8_t s = cfg.perFinger[f] != 0 ? cfg.perFinger[f] : cfg.strength;
-				globalSmoothing = s != 0 && ((cfg.fingerMask >> f) & 1u) != 0;
-			}
-			if (!globalSmoothing) {
-				if (g_lastGlobalSmoothing.exchange(false, std::memory_order_relaxed)) {
-					ResetHandsAfterDisable();
-				}
-				const bool fullPath = g_disabledFullPathBudget.load(std::memory_order_relaxed) > 0 &&
-				                      g_disabledFullPathBudget.fetch_sub(1, std::memory_order_relaxed) > 0;
-				if (!fullPath) {
-					g_disabledPassthroughCalls.fetch_add(1, std::memory_order_relaxed);
-					return PublicUpdateSkeletonHook.Original()(_this, ulComponent, eMotionRange, pTransforms, unTransformCount);
-				}
-			}
-			else if (!g_lastGlobalSmoothing.load(std::memory_order_relaxed)) {
-				g_lastGlobalSmoothing.store(true, std::memory_order_relaxed);
-				g_disabledFullPathBudget.store(kDisabledFullPathCalls, std::memory_order_relaxed);
-			}
-
-			int handedness = -1;
-			{
-				std::shared_lock<std::shared_mutex> lk(g_handednessMutex);
-				auto it = g_handleToHandedness.find(ulComponent);
-				if (it != g_handleToHandedness.end()) handedness = it->second;
-			}
-			if (handedness < 0) {
-				g_unknownHandleCalls.fetch_add(1, std::memory_order_relaxed);
-
-				bool expectedFirstUnknown = false;
-				if (g_firstUnknownHandleLogged.compare_exchange_strong(expectedFirstUnknown, true)) {
-					LOG("[skeletal] FIRST unknown-handle UpdateSkeleton: handle=%llu count=%u motionRange=%d",
-					    (unsigned long long)ulComponent, unTransformCount, (int)eMotionRange);
-					DumpHandleMap("first_unknown");
-				}
-
-				MaybeLogStats("UpdateSkeleton/unknown");
-				return PublicUpdateSkeletonHook.Original()(_this, ulComponent, eMotionRange, pTransforms, unTransformCount);
-			}
-
-			g_stats[handedness].totalCalls.fetch_add(1, std::memory_order_relaxed);
-
-			bool expected = false;
-			if (!g_stats[handedness].firstCallLogged.load(std::memory_order_relaxed) &&
-			    g_stats[handedness].firstCallLogged.compare_exchange_strong(expected, true)) {
-				LOG("[skeletal] first UpdateSkeleton on %s hand: handle=%llu count=%u motionRange=%d cfg{strength=%u mask=0x%04x}",
-				    handedness == 0 ? "left" : "right", (unsigned long long)ulComponent, unTransformCount, (int)eMotionRange,
-				    (unsigned)cfg.strength, (unsigned)cfg.fingerMask);
-			}
-
-			int verboseRem = 0;
-			if (g_verboseCallsRemaining[handedness].load(std::memory_order_relaxed) > 0) {
-				verboseRem = g_verboseCallsRemaining[handedness].fetch_sub(1, std::memory_order_relaxed);
-			}
-			if (verboseRem > 0) {
-				const auto& bone1 = pTransforms[1];
-				LOG("[skeletal] verbose %s call %d/%d: handle=%llu motion=%d bone1.pos=(%.4f,%.4f,%.4f)", handedness == 0 ? "L" : "R",
-				    kVerboseFirstCalls - verboseRem + 1, kVerboseFirstCalls, (unsigned long long)ulComponent, (int)eMotionRange,
-				    bone1.position.v[0], bone1.position.v[1], bone1.position.v[2]);
-			}
-
-			MaybeLogDeepState("UpdateSkeleton");
-
-			const int handBase = handedness * math::kFingersPerHand;
-			float alphaPerFinger[math::kFingersPerHand];
-			bool anySmoothing = false;
-			for (int f = 0; f < math::kFingersPerHand; ++f) {
-				uint8_t s = cfg.perFinger[handBase + f];
-				if (s == 0) s = cfg.strength;
-				alphaPerFinger[f] = math::SmoothnessToAlpha(s);
-				const bool fingerEnabled = ((cfg.fingerMask >> (handBase + f)) & 1u) != 0;
-				if (s != 0 && fingerEnabled) anySmoothing = true;
-			}
-
-			const bool prevAnySmoothing = g_lastAnySmoothing[handedness].exchange(anySmoothing, std::memory_order_relaxed);
-
-			if (!anySmoothing) {
-				g_stats[handedness].passthroughCalls.fetch_add(1, std::memory_order_relaxed);
-				MaybeLogStats("UpdateSkeleton");
-				return PublicUpdateSkeletonHook.Original()(_this, ulComponent, eMotionRange, pTransforms, unTransformCount);
-			}
-
-			vr::VRBoneTransform_t smoothed[math::kFingerBoneCount];
-
-			bool initializedAtEnable = false;
-			{
-				std::lock_guard<std::mutex> lk(g_handStateMutex);
-				HandState& state = g_handState[handedness];
-				const int rangeIdx = math::MotionRangeIndex((int)eMotionRange);
-				initializedAtEnable = state.frame[rangeIdx].initialized;
-
-				const auto frameResult = math::SmoothFingerFrame(state.frame[rangeIdx], pTransforms, unTransformCount, handBase,
-				                                                 cfg.fingerMask, alphaPerFinger, smoothed);
-				if (frameResult.maxPosDelta > state.windowMaxPosDelta) {
-					state.windowMaxPosDelta = frameResult.maxPosDelta;
-					state.windowMaxPosDeltaBone = frameResult.maxPosDeltaBone;
-				}
-				if (frameResult.minQuatDot < state.windowMinQuatDot) {
-					state.windowMinQuatDot = frameResult.minQuatDot;
-					state.windowMinQuatDotBone = frameResult.minQuatDotBone;
-				}
-			}
-
-			if (!prevAnySmoothing) {
-				LOG("[skeletal] enable transition on %s hand: alpha=[%.3f %.3f %.3f %.3f %.3f] init=%d", handedness == 0 ? "left" : "right",
-				    alphaPerFinger[0], alphaPerFinger[1], alphaPerFinger[2], alphaPerFinger[3], alphaPerFinger[4],
-				    (int)initializedAtEnable);
-			}
-
-			g_stats[handedness].smoothedCalls.fetch_add(1, std::memory_order_relaxed);
-			MaybeLogStats("UpdateSkeleton");
-			return PublicUpdateSkeletonHook.Original()(_this, ulComponent, eMotionRange, smoothed, unTransformCount);
+			return CreateAndRegisterSkeleton(epoch, container, name, skeletonPath, handle, [&] {
+				return original(input, container, name, skeletonPath, basePosePath, trackingLevel, grip, count, handle);
+			});
 		}
 
-		vr::EVRInputError DetourPublicUpdateSkeletonComponent(vr::IVRDriverInput* _this, vr::VRInputComponentHandle_t ulComponent,
+		vr::EVRInputError DetourLegacyCreateSkeletonComponent(hook_gate::Epoch epoch, LegacyCreateSkeletonFn original, void* input,
+		                                                      vr::PropertyContainerHandle_t container, const char* name,
+		                                                      const char* skeletonPath, const char* basePosePath,
+		                                                      const vr::VRBoneTransform_t* grip, uint32_t count,
+		                                                      vr::VRInputComponentHandle_t* handle)
+		{
+			return CreateAndRegisterSkeleton(epoch, container, name, skeletonPath, handle, [&] {
+				return original(input, container, name, skeletonPath, basePosePath, grip, count, handle);
+			});
+		}
+
+		bool SmoothUpdate(vr::VRInputComponentHandle_t handle, vr::EVRSkeletalMotionRange motionRange, const vr::VRBoneTransform_t* input,
+		                  uint32_t count, vr::VRBoneTransform_t* output)
+		{
+			if (!g_driver) return false;
+			if (!input || count != math::kFingerBoneCount) {
+				RecordUpdateFault(g_invalidTransforms, "Invalid transforms in", handle, count, motionRange);
+				return false;
+			}
+
+			std::shared_ptr<Entry> entry;
+			{
+				std::shared_lock lock(g_entriesMutex);
+				const auto it = g_entries.find(handle);
+				if (it != g_entries.end()) entry = it->second;
+			}
+			if (!entry) {
+				RecordUpdateFault(g_unknownHandles, "unknown-handle", handle, count, motionRange);
+				return false;
+			}
+			if (entry->handedness < 0) return false;
+
+			math::FingerFrameResult result;
+			{
+				std::lock_guard lock(entry->mutex);
+				const auto cfg = g_driver->GetFingerSmoothingConfig();
+				const int handBase = entry->handedness * math::kFingersPerHand;
+				uint16_t activeFingers = 0;
+				float alphaPerFinger[math::kFingersPerHand];
+				for (int finger = 0; finger < math::kFingersPerHand; ++finger) {
+					const int index = handBase + finger;
+					const uint8_t strength = cfg.perFinger[index] ? cfg.perFinger[index] : cfg.strength;
+					alphaPerFinger[finger] = math::SmoothnessToAlpha(strength);
+					if (strength != 0) activeFingers |= cfg.fingerMask & (1u << index);
+				}
+
+				auto& state = entry->range[math::MotionRangeIndex((int)motionRange)];
+				if (activeFingers == 0) {
+					state.frame.initialized = false;
+					state.activeFingers = 0;
+					return false;
+				}
+				for (int finger = 0; finger < math::kFingersPerHand; ++finger) {
+					const int index = handBase + finger;
+					const auto generation = g_reseedGeneration[index].load(std::memory_order_acquire);
+					const bool becameActive = ((activeFingers & ~state.activeFingers) & (1u << index)) != 0;
+					state.frame.reseed_pending[finger] =
+					    state.frame.initialized && (becameActive || generation != state.reseedGeneration[finger]);
+					state.reseedGeneration[finger] = generation;
+				}
+				state.activeFingers = activeFingers;
+				result = math::SmoothFingerFrame(state.frame, input, count, handBase, activeFingers, alphaPerFinger, output);
+			}
+			if (g_verbose && LogIntervalElapsed(g_lastVerboseLogMs, 60000)) {
+				LogVerboseState(*entry, motionRange, result);
+			}
+			return true;
+		}
+
+		vr::EVRInputError DetourPublicUpdateSkeletonComponent(hook_gate::Epoch epoch, UpdateSkeletonFn original, vr::IVRDriverInput* _this,
+		                                                      vr::VRInputComponentHandle_t ulComponent,
 		                                                      vr::EVRSkeletalMotionRange eMotionRange,
 		                                                      const vr::VRBoneTransform_t* pTransforms, uint32_t unTransformCount)
 		{
-			hook_gate::Scope gate;
-			if (!gate.Open() || g_skeletalFaulted.load(std::memory_order_relaxed)) {
-				return PublicUpdateSkeletonHook.Original()(_this, ulComponent, eMotionRange, pTransforms, unTransformCount);
+			using SkeletonUpdate = std::pair<vr::VRInputComponentHandle_t, vr::EVRSkeletalMotionRange>;
+			static thread_local ForwardingScope<SkeletonUpdate>* skeletonUpdate = nullptr;
+			const ForwardingScope scope(skeletonUpdate, SkeletonUpdate{ulComponent, eMotionRange});
+			vr::VRBoneTransform_t smoothed[math::kFingerBoneCount];
+			if (!scope.IsNested()) {
+				const hook_gate::Scope access(epoch);
+				if (access.Open() && !g_skeletalFaulted.load(std::memory_order_relaxed)) {
+					try {
+						if (SmoothUpdate(ulComponent, eMotionRange, pTransforms, unTransformCount, smoothed)) pTransforms = smoothed;
+					}
+					catch (const std::exception& ex) {
+						SkeletalContainmentFault(ex.what());
+					}
+					catch (...) {
+						SkeletalContainmentFault(nullptr);
+					}
+				}
 			}
-			try {
-				return DetourPublicUpdateSkeletonComponentImpl(_this, ulComponent, eMotionRange, pTransforms, unTransformCount);
-			}
-			catch (const std::exception& ex) {
-				SkeletalContainmentFault(ex.what());
-			}
-			catch (...) {
-				SkeletalContainmentFault(nullptr);
-			}
-			return PublicUpdateSkeletonHook.Original()(_this, ulComponent, eMotionRange, pTransforms, unTransformCount);
+			return original(_this, ulComponent, eMotionRange, pTransforms, unTransformCount);
 		}
 
 	}
@@ -437,78 +280,47 @@ namespace spacecal::skeletal_hook {
 	void Init(ServerTrackedDeviceProvider* driver)
 	{
 		g_driver = driver;
-		g_lastGlobalSmoothing.store(false, std::memory_order_relaxed);
-		g_disabledFullPathBudget.store(kDisabledFullPathCalls, std::memory_order_relaxed);
-		{
-			LARGE_INTEGER initNow;
-			QueryPerformanceCounter(&initNow);
-			g_subsystemInitQpc.store(initNow.QuadPart);
-		}
+		g_skeletalFaulted.store(false, std::memory_order_relaxed);
+		g_unknownHandles.count.store(0, std::memory_order_relaxed);
+		g_unknownHandles.lastLogMs.store(0, std::memory_order_relaxed);
+		g_invalidTransforms.count.store(0, std::memory_order_relaxed);
+		g_invalidTransforms.lastLogMs.store(0, std::memory_order_relaxed);
+		g_verbose = DriverVerboseLoggingEnabled();
+		g_lastVerboseLogMs.store(0, std::memory_order_relaxed);
 		LOG("[skeletal] Init: subsystem armed, awaiting IVRDriverInput interface queries");
 	}
 
 	void Shutdown()
 	{
-		MaybeLogStats("Shutdown");
 		g_driver = nullptr;
 		{
-			std::unique_lock<std::shared_mutex> hlk(g_handednessMutex);
-			std::lock_guard<std::mutex> slk(g_handStateMutex);
-			g_handleToHandedness.clear();
-			for (int h = 0; h < 2; ++h) {
-				g_handState[h] = HandState{};
-				g_lastAnySmoothing[h].store(false, std::memory_order_relaxed);
-			}
+			std::unique_lock lock(g_entriesMutex);
+			g_entries.clear();
 		}
-		g_lastGlobalSmoothing.store(false, std::memory_order_relaxed);
-		g_disabledFullPathBudget.store(kDisabledFullPathCalls, std::memory_order_relaxed);
+		const auto unknown = g_unknownHandles.count.load(std::memory_order_relaxed);
+		const auto invalid = g_invalidTransforms.count.load(std::memory_order_relaxed);
+		if (unknown || invalid) {
+			LOG("[skeletal] Session totals unknown_handle=%llu invalid_transforms=%llu", (unsigned long long)unknown,
+			    (unsigned long long)invalid);
+		}
 		LOG("[skeletal] Shutdown: subsystem disarmed");
 	}
 
 	void MarkFingersNeedReseed(uint16_t fingerBits)
 	{
-		if (fingerBits == 0) return;
-		std::lock_guard<std::mutex> lk(g_handStateMutex);
-		for (int h = 0; h < 2; ++h) {
-			for (int f = 0; f < math::kFingersPerHand; ++f) {
-				if ((fingerBits >> (h * math::kFingersPerHand + f)) & 1u) {
-					for (int range = 0; range < math::kMotionRangeCount; ++range) {
-						g_handState[h].frame[range].reseed_pending[f] = true;
-					}
-				}
-			}
+		while (fingerBits != 0) {
+			const auto finger = std::countr_zero(fingerBits);
+			if (finger >= 2 * math::kFingersPerHand) break;
+			g_reseedGeneration[finger].fetch_add(1, std::memory_order_release);
+			fingerBits &= fingerBits - 1;
 		}
 	}
 
-	void TryInstallPublicHooks(void* iface)
+	bool TryInstallPublicHooks(void* iface, DriverInputInterface input)
 	{
-		if (!iface) return;
-
-		{
-			std::lock_guard<std::mutex> lock(hook_gate::InstallMutex());
-			if (!hook_gate::IsOpen()) return;
-
-			bool createAlready = IHook::Exists(PublicCreateSkeletonHook.name);
-			bool updateAlready = IHook::Exists(PublicUpdateSkeletonHook.name);
-			if (createAlready && updateAlready) return;
-
-			if (iface == g_rejectedIface) return;
-			if (!IsDriverInputVTableSane(iface, "skeletal")) {
-				g_rejectedIface = iface;
-				return;
-			}
-
-			if (!createAlready) {
-				PublicCreateSkeletonHook.CreateHookInObjectVTable(iface, 5, &DetourPublicCreateSkeletonComponent);
-				IHook::Register(&PublicCreateSkeletonHook);
-			}
-			if (!updateAlready) {
-				PublicUpdateSkeletonHook.CreateHookInObjectVTable(iface, 6, &DetourPublicUpdateSkeletonComponent);
-				IHook::Register(&PublicUpdateSkeletonHook);
-			}
-		}
-
-		LOG("[skeletal] installed PUBLIC IVRDriverInput hooks: vtable[5]=Create, vtable[6]=Update");
+		const auto create = input.legacySkeleton ? method_hooks::Method<5, &DetourLegacyCreateSkeletonComponent>
+		                                         : method_hooks::Method<5, &DetourPublicCreateSkeletonComponent>;
+		return method_hooks::Install(iface, input.requiredSlots, {create, method_hooks::Method<6, &DetourPublicUpdateSkeletonComponent>});
 	}
 
 }

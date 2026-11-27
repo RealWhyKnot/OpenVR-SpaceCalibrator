@@ -44,6 +44,7 @@ namespace perf {
 		inline FreeFn origFree = nullptr;
 		inline ReAllocFn origReAlloc = nullptr;
 		inline SizeFn sizeOf = nullptr;
+		inline void* heapTargets[3]{};
 		inline std::atomic<DWORD> trackedThread{0};
 		inline HeapUsage usage;
 
@@ -103,15 +104,25 @@ namespace perf {
 		if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) return false;
 		detail::sizeOf = (detail::SizeFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlSizeHeap");
 		if (!detail::sizeOf) return false;
-		if (MH_CreateHookApi(L"ntdll", "RtlAllocateHeap", (LPVOID)&detail::Alloc, (LPVOID*)&detail::origAlloc) != MH_OK) return false;
-		if (MH_CreateHookApi(L"ntdll", "RtlFreeHeap", (LPVOID)&detail::Free, (LPVOID*)&detail::origFree) != MH_OK) return false;
-		if (MH_CreateHookApi(L"ntdll", "RtlReAllocateHeap", (LPVOID)&detail::ReAlloc, (LPVOID*)&detail::origReAlloc) != MH_OK) return false;
-		return MH_EnableHook(MH_ALL_HOOKS) == MH_OK;
+		if (MH_CreateHookApiEx(L"ntdll", "RtlAllocateHeap", (LPVOID)&detail::Alloc, (LPVOID*)&detail::origAlloc, &detail::heapTargets[0]) !=
+		    MH_OK)
+			return false;
+		if (MH_CreateHookApiEx(L"ntdll", "RtlFreeHeap", (LPVOID)&detail::Free, (LPVOID*)&detail::origFree, &detail::heapTargets[1]) !=
+		    MH_OK)
+			return false;
+		if (MH_CreateHookApiEx(L"ntdll", "RtlReAllocateHeap", (LPVOID)&detail::ReAlloc, (LPVOID*)&detail::origReAlloc,
+		                       &detail::heapTargets[2]) != MH_OK)
+			return false;
+		for (auto* target : detail::heapTargets)
+			if (MH_QueueEnableHook(target) != MH_OK) return false;
+		return MH_ApplyQueued() == MH_OK;
 	}
 
 	inline void RemoveHeapMeter()
 	{
-		MH_DisableHook(MH_ALL_HOOKS);
+		for (auto* target : detail::heapTargets)
+			if (target) MH_QueueDisableHook(target);
+		PERF_CHECK(MH_ApplyQueued() == MH_OK);
 	}
 
 	template <class F> HeapUsage MeasureHeap(F&& body)

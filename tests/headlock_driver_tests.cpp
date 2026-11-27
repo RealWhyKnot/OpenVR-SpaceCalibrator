@@ -36,6 +36,13 @@ namespace driver_access {
 	};
 	template struct Grant<ProviderClock, &ServerTrackedDeviceProvider::headLockClock>;
 
+	struct ProviderPoseMemory
+	{
+		using type = protocol::DriverPoseShmem ServerTrackedDeviceProvider::*;
+		friend type Get(ProviderPoseMemory);
+	};
+	template struct Grant<ProviderPoseMemory, &ServerTrackedDeviceProvider::shmem>;
+
 }
 
 namespace {
@@ -247,6 +254,9 @@ namespace {
 		bool moving = true;
 		double t = 0.0;
 		bool trackerAlive = true;
+		int trackerEvery = 1;
+		int frames = 0;
+		double trackerPhase = 0.0;
 		bool trackerSecondary = false;
 		Iso secondaryCalibration;
 		vr::DriverPose_t trackerFault;
@@ -322,7 +332,7 @@ namespace {
 		void Tick()
 		{
 			const double frameStart = t;
-			if (trackerAlive) FeedTracker(kTracker, calibration, frameStart);
+			if (trackerAlive && frames % trackerEvery == 0) FeedTracker(kTracker, calibration, frameStart - trackerPhase);
 			if (trackerSecondary) FeedTracker(5, secondaryCalibration, frameStart);
 
 			const double hmdTime = frameStart + 0.0005;
@@ -368,6 +378,7 @@ namespace {
 				worstGoldRotDeg = std::fmax(worstGoldRotDeg, goldRotDeg);
 			}
 			t += kFrame;
+			++frames;
 		}
 
 		void Run(double seconds)
@@ -641,15 +652,108 @@ namespace {
 			const protocol::HeadLockStatus s = h.Status();
 			const double ageMs = (double)s.trackerAgeMs;
 			if (s.state == protocol::HeadLockHolding) {
-				sawStale = true;
-				CHECK(ageMs > 100.0);
-				CHECK(s.reason == protocol::HeadLockReasonTrackerStale);
+				if (s.reason == protocol::HeadLockReasonTrackerStale) {
+					sawStale = true;
+					CHECK(ageMs > 100.0);
+				}
+				else {
+					CHECK(s.reason == protocol::HeadLockReasonPairSkew);
+					CHECK(ageMs > 25.0);
+				}
 			}
 			else {
 				CHECK(ageMs <= 100.0 + kFrame * 1000.0);
 			}
 		}
 		CHECK(sawStale);
+	}
+
+	void TestAsynchronousTracker(double phase)
+	{
+		Harness h;
+		Rig rig(h);
+		rig.moving = false;
+		rig.trackerEvery = 3;
+		rig.trackerPhase = phase;
+		rig.Calibrate();
+		CHECK(h.Send(MakeConfig(rig.mount)));
+		int corrections = 0, skew = 0;
+		vr::DriverPose_t before{};
+		for (int i = 0; i < 900; ++i) {
+			rig.Tick();
+			corrections += i != 0 && !SameWorldBits(before, rig.hmdOut);
+			before = rig.hmdOut;
+			skew += h.Status().reason == protocol::HeadLockReasonPairSkew;
+		}
+		CHECK(corrections >= 290);
+		CHECK(skew == 0);
+		CHECK(rig.ErrorPosMm() < 4.0);
+	}
+
+	void TestRebaseStatusAndHandback()
+	{
+		Harness h;
+		Rig rig(h);
+		rig.questError = Iso{};
+		rig.moving = false;
+		auto& writer = (*h.driver).*Get(driver_access::ProviderPoseMemory{});
+		const std::string mapping = "Local\\SpaceCalibratorHeadLockTest." + std::to_string(GetCurrentProcessId());
+		CHECK(writer.Create(mapping.c_str()));
+		protocol::DriverPoseShmem reader;
+		reader.Open(mapping.c_str());
+		StartLocked(h, rig, MakeConfig(rig.mount), 2.0);
+		reader.ReadNewPoses([](const protocol::DriverPoseShmem::AugmentedPose&) {});
+		const Iso stable = WorldPose(rig.hmdOut);
+		rig.questError = Iso(Axis(179.8 * kDeg, Eigen::Vector3d::UnitY()), {1.9, -1.4, 0.2});
+		for (int i = 0; i < 15; ++i) {
+			rig.Tick();
+			const protocol::HeadLockStatus status = h.Status();
+			CHECK(status.state == protocol::HeadLockHolding);
+			CHECK(status.reason == protocol::HeadLockReasonOriginPending);
+			CHECK(status.rebaseGeneration == 0);
+			CHECK(PosErrMm(WorldPose(rig.hmdOut), stable) < 0.01);
+		}
+		unsigned pendingSamples = 0;
+		reader.ReadNewPoses([&](const protocol::DriverPoseShmem::AugmentedPose& sample) {
+			if (sample.deviceId != 0) return;
+			CHECK(!sample.pose.poseIsValid);
+			CHECK(sample.referenceBasisGeneration == 0);
+			++pendingSamples;
+		});
+		CHECK(pendingSamples == 15);
+		rig.Run(0.6);
+		const protocol::HeadLockStatus rebased = h.Status();
+		CHECK(rebased.rebaseGeneration == 1);
+		CHECK(rebased.rebaseDeg > 179.0);
+		CHECK(rebased.rebaseMm > 50.0);
+		CHECK(rebased.innovationMm < 1.0);
+		CHECK(rebased.deltaMm < 1.0);
+		CHECK(PosErrMm(WorldPose(rig.hmdOut), stable) < 0.01);
+		CHECK(RotErrDeg(WorldPose(rig.hmdOut), stable) < 0.01);
+		CHECK(h.Send(protocol::DefaultHeadLockConfig()));
+		for (int i = 0; i < 50; ++i) {
+			rig.Tick();
+			CHECK(PosErrMm(WorldPose(rig.hmdOut), stable) < 0.01);
+			CHECK(RotErrDeg(WorldPose(rig.hmdOut), stable) < 0.01);
+		}
+		CHECK(h.Status().state == protocol::HeadLockOff);
+		CHECK(h.Status().rebaseGeneration == 1);
+		const auto& rotation = rebased.rebaseRotation;
+		const auto& position = rebased.rebaseTranslation;
+		const Iso basis = Iso({rotation.w, rotation.x, rotation.y, rotation.z}, {position.v[0], position.v[1], position.v[2]});
+		const Iso activeFrame = basis * WorldPose(rig.hmdIn);
+		vr::DriverPose_t latest{};
+		unsigned confirmedSamples = 0;
+		reader.ReadNewPoses([&](const protocol::DriverPoseShmem::AugmentedPose& sample) {
+			if (sample.deviceId != 0 || !sample.pose.poseIsValid) return;
+			CHECK(sample.referenceBasisGeneration == 1);
+			CHECK(PosErrMm(WorldPose(sample.pose), activeFrame) < 1e-8);
+			CHECK(RotErrDeg(WorldPose(sample.pose), activeFrame) < 1e-8);
+			latest = sample.pose;
+			++confirmedSamples;
+		});
+		CHECK(confirmedSamples >= 50);
+		CHECK(SameWorldBits(latest, rig.hmdOut));
 	}
 
 	void TestHmdInvalidPassesThrough()
@@ -996,7 +1100,7 @@ namespace {
 			while (!stop.load()) {
 				protocol::HeadLockStatus s;
 				provider->HandleGetHeadLockStatus(s);
-				if (s.state > protocol::HeadLockExiting || s.reason > protocol::HeadLockReasonHmdInvalid) bad.fetch_add(1);
+				if (s.state > protocol::HeadLockExiting || s.reason > protocol::HeadLockReasonPairSkew) bad.fetch_add(1);
 				if (!std::isfinite(s.deltaMm) || !std::isfinite(s.deltaDeg) || !std::isfinite(s.trackerAgeMs)) bad.fetch_add(1);
 			}
 		});
@@ -1042,7 +1146,10 @@ int main()
 	TestHealthGating();
 	TestStaleTracker();
 	TestStalePastOneHundredMs();
+	TestAsynchronousTracker(0.001);
+	TestAsynchronousTracker(0.005);
 	TestHmdInvalidPassesThrough();
+	TestRebaseStatusAndHandback();
 	TestDisableRampsOut();
 	TestReenableDuringExitIsContinuous();
 	TestBadRequestsRejected();

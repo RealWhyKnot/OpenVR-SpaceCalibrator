@@ -1,6 +1,7 @@
 #include "CalibrationRecording.h"
 
 #include "CalibrationMetrics.h"
+#include "HeadLockObserve.h"
 
 #include <charconv>
 #include <cmath>
@@ -43,6 +44,19 @@ namespace calrec {
 		void PutTransform(std::ostream& out, const Eigen::AffineCompact3d& transform)
 		{
 			PutPose(out, transform.linear(), transform.translation());
+		}
+
+		void PutGuardPose(std::ostream& out, const spacecal::headlock::Pose& pose)
+		{
+			for (const double value : {pose.q.w, pose.q.x, pose.q.y, pose.q.z, pose.p.x, pose.p.y, pose.p.z})
+				PutNumber(out, value);
+		}
+
+		void PutFilterSample(std::ostream& out, const jointcal::Sample& sample)
+		{
+			PutNumber(out, sample.t);
+			PutPose(out, sample.R, sample.p);
+			PutPose(out, sample.Q, sample.q);
 		}
 
 		void PutOutcome(std::ostream& out, const SolveOutcome& outcome)
@@ -91,6 +105,33 @@ namespace calrec {
 				return result.ec == std::errc() && result.ptr == word.data() + word.size();
 			}
 
+			template <typename Integer> bool IntegerValue(Integer& out)
+			{
+				std::string_view word;
+				if (!Word(word)) return false;
+				const auto result = std::from_chars(word.data(), word.data() + word.size(), out);
+				return result.ec == std::errc() && result.ptr == word.data() + word.size();
+			}
+
+			template <typename Matrix> bool MatrixValues(Matrix& matrix)
+			{
+				for (Eigen::Index row = 0; row < matrix.rows(); ++row)
+					for (Eigen::Index col = 0; col < matrix.cols(); ++col)
+						if (!Number(matrix(row, col))) return false;
+				return true;
+			}
+
+			bool GuardPose(spacecal::headlock::Pose& pose)
+			{
+				return Number(pose.q.w) && Number(pose.q.x) && Number(pose.q.y) && Number(pose.q.z) && Number(pose.p.x) &&
+				       Number(pose.p.y) && Number(pose.p.z) && spacecal::headlock::detail::Usable(pose);
+			}
+
+			bool FilterSample(jointcal::Sample& sample)
+			{
+				return Number(sample.t) && PoseParts(sample.R, sample.p) && PoseParts(sample.Q, sample.q) && jointcal::Finite(sample);
+			}
+
 			bool Flag(bool& out)
 			{
 				std::string_view word;
@@ -130,15 +171,119 @@ namespace calrec {
 				       Transform(out.transformation) && Transform(out.relative);
 			}
 
-			bool AtEnd()
-			{
-				std::string_view word;
-				return !Word(word);
-			}
+			bool AtEnd() const { return rest_.find_first_not_of(' ') == std::string_view::npos; }
 
 		private:
 			std::string_view rest_;
 		};
+
+		void WriteFilterHistory(std::ostream& out, const jointcal::FilterCheckpoint& checkpoint, const CalibrationCalc& calc)
+		{
+			PutFlag(out, checkpoint.have);
+			PutFlag(out, checkpoint.ok);
+			PutFlag(out, checkpoint.hasPrev);
+			PutFlag(out, checkpoint.checkingSlip);
+			PutFlag(out, checkpoint.checkingRecentSlip);
+			PutNumber(out, checkpoint.previousTime);
+			out << ' ' << checkpoint.pending << ' ' << checkpoint.jumpEvidence << ' ' << checkpoint.event.kind << ' '
+			    << checkpoint.event.window;
+			PutNumber(out, checkpoint.event.stat);
+			PutPose(out, checkpoint.verifiedMount.Rc, checkpoint.verifiedMount.tc);
+			out << ' ' << checkpoint.samples.size();
+			for (const auto& sample : checkpoint.samples)
+				PutFilterSample(out, sample);
+			out << ' ' << checkpoint.innovations.size();
+			for (const auto& [information, gradient] : checkpoint.innovations) {
+				for (int i = 0; i < 6; ++i) {
+					for (int j = 0; j < 12; ++j)
+						PutNumber(out, information(i, j));
+					PutNumber(out, gradient(i));
+				}
+			}
+			PutFlag(out, checkpoint.job != nullptr);
+			if (checkpoint.job) {
+				const auto& job = *checkpoint.job;
+				out << ' ' << job.stride << ' ' << job.rung << ' ' << job.m;
+				PutFlag(out, job.last);
+				PutFlag(out, job.verify);
+				PutPose(out, job.prior.Rc, job.prior.tc);
+				PutPose(out, job.prior.Rx, job.prior.x);
+				for (const auto& sample : job.window)
+					PutFilterSample(out, sample);
+			}
+			const auto continuity = calc.GetFilterContinuity();
+			const auto& guard = continuity.guard;
+			for (const auto& pose : {guard.basis, guard.trustedHead, guard.relation, guard.candidate, guard.lastTracker, guard.motionHead,
+			                         guard.motionRelation, guard.pendingTracker, continuity.guardMount, continuity.driverBasis})
+				PutGuardPose(out, pose);
+			for (const double value : {guard.lastA, guard.lastB, guard.pendingSince, guard.candidateSince, guard.recoverySince,
+			                           guard.pendingTrackerTime, continuity.lastPairTime})
+				PutNumber(out, value);
+			out << ' ' << guard.rebases << ' ' << guard.candidateCount << ' ' << guard.recoveryCount << ' '
+			    << static_cast<int>(continuity.pairStatus) << ' ' << continuity.batches << ' ' << continuity.age << ' ' << continuity.held;
+			for (const bool flag : {guard.havePair, guard.pending, guard.quarantined, guard.pendingTrackerRejected,
+			                        continuity.guardMountSet, continuity.waitForDriverBasis, continuity.fresh, continuity.recoveringRebase})
+				PutFlag(out, flag);
+		}
+
+		bool ReadFilterHistory(LineReader& reader, jointcal::FilterCheckpoint& checkpoint, CalibrationCalc::FilterContinuity& continuity)
+		{
+			const jointcal::FilterConfig config;
+			const size_t capacity = static_cast<size_t>(config.ladder.back());
+			size_t count = 0;
+			if (!reader.Flag(checkpoint.have) || !reader.Flag(checkpoint.ok) || !reader.Flag(checkpoint.hasPrev) ||
+			    !reader.Flag(checkpoint.checkingSlip) || !reader.Flag(checkpoint.checkingRecentSlip) ||
+			    !reader.Number(checkpoint.previousTime) || !reader.IntegerValue(checkpoint.pending) ||
+			    !reader.IntegerValue(checkpoint.jumpEvidence) || !reader.IntegerValue(checkpoint.event.kind) ||
+			    !reader.IntegerValue(checkpoint.event.window) || !reader.Number(checkpoint.event.stat) ||
+			    !reader.PoseParts(checkpoint.verifiedMount.Rc, checkpoint.verifiedMount.tc) || !reader.IntegerValue(count) ||
+			    count > capacity)
+				return false;
+			checkpoint.samples.resize(count);
+			for (auto& sample : checkpoint.samples)
+				if (!reader.FilterSample(sample)) return false;
+			if (!reader.IntegerValue(count) || count > static_cast<size_t>(config.wins.back())) return false;
+			checkpoint.innovations.resize(count);
+			for (auto& [information, gradient] : checkpoint.innovations) {
+				for (int i = 0; i < 6; ++i) {
+					for (int j = 0; j < 12; ++j)
+						if (!reader.Number(information(i, j))) return false;
+					if (!reader.Number(gradient(i))) return false;
+				}
+			}
+			bool hasJob = false;
+			if (!reader.Flag(hasJob)) return false;
+			if (hasJob) {
+				auto job = std::make_shared<jointcal::MountJob>();
+				if (!reader.IntegerValue(job->stride) || !reader.IntegerValue(job->rung) || !reader.IntegerValue(job->m) || job->m < 0 ||
+				    static_cast<size_t>(job->m) > capacity || !reader.Flag(job->last) || !reader.Flag(job->verify) ||
+				    !reader.PoseParts(job->prior.Rc, job->prior.tc) || !reader.PoseParts(job->prior.Rx, job->prior.x))
+					return false;
+				job->window.resize(static_cast<size_t>(job->m));
+				for (auto& sample : job->window)
+					if (!reader.FilterSample(sample)) return false;
+				checkpoint.job = std::move(job);
+			}
+			auto& guard = continuity.guard;
+			for (auto* pose : {&guard.basis, &guard.trustedHead, &guard.relation, &guard.candidate, &guard.lastTracker, &guard.motionHead,
+			                   &guard.motionRelation, &guard.pendingTracker, &continuity.guardMount, &continuity.driverBasis})
+				if (!reader.GuardPose(*pose)) return false;
+			for (auto* time :
+			     {&guard.lastA, &guard.lastB, &guard.pendingSince, &guard.candidateSince, &guard.recoverySince, &guard.pendingTrackerTime})
+				if (!reader.Number(*time) || !std::isfinite(*time)) return false;
+			int status;
+			if (!reader.Number(continuity.lastPairTime) || std::isnan(continuity.lastPairTime) || !reader.IntegerValue(guard.rebases) ||
+			    !reader.IntegerValue(guard.candidateCount) || !reader.IntegerValue(guard.recoveryCount) || !reader.IntegerValue(status) ||
+			    status < 0 || status > static_cast<int>(spacecal::headlock::PairState::TrackerQuarantine) ||
+			    !reader.IntegerValue(continuity.batches) || continuity.batches < 0 || !reader.IntegerValue(continuity.age) ||
+			    continuity.age < 0 || !reader.IntegerValue(continuity.held) || continuity.held < 0)
+				return false;
+			continuity.pairStatus = static_cast<spacecal::headlock::PairState>(status);
+			for (auto* flag : {&guard.havePair, &guard.pending, &guard.quarantined, &guard.pendingTrackerRejected,
+			                   &continuity.guardMountSet, &continuity.waitForDriverBasis, &continuity.fresh})
+				if (!reader.Flag(*flag)) return false;
+			return reader.AtEnd() || reader.Flag(continuity.recoveringRebase);
+		}
 
 		bool SameNumber(double a, double b)
 		{
@@ -156,7 +301,7 @@ namespace calrec {
 		}
 
 		std::string ReplayLine(std::string_view line, CalibrationCalc& calc, ReplayReport& report, size_t number,
-		                       const ReplayOptions& options)
+		                       const ReplayOptions& options, spacecal::HeadLockController& replayLock, std::deque<bool>& admission)
 		{
 			LineReader reader(line);
 			std::string_view kind;
@@ -165,20 +310,124 @@ namespace calrec {
 			if (kind == "clear") {
 				if (!reader.AtEnd()) return "clear takes no values";
 				calc.Clear();
+				admission.clear();
+				replayLock.Start();
 				return {};
 			}
-			if (kind == "shift") {
+			if (kind == "shift" || kind == "shift-admitted") {
 				if (!reader.AtEnd()) return "shift takes no values";
-				calc.ShiftSample();
+				if (kind == "shift-admitted") {
+					while (!admission.empty() && !admission.front())
+						admission.pop_front();
+				}
+				if (admission.empty() || admission.front()) calc.ShiftSample();
+				if (!admission.empty()) admission.pop_front();
 				return {};
 			}
-			if (kind == "sample") {
+			if (kind == "gap") {
+				if (!reader.AtEnd()) return "gap takes no values";
+				calc.InterruptSamples();
+				return {};
+			}
+			if (kind == "engine") {
+				bool filter;
+				if (!reader.Flag(filter) || !reader.AtEnd()) return "engine needs a filter flag";
+				if (!options.solver) calc.engine = filter ? ContinuousEngine::Filter : ContinuousEngine::Legacy;
+				return {};
+			}
+			if (kind == "settings") {
+				bool enableStatic, lockRelative, solveTilt;
+				if (!reader.Flag(enableStatic) || !reader.Flag(lockRelative) || !reader.Flag(solveTilt) || !reader.AtEnd())
+					return "settings needs three flags";
+				calc.enableStaticRecalibration = options.enableStatic.value_or(enableStatic);
+				calc.lockRelativePosition = options.lockRelative.value_or(lockRelative);
+				calc.solveTilt = solveTilt;
+				return {};
+			}
+			if (kind == "filter-state") {
+				jointcal::FilterCheckpoint checkpoint;
+				double batches;
+				if (!reader.Number(batches) || !(batches >= 0.0 && batches <= 1.0e12) || !reader.Flag(checkpoint.trusted) ||
+				    !reader.Flag(checkpoint.armed) || !reader.PoseParts(checkpoint.estimate.Rc, checkpoint.estimate.tc) ||
+				    !reader.PoseParts(checkpoint.estimate.Rx, checkpoint.estimate.x) ||
+				    !reader.PoseParts(checkpoint.verifiedMount.Rx, checkpoint.verifiedMount.x))
+					return "invalid filter state";
+				if (!reader.MatrixValues(checkpoint.covariance)) return "invalid filter covariance";
+				checkpoint.batches = static_cast<long long>(batches);
+				const bool full = !reader.AtEnd();
+				CalibrationCalc::FilterContinuity continuity;
+				if (full && (!ReadFilterHistory(reader, checkpoint, continuity) || !reader.AtEnd())) return "invalid filter history";
+				if (calc.engine == ContinuousEngine::Filter && !calc.RestoreFilter(checkpoint)) return "invalid filter checkpoint";
+				if (full && calc.engine == ContinuousEngine::Filter) calc.RestoreFilterContinuity(continuity);
+				return {};
+			}
+
+			if (kind == "basis") {
+				spacecal::headlock::Pose basis;
+				bool confirmedRebase = false;
+				if (!reader.Number(basis.q.w) || !reader.Number(basis.q.x) || !reader.Number(basis.q.y) || !reader.Number(basis.q.z) ||
+				    !reader.Number(basis.p.x) || !reader.Number(basis.p.y) || !reader.Number(basis.p.z) ||
+				    (!reader.AtEnd() && (!reader.Flag(confirmedRebase) || !reader.AtEnd())))
+					return "basis needs a quaternion and translation";
+				calc.SetReferenceBasis(basis, confirmedRebase);
+				++report.originRebases;
+				return {};
+			}
+
+			if (kind == "pair-policy") {
+				bool motionGuard, originGuard, driverBasis;
+				if (!reader.Flag(motionGuard) || !reader.Flag(originGuard) || !reader.Flag(driverBasis) || !reader.AtEnd())
+					return "pair-policy needs three flags";
+				calc.SetPairPolicy(motionGuard, originGuard, driverBasis);
+				return {};
+			}
+			if (kind == "mount-timing") {
+				bool async;
+				if (!reader.Flag(async) || !reader.AtEnd()) return "mount-timing needs an async flag";
+				calc.ReplayMountTiming(true, async);
+				return {};
+			}
+			if (kind == "mount-consumed") {
+				jointcal::MountConsumption consumption;
+				if (!reader.IntegerValue(consumption.batch) || consumption.batch <= 0 || !reader.Flag(consumption.ok) || !reader.AtEnd())
+					return "mount-consumed needs a positive batch and an evaluation flag";
+				calc.ScheduleMountConsumption(consumption);
+				return {};
+			}
+			if (kind == "sample" || kind == "pair" || kind == "retained") {
+				double ta = NAN, tb = NAN;
+				if (kind == "pair" && (!reader.Number(ta) || !reader.Number(tb))) return "pair needs two pose timestamps";
 				Sample sample;
 				if (!reader.Flag(sample.valid) || !reader.Number(sample.timestamp) || !reader.SamplePose(sample.ref) ||
 				    !reader.SamplePose(sample.target) || !reader.AtEnd()) {
 					return "sample needs a valid flag, a timestamp and two poses of 12 numbers";
 				}
-				calc.PushSample(sample);
+				if (kind == "retained") {
+					calc.RestoreRetainedSample(sample);
+					++report.samples;
+					++report.acceptedSamples;
+					admission.push_back(true);
+					if (options.keepSamples) report.kept.push_back(sample);
+					return {};
+				}
+				const long long batches = calc.FilterBatches();
+				const auto previous = calc.PairStatus();
+				const bool accepted = calc.PushSample(sample, ta, tb);
+				calc.ScheduleMountConsumption({});
+				admission.push_back(accepted);
+				const auto current = calc.PairStatus();
+				using spacecal::headlock::PairState;
+				if (current == PairState::OriginConfirmed) ++report.originRebases;
+				if (previous != PairState::TrackerQuarantine && current == PairState::TrackerQuarantine) ++report.trackerQuarantines;
+				if (accepted) ++report.acceptedSamples;
+				if (batches != calc.FilterBatches()) {
+					const auto event = calc.Filter().LastEvent().kind;
+					if (event == jointcal::FilterEvent::Jump) ++report.filterRestarts;
+					if (event == jointcal::FilterEvent::MountReplace) ++report.mountReplacements;
+					const auto observation =
+					    spacecal::MakeHeadLockObservation(calc, sample.timestamp, true, accepted ? &calc.LastSample() : nullptr);
+					if (replayLock.Observe(observation) == spacecal::HeadLockController::Action::Unlock) ++report.headLockReleases;
+				}
 				++report.samples;
 				if (options.keepSamples) report.kept.push_back(sample);
 				return {};
@@ -220,11 +469,14 @@ namespace calrec {
 				calc.enableStaticRecalibration = options.enableStatic.value_or(enableStatic);
 				calc.lockRelativePosition = options.lockRelative.value_or(lockRelative);
 				bool lerp = false;
+				if (options.keepSamples) Metrics::CurrentTime = static_cast<double>(number);
 				const bool returned =
 				    solve.call.incremental
 				        ? calc.ComputeIncremental(lerp, solve.call.threshold, solve.call.relPoseMaxError, solve.call.ignoreOutliers)
 				        : calc.ComputeOneshot(solve.call.ignoreOutliers);
 				solve.replayed = Capture(calc, returned, lerp);
+				if (returned && Metrics::error_rawComputed.lastTs() == Metrics::CurrentTime)
+					solve.rmsMm = Metrics::error_rawComputed.last();
 				report.solves.push_back(solve);
 				return {};
 			}
@@ -237,9 +489,16 @@ namespace calrec {
 	{
 		out_ << kMagic << ' ' << kFormatVersion << '\n';
 		OnClear();
+		if (calc.engine == ContinuousEngine::Filter) out_ << "engine 1\n";
+		out_ << "settings";
+		PutFlag(out_, calc.enableStaticRecalibration);
+		PutFlag(out_, calc.lockRelativePosition);
+		PutFlag(out_, calc.solveTilt);
+		out_ << '\n';
 		OnRelative(calc.RelativeTransformation(), calc.isRelativeTransformationCalibrated(), calc.isMountTrusted());
 		for (const Sample& sample : calc.Samples()) {
-			OnSample(sample);
+			out_ << "retained";
+			WriteSample(sample);
 		}
 		const CalibrationCalc::SolveState state = calc.GetSolveState();
 		out_ << "state";
@@ -247,27 +506,116 @@ namespace calrec {
 		PutNumber(out_, state.axisVariance);
 		PutTransform(out_, state.transformation);
 		out_ << '\n';
-		out_.flush();
+		if (spacecal::headlock::Distance(calc.ReferenceBasis(), {}) > 0.0 || spacecal::headlock::Turn(calc.ReferenceBasis(), {}) > 0.0)
+			OnReferenceBasis(calc.ReferenceBasis(), false);
+		OnPairPolicy(calc.guardPairMotion, calc.guardOrigin, calc.useDriverBasis);
+		OnMountCheckMode(calc.asyncMountCheck);
+		if (calc.engine == ContinuousEngine::Filter) {
+			const jointcal::FilterCheckpoint snapshot = calc.Filter().Checkpoint();
+			out_ << "filter-state";
+			PutNumber(out_, static_cast<double>(snapshot.batches));
+			PutFlag(out_, snapshot.trusted);
+			PutFlag(out_, snapshot.armed);
+			PutPose(out_, snapshot.estimate.Rc, snapshot.estimate.tc);
+			PutPose(out_, snapshot.estimate.Rx, snapshot.estimate.x);
+			PutPose(out_, snapshot.verifiedMount.Rx, snapshot.verifiedMount.x);
+			for (int i = 0; i < 12; ++i)
+				for (int j = 0; j < 12; ++j)
+					PutNumber(out_, snapshot.covariance(i, j));
+			WriteFilterHistory(out_, snapshot, calc);
+			out_ << '\n';
+		}
+		Flush(true);
 	}
 
 	void Recorder::OnClear()
 	{
 		out_ << "clear\n";
+		Flush(true);
+	}
+
+	void Recorder::OnMountCheckMode(bool async)
+	{
+		if (async == asyncMountCheck_) return;
+		asyncMountCheck_ = async;
+		out_ << "mount-timing";
+		PutFlag(out_, async);
+		out_ << '\n';
+	}
+
+	void Recorder::OnMountConsumption(jointcal::MountConsumption consumption)
+	{
+		out_ << "mount-consumed " << consumption.batch;
+		PutFlag(out_, consumption.ok);
+		out_ << '\n';
+	}
+
+	bool Recorder::NeedsSegment(uint64_t bytes)
+	{
+		return out_.tellp() >= static_cast<std::streamoff>(bytes);
+	}
+
+	void Recorder::Flush(bool immediate)
+	{
+		const double now = Metrics::timestamp();
+		if (immediate || now - lastFlush_ >= 1.0) {
+			out_.flush();
+			lastFlush_ = now;
+		}
+	}
+
+	void Recorder::OnGap()
+	{
+		out_ << "gap\n";
+		Flush(true);
+	}
+
+	void Recorder::OnReferenceBasis(const spacecal::headlock::Pose& basis, bool confirmedRebase)
+	{
+		out_ << "basis";
+		PutGuardPose(out_, basis);
+		PutFlag(out_, confirmedRebase);
+		out_ << '\n';
+		Flush(true);
 	}
 
 	void Recorder::OnSample(const Sample& sample)
 	{
 		out_ << "sample";
+		WriteSample(sample);
+	}
+
+	void Recorder::OnTimedSample(const Sample& sample, double referenceTime, double trackerTime)
+	{
+		out_ << "pair";
+		PutNumber(out_, referenceTime);
+		PutNumber(out_, trackerTime);
+		WriteSample(sample);
+	}
+
+	void Recorder::OnPairPolicy(bool motionGuard, bool originGuard, bool driverBasis)
+	{
+		out_ << "pair-policy";
+		PutFlag(out_, motionGuard);
+		PutFlag(out_, originGuard);
+		PutFlag(out_, driverBasis);
+		out_ << '\n';
+		Flush(true);
+	}
+
+	void Recorder::WriteSample(const Sample& sample)
+	{
 		PutFlag(out_, sample.valid);
 		PutNumber(out_, sample.timestamp);
 		PutPose(out_, sample.ref.rot, sample.ref.trans);
 		PutPose(out_, sample.target.rot, sample.target.trans);
 		out_ << '\n';
+		Flush();
 	}
 
 	void Recorder::OnShift()
 	{
-		out_ << "shift\n";
+		out_ << "shift-admitted\n";
 	}
 
 	void Recorder::OnRelative(const Eigen::AffineCompact3d& transform, bool calibrated, bool mountTrusted)
@@ -290,17 +638,25 @@ namespace calrec {
 		PutFlag(out_, call.ignoreOutliers);
 		PutOutcome(out_, Capture(calc, returned, lerp));
 		out_ << '\n';
-		out_.flush();
+		Flush(!returned || calc.Filter().LastEvent().kind != jointcal::FilterEvent::None);
 	}
 
 	ReplayReport Replay(std::istream& in, CalibrationCalc& calc, const ReplayOptions& options)
 	{
 		ReplayReport report;
 		CalibrationObserver* const observer = calc.observer;
+		const bool logging = Metrics::enableLogs;
+		Metrics::enableLogs = false;
 		calc.observer = nullptr;
+		calc.ReplayMountTiming(false);
 		calc.engine = options.solver.value_or(calc.engine);
+		calc.guardPairMotion = calc.guardOrigin = options.guardPairs;
+		spacecal::HeadLockController replayLock;
+		replayLock.SetMode(spacecal::CalibrationMode::HeadLock, 0.0);
+		replayLock.Start();
 
 		std::string line;
+		std::deque<bool> admission;
 		size_t number = 0;
 		bool sawHeader = false;
 		while (std::getline(in, line)) {
@@ -315,7 +671,7 @@ namespace calrec {
 				sawHeader = true;
 				continue;
 			}
-			const std::string problem = ReplayLine(line, calc, report, number, options);
+			const std::string problem = ReplayLine(line, calc, report, number, options, replayLock, admission);
 			if (!problem.empty()) {
 				report.error = "line " + std::to_string(number) + ": " + problem;
 				break;
@@ -324,6 +680,7 @@ namespace calrec {
 		if (!sawHeader && report.error.empty()) report.error = "empty recording";
 
 		calc.observer = observer;
+		Metrics::enableLogs = logging;
 		report.ok = report.error.empty();
 		return report;
 	}
@@ -360,6 +717,11 @@ namespace calrec {
 			}
 			failed = false;
 			return;
+		}
+		if (recorder && recorder->NeedsSegment(Metrics::kReplaySegmentBytes)) {
+			calc.observer = nullptr;
+			recorder.reset();
+			file.close();
 		}
 		if (recorder || failed) return;
 		if (!Metrics::OpenLogStream(L"spacecal_replay", file)) {

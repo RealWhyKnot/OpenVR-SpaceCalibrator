@@ -4,6 +4,6 @@
 
 class ServerTrackedDeviceProvider;
 
-void InjectHooks(ServerTrackedDeviceProvider* driver, vr::IVRDriverContext* pDriverContext);
-void DisableHooks();
-bool RemoveHooks();
+bool InstallHooks(vr::IVRDriverContext* context);
+void OpenHooks(ServerTrackedDeviceProvider* driver);
+bool CloseAndDrainHooks();

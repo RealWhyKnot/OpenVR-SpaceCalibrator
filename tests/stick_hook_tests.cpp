@@ -45,9 +45,10 @@ namespace {
 			return vr::VRInputError_None;
 		}
 		__declspec(noinline) vr::EVRInputError CreateScalarComponent(vr::PropertyContainerHandle_t, const char*,
-		                                                             vr::VRInputComponentHandle_t* pHandle, vr::EVRScalarType,
+		                                                             vr::VRInputComponentHandle_t* pHandle, vr::EVRScalarType type,
 		                                                             vr::EVRScalarUnits) override
 		{
+			if (type != vr::VRScalarType_Absolute) return vr::VRInputError_InvalidParam;
 			*pHandle = nextHandle++;
 			return vr::VRInputError_None;
 		}
@@ -464,7 +465,8 @@ int main()
 	g_context.properties.roles[kRightController] = vr::TrackedControllerRole_RightHand;
 
 	spacecal::stick_hook::Init();
-	spacecal::stick_hook::TryInstallPublicHooks(g_input);
+	CHECK(spacecal::stick_hook::TryInstallPublicHooks(g_input));
+	spacecal::hook_gate::Reopen();
 
 	const auto leftX = Create(kLeftController, "/input/joystick/x");
 	const auto leftY = Create(kLeftController, "/input/joystick/y");
@@ -487,9 +489,8 @@ int main()
 	TestLateRoleIsPickedUpByThePump(trackerX);
 	TestUnresolvedRoleBacksOffAndStops();
 
+	spacecal::hook_gate::Close();
 	spacecal::stick_hook::Shutdown();
-	IHook::DestroyAll();
-	MH_Uninitialize();
 
 	if (failures == 0) {
 		std::printf("stick_hook_tests: all tests passed\n");

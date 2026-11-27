@@ -27,15 +27,27 @@ namespace calrec {
 		explicit Recorder(std::ostream& out) : out_(out) {}
 
 		void Begin(const CalibrationCalc& calc);
+		bool NeedsSegment(uint64_t bytes);
+		void Flush(bool immediate = false);
 
 		void OnClear() override;
+		void OnGap() override;
+		void OnReferenceBasis(const spacecal::headlock::Pose& basis, bool confirmedRebase) override;
 		void OnSample(const Sample& sample) override;
+		void OnTimedSample(const Sample& sample, double referenceTime, double trackerTime) override;
+		void OnPairPolicy(bool motionGuard, bool originGuard, bool driverBasis) override;
+		void OnMountCheckMode(bool async) override;
+		void OnMountConsumption(jointcal::MountConsumption consumption) override;
 		void OnShift() override;
 		void OnRelative(const Eigen::AffineCompact3d& transform, bool calibrated, bool mountTrusted) override;
 		void OnSolve(const CalibrationCalc& calc, const SolveCall& call, bool returned, bool lerp) override;
 
 	private:
+		void WriteSample(const Sample& sample);
+
 		std::ostream& out_;
+		double lastFlush_ = 0.0;
+		std::optional<bool> asyncMountCheck_;
 	};
 
 	struct ReplayedSolve
@@ -45,6 +57,7 @@ namespace calrec {
 		SolveCall call;
 		SolveOutcome recorded;
 		SolveOutcome replayed;
+		double rmsMm = NAN;
 	};
 
 	struct ReplayOptions
@@ -53,6 +66,7 @@ namespace calrec {
 		std::optional<bool> lockRelative;
 		std::optional<ContinuousEngine> solver;
 		bool keepSamples = false;
+		bool guardPairs = false;
 	};
 
 	struct ReplayReport
@@ -60,6 +74,12 @@ namespace calrec {
 		bool ok = false;
 		std::string error;
 		size_t samples = 0;
+		size_t acceptedSamples = 0;
+		size_t filterRestarts = 0;
+		size_t mountReplacements = 0;
+		size_t headLockReleases = 0;
+		size_t originRebases = 0;
+		size_t trackerQuarantines = 0;
 		std::vector<ReplayedSolve> solves;
 		std::vector<Sample> kept;
 	};
