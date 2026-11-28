@@ -361,11 +361,14 @@ namespace spacecal::stick_hook {
 		}
 	}
 
+	std::array<method_hooks::Patch, 2> PublicHookPatches()
+	{
+		return {method_hooks::Method<2, &DetourCreateScalarComponent>, method_hooks::Method<3, &DetourUpdateScalarComponent>};
+	}
+
 	bool TryInstallPublicHooks(void* iface, size_t requiredSlots)
 	{
-		return method_hooks::Install(
-		    iface, requiredSlots,
-		    {method_hooks::Method<2, &DetourCreateScalarComponent>, method_hooks::Method<3, &DetourUpdateScalarComponent>});
+		return method_hooks::Install(iface, requiredSlots, PublicHookPatches());
 	}
 
 }

@@ -26,9 +26,9 @@ namespace {
 	                                    uint32_t device, const vr::DriverPose_t* newPose, uint32_t poseSize)
 	{
 		const auto action = spacecal::ClassifyPoseUpdate(newPose, poseSize);
-		if (action != spacecal::PoseHookAction::Process) {
-			if (action == spacecal::PoseHookAction::Forward || !hook_gate::IsOpen(epoch) || epoch != hook_gate::Current())
-				original(host, device, newPose, poseSize);
+		if (action == spacecal::PoseHookAction::Drop) return;
+		if (action == spacecal::PoseHookAction::Forward) {
+			original(host, device, newPose, poseSize);
 			return;
 		}
 		static thread_local spacecal::ForwardingScope<uint32_t>* poseUpdate = nullptr;
@@ -67,8 +67,9 @@ namespace {
 	bool InstallReturnedInterface(void* iface, InterfaceHooks hooks)
 	{
 		if (hooks.hostSlots) return InstallPoseHook(iface, hooks.hostSlots);
-		return spacecal::skeletal_hook::TryInstallPublicHooks(iface, hooks.input) &&
-		       spacecal::stick_hook::TryInstallPublicHooks(iface, hooks.input.requiredSlots);
+		const auto [createScalar, updateScalar] = spacecal::stick_hook::PublicHookPatches();
+		const auto [createSkeleton, updateSkeleton] = spacecal::skeletal_hook::PublicHookPatches(hooks.input);
+		return method_hooks::Install(iface, hooks.input.requiredSlots, {createScalar, updateScalar, createSkeleton, updateSkeleton});
 	}
 
 	void* DetourGetGenericInterface(hook_gate::Epoch epoch, GetGenericInterfaceFn original, vr::IVRDriverContext* context,
@@ -107,7 +108,7 @@ bool InstallHooks(vr::IVRDriverContext* context)
 		for (const char* version : {"IVRServerDriverHost_005", "IVRDriverInput_004", vr::IVRDriverInput_Version, "IVRDriverInput_002"}) {
 			vr::EVRInitError error = vr::VRInitError_None;
 			void* iface = context->GetGenericInterface(version, &error);
-			if (error == vr::VRInitError_None && iface && iface != context && !InstallReturnedInterface(iface, HooksFor(version))) {
+			if (iface && iface != context && !InstallReturnedInterface(iface, HooksFor(version))) {
 				LOG("Could not hook %s during driver startup", version);
 				return false;
 			}

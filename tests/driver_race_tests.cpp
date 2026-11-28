@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -60,7 +61,8 @@ namespace {
 
 	std::string UniqueName(const char* tag)
 	{
-		return std::string("SpaceCalDriverRace_") + tag + "_" + std::to_string(GetCurrentProcessId());
+		const auto timestamp = std::chrono::system_clock::now().time_since_epoch().count();
+		return std::string("SpaceCalDriverRace_") + tag + "_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(timestamp);
 	}
 
 	vr::DriverPose_t TaggedPose(int writer, uint64_t seq)
@@ -846,7 +848,7 @@ namespace {
 	void OpenAndCloseDriverLog()
 	{
 		OpenLogFile();
-		if (LogFile && LogFile != stderr) std::fclose(LogFile);
+		CloseLogFile();
 	}
 
 	void TestLogRotation()
@@ -878,7 +880,7 @@ namespace {
 		SetCurrentDirectoryA(previousDir);
 		DeleteFileA(logPath.c_str());
 		DeleteFileA(oldPath.c_str());
-		RemoveDirectoryA(dir.c_str());
+		PERF_CHECK(RemoveDirectoryA(dir.c_str()) != 0);
 	}
 
 	static_assert(alignof(spacecal::hook_gate::detail::Shard) == 64 && sizeof(spacecal::hook_gate::detail::Shard) == 64);

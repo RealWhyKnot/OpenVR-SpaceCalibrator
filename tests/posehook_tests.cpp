@@ -21,6 +21,8 @@ namespace {
 		const vr::DriverPose_t pose = {};
 		CHECK(ClassifyPoseUpdate(nullptr, sizeof(vr::DriverPose_t)) == PoseHookAction::Drop);
 		CHECK(ClassifyPoseUpdate(nullptr, 0) == PoseHookAction::Drop);
+		CHECK(ClassifyPoseUpdate(reinterpret_cast<const vr::DriverPose_t*>(1), sizeof(vr::DriverPose_t)) == PoseHookAction::Drop);
+		CHECK(ClassifyPoseUpdate(reinterpret_cast<const vr::DriverPose_t*>(0xffff), 0) == PoseHookAction::Drop);
 		CHECK(ClassifyPoseUpdate(&pose, sizeof(vr::DriverPose_t)) == PoseHookAction::Process);
 		CHECK(ClassifyPoseUpdate(&pose, sizeof(vr::DriverPose_t) - 8) == PoseHookAction::Forward);
 		CHECK(ClassifyPoseUpdate(&pose, sizeof(vr::DriverPose_t) + 8) == PoseHookAction::Forward);

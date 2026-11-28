@@ -316,11 +316,16 @@ namespace spacecal::skeletal_hook {
 		}
 	}
 
-	bool TryInstallPublicHooks(void* iface, DriverInputInterface input)
+	std::array<method_hooks::Patch, 2> PublicHookPatches(DriverInputInterface input)
 	{
 		const auto create = input.legacySkeleton ? method_hooks::Method<5, &DetourLegacyCreateSkeletonComponent>
 		                                         : method_hooks::Method<5, &DetourPublicCreateSkeletonComponent>;
-		return method_hooks::Install(iface, input.requiredSlots, {create, method_hooks::Method<6, &DetourPublicUpdateSkeletonComponent>});
+		return {create, method_hooks::Method<6, &DetourPublicUpdateSkeletonComponent>};
+	}
+
+	bool TryInstallPublicHooks(void* iface, DriverInputInterface input)
+	{
+		return method_hooks::Install(iface, input.requiredSlots, PublicHookPatches(input));
 	}
 
 }

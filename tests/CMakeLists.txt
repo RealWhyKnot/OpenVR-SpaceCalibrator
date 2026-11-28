@@ -284,8 +284,9 @@ set_target_properties(driver_unload_tests PROPERTIES CXX_STANDARD 20 CXX_STANDAR
 add_dependencies(driver_unload_tests SpaceCalibratorDriver)
 add_test(NAME driver_unload COMMAND driver_unload_tests $<TARGET_FILE:SpaceCalibratorDriver> WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 
-add_executable(driver_compat_tests driver_compat_tests.cpp)
-target_include_directories(driver_compat_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
+add_executable(driver_compat_tests driver_compat_tests.cpp driver_hook_isolation_tests.cpp
+	${CMAKE_SOURCE_DIR}/src/driver/Hooking.cpp ${CMAKE_SOURCE_DIR}/src/driver/Logging.cpp)
+target_include_directories(driver_compat_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/driver ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
 target_compile_definitions(driver_compat_tests PRIVATE NOMINMAX UNICODE)
 set_target_properties(driver_compat_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
 add_dependencies(driver_compat_tests SpaceCalibratorDriver)

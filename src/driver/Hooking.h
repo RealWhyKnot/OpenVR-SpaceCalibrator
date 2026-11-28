@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <initializer_list>
+#include <span>
 #include <utility>
 
 namespace spacecal::method_hooks {
@@ -13,11 +14,16 @@ namespace spacecal::method_hooks {
 	struct Patch
 	{
 		size_t slot;
-		bool (*create)(void*);
+		void* (*bind)(void*);
+		void (*release)(void*);
 	};
 
-	bool Install(void* object, size_t requiredSlots, std::initializer_list<Patch> patches);
-	bool CreateTrampoline(void* target, void* detour, void** trampoline);
+	bool Install(void* object, size_t requiredSlots, std::span<const Patch> patches, decltype(&VirtualProtect) protect = &VirtualProtect);
+
+	inline bool Install(void* object, size_t requiredSlots, std::initializer_list<Patch> patches)
+	{
+		return Install(object, requiredSlots, std::span<const Patch>(patches.begin(), patches.size()));
+	}
 
 	template <auto Handler> struct MethodBinding;
 
@@ -28,7 +34,7 @@ namespace spacecal::method_hooks {
 		using Method = Result (*)(Interface*, Args...);
 		static constexpr size_t kTargetLimit = 128;
 		static inline std::array<std::atomic<Method>, kTargetLimit> originals{};
-		static inline size_t targetCount = 0;
+		static inline std::array<bool, kTargetLimit> occupied{};
 
 		template <size_t Index> static Result Invoke(Interface* object, Args... args)
 		{
@@ -41,17 +47,30 @@ namespace spacecal::method_hooks {
 			return std::array<Method, sizeof...(Index)>{&Invoke<Index>...};
 		}
 
-		static bool Create(void* target)
+		static constexpr auto entries = Entries(std::make_index_sequence<kTargetLimit>{});
+
+		static void* Bind(void* original)
 		{
-			static constexpr auto entries = Entries(std::make_index_sequence<kTargetLimit>{});
-			if (targetCount == originals.size()) return false;
-			void* trampoline = nullptr;
-			if (!CreateTrampoline(target, reinterpret_cast<void*>(entries[targetCount]), &trampoline)) return false;
-			originals[targetCount++].store(reinterpret_cast<Method>(trampoline), std::memory_order_release);
-			return true;
+			for (size_t index = 0; index < occupied.size(); ++index) {
+				if (occupied[index]) continue;
+				originals[index].store(reinterpret_cast<Method>(original), std::memory_order_release);
+				occupied[index] = true;
+				return reinterpret_cast<void*>(entries[index]);
+			}
+			return nullptr;
+		}
+
+		static void Release(void* detour)
+		{
+			for (size_t index = 0; index < entries.size(); ++index) {
+				if (reinterpret_cast<void*>(entries[index]) != detour) continue;
+				occupied[index] = false;
+				return;
+			}
 		}
 	};
 
-	template <size_t Slot, auto Handler> inline constexpr Patch Method{Slot, &MethodBinding<Handler>::Create};
+	template <size_t Slot, auto Handler>
+	inline constexpr Patch Method{Slot, &MethodBinding<Handler>::Bind, &MethodBinding<Handler>::Release};
 
 }

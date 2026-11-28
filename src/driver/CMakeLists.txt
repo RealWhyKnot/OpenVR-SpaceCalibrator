@@ -116,8 +116,7 @@ target_include_directories(SpaceCalibratorDriver
 
 target_link_libraries(SpaceCalibratorDriver
 	PRIVATE spacecal_warnings
-	PRIVATE ${OPENVR_LIBRARIES}
-	PRIVATE minhook)
+	PRIVATE ${OPENVR_LIBRARIES})
 
 target_compile_definitions(SpaceCalibratorDriver
     PRIVATE NOMINMAX

@@ -304,6 +304,7 @@ namespace {
 
 		const auto query = ContextQuery(&context);
 		CHECK(InterfaceTable(&context) == contextTable && PageProtection(contextTable) == PAGE_READONLY);
+		CHECK(InterfaceTable(&first)[1] != InterfaceTable(&shared)[1]);
 		protocol::DriverPoseShmem reader;
 		reader.Open(OPENVR_SPACECALIBRATOR_SHMEM_NAME);
 		for (size_t i = 0; i < hosts.size(); ++i) {
@@ -410,12 +411,14 @@ namespace {
 		auto factory = reinterpret_cast<DriverFactory>(GetProcAddress(module, "HmdDriverFactory"));
 		auto* provider =
 		    factory ? static_cast<vr::IServerTrackedDeviceProvider*>(factory(vr::IServerTrackedDeviceProvider_Version, nullptr)) : nullptr;
-		const InterfaceQuery cachedQuery = ContextQuery(&context);
-		if (!cachedQuery || !provider || provider->Init(&context) != vr::VRInitError_None) {
+		const InterfaceQuery originalQuery = ContextQuery(&context);
+		if (!originalQuery || !provider || provider->Init(&context) != vr::VRInitError_None) {
 			CHECK(false);
 			FreeLibrary(module);
 			return;
 		}
+		const InterfaceQuery cachedQuery = ContextQuery(&context);
+		CHECK(cachedQuery != originalQuery);
 
 		context.delayedHost = &delayed;
 		void* result = nullptr;
@@ -513,10 +516,10 @@ int wmain(int argc, wchar_t** argv)
 
 	TestSteamWatchdogLoadReleasesDriver(driverPath);
 	TestServerProviderStillOffered(driverPath);
+	TestEveryReadOnlyVTableIsHooked(driverPath);
 	TestBlockedCallbackSurvivesUnload(driverPath);
 	TestBlockedSessionWorkRetainsState(driverPath);
 	TestCleanReloadResetsHeadLock(driverPath);
-	TestEveryReadOnlyVTableIsHooked(driverPath);
 	TestForeignChainSurvivesCleanup(driverPath);
 
 	if (failures == 0) {

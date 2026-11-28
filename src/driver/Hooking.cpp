@@ -1,25 +1,26 @@
 #include "Hooking.h"
 #include "Logging.h"
 
-#include <MinHook.h>
-
 #include <algorithm>
 #include <mutex>
 #include <vector>
 
 namespace spacecal::method_hooks {
 
+	using ProtectMemory = decltype(&VirtualProtect);
+
 	namespace {
 
-		struct Target
+		struct Binding
 		{
-			void* address;
-			decltype(Patch::create) create;
-			bool enabled = false;
+			void* original;
+			void* detour;
+			decltype(Patch::bind) bind;
+			decltype(Patch::release) release;
 		};
 
 		std::mutex installMutex;
-		std::vector<Target> targets;
+		std::vector<Binding> bindings;
 
 		bool SafeRead(const void* address, void* out, size_t size)
 		{
@@ -41,80 +42,123 @@ namespace spacecal::method_hooks {
 			                          reinterpret_cast<LPCWSTR>(address), &module) != FALSE;
 		}
 
-		bool CheckStatus(const char* operation, MH_STATUS status)
+		bool PinDriver()
 		{
-			if (status == MH_OK) return true;
-			static MH_STATUS lastFailure = MH_OK;
-			if (lastFailure != status) {
-				LOG("Could not %s for OpenVR method hooks (%s)", operation, MH_StatusToString(status));
-				lastFailure = status;
+			static const bool pinned = PinModule(reinterpret_cast<void*>(&PinDriver));
+			return pinned;
+		}
+
+		void* Bind(void* original, const Patch& patch)
+		{
+			for (const auto& binding : bindings) {
+				if (binding.original == original && binding.bind == patch.bind) return binding.detour;
 			}
+			if (!PinDriver() || !PinModule(original)) return nullptr;
+			auto* detour = patch.bind(original);
+			if (detour) bindings.push_back({original, detour, patch.bind, patch.release});
+			return detour;
+		}
+
+		struct SlotWrite
+		{
+			void* previousValue;
+			DWORD pendingProtection;
+		};
+
+		bool RestoreProtection(ProtectMemory protect, void** slot, DWORD protection)
+		{
+			DWORD previous = 0;
+			if (protect(slot, sizeof(*slot), protection, &previous)) return true;
+			LOG("Could not restore OpenVR vtable page protection (error %lu)", GetLastError());
 			return false;
 		}
 
-		bool Initialize()
+		SlotWrite ReplaceSlot(ProtectMemory protect, void** slot, void* expected, void* replacement, DWORD restoreProtection = 0)
 		{
-			static bool initialized = false;
-			if (initialized) return true;
-			if (!PinModule(reinterpret_cast<void*>(&Initialize))) {
-				LOG("Could not pin the driver module for method hooks (error %lu)", GetLastError());
-				return false;
-			}
-			const auto status = MH_Initialize();
-			initialized = status == MH_ERROR_ALREADY_INITIALIZED || CheckStatus("initialize MinHook", status);
-			return initialized;
+			DWORD previous = 0;
+			if (!protect(slot, sizeof(*slot), PAGE_READWRITE, &previous)) return {nullptr, restoreProtection};
+
+			const auto previousValue = InterlockedCompareExchangePointer(slot, replacement, expected);
+			const DWORD targetProtection = restoreProtection ? restoreProtection : previous;
+			return {previousValue, RestoreProtection(protect, slot, targetProtection) ? 0 : targetProtection};
 		}
 
-		auto FindTarget(void* address)
+		bool RollbackSlot(ProtectMemory protect, void** slot, void* original, void* detour, SlotWrite write)
 		{
-			return std::find_if(targets.begin(), targets.end(), [address](const Target& target) { return target.address == address; });
-		}
-
-		bool Enable(void* address, const Patch& patch)
-		{
-			auto target = FindTarget(address);
-			if (target == targets.end()) {
-				targets.reserve(targets.size() + 1);
-				if (!patch.create(address)) return false;
-				targets.push_back({address, patch.create});
-				target = targets.end() - 1;
+			bool removed = true;
+			DWORD pendingProtection = write.pendingProtection;
+			if (write.previousValue == original) {
+				const auto rollback = ReplaceSlot(protect, slot, detour, original, pendingProtection);
+				pendingProtection = rollback.pendingProtection;
+				void* current = nullptr;
+				removed = rollback.previousValue == detour || (SafeRead(slot, &current, sizeof(current)) && current != detour);
+				if (!removed) LOG("%s", "Could not roll back OpenVR vtable slot");
 			}
-			if (target->enabled) return true;
-			const auto status = MH_EnableHook(address);
-			target->enabled = status == MH_ERROR_ENABLED || CheckStatus("enable a hook", status);
-			return target->enabled;
+			if (pendingProtection) RestoreProtection(protect, slot, pendingProtection);
+			return removed;
 		}
 
 	}
 
-	bool CreateTrampoline(void* target, void* detour, void** trampoline)
-	{
-		if (!PinModule(target)) return false;
-		return CheckStatus("create a trampoline", MH_CreateHook(target, detour, trampoline));
-	}
-
-	bool Install(void* object, size_t requiredSlots, std::initializer_list<Patch> patches)
+	bool Install(void* object, size_t requiredSlots, std::span<const Patch> patches, ProtectMemory protect)
 	{
 		std::array<void*, 12> entries{};
+		std::array<void*, 12> replacements{};
 		void** table = nullptr;
-		if (!object || requiredSlots > entries.size() || !SafeRead(object, &table, sizeof(table)) ||
-		    !SafeRead(table, entries.data(), requiredSlots * sizeof(void*)))
+		std::lock_guard lock(installMutex);
+		if (!object || !requiredSlots || requiredSlots > entries.size() || !SafeRead(object, &table, sizeof(table)) ||
+		    reinterpret_cast<uintptr_t>(table) % alignof(void*) != 0 || !SafeRead(table, entries.data(), requiredSlots * sizeof(void*)))
 			return false;
 
-		std::lock_guard lock(installMutex);
-		bool installed = true;
-		for (const auto& patch : patches) {
-			if (patch.slot >= requiredSlots) return false;
-			void* const address = entries[patch.slot];
-			if (std::count(entries.begin(), entries.begin() + requiredSlots, address) != 1) return false;
-			const auto target = FindTarget(address);
-			if (target != targets.end() && target->create != patch.create) return false;
-			installed &= target != targets.end() && target->enabled;
-		}
-		if (installed) return true;
+		const auto previousBindingCount = bindings.size();
+		bindings.reserve(previousBindingCount + requiredSlots);
+		std::array<void*, entries.size()> survivingDetours{};
+		const auto abortInstall = [&] {
+			const auto firstNew = bindings.begin() + previousBindingCount;
+			const auto released = std::remove_if(firstNew, bindings.end(), [&](const Binding& binding) {
+				if (std::find(survivingDetours.begin(), survivingDetours.end(), binding.detour) != survivingDetours.end()) return false;
+				binding.release(binding.detour);
+				return true;
+			});
+			bindings.erase(released, bindings.end());
+			return false;
+		};
 
-		if (!std::all_of(entries.begin(), entries.begin() + requiredSlots, &Executable) || !Initialize()) return false;
-		return std::all_of(patches.begin(), patches.end(), [&](const Patch& patch) { return Enable(entries[patch.slot], patch); });
+		bool checkedTable = false;
+		for (const auto& patch : patches) {
+			if (patch.slot >= requiredSlots || replacements[patch.slot]) return abortInstall();
+			void* const original = entries[patch.slot];
+			const auto bound =
+			    std::find_if(bindings.begin(), bindings.end(), [original](const Binding& binding) { return binding.detour == original; });
+			if (bound != bindings.end()) {
+				if (bound->bind != patch.bind) return abortInstall();
+				replacements[patch.slot] = original;
+				continue;
+			}
+			if (!checkedTable && !std::all_of(entries.begin(), entries.begin() + requiredSlots, &Executable)) return abortInstall();
+			checkedTable = true;
+			replacements[patch.slot] = Bind(original, patch);
+			if (!replacements[patch.slot]) return abortInstall();
+		}
+		std::array<size_t, 12> changedSlots{};
+		size_t changedCount = 0;
+		for (const auto& patch : patches) {
+			const auto slot = patch.slot;
+			if (replacements[slot] == entries[slot]) continue;
+			const auto write = ReplaceSlot(protect, table + slot, entries[slot], replacements[slot]);
+			if (write.previousValue != entries[slot] || write.pendingProtection) {
+				if (!RollbackSlot(protect, table + slot, entries[slot], replacements[slot], write))
+					survivingDetours[slot] = replacements[slot];
+				while (changedCount > 0) {
+					const auto changed = changedSlots[--changedCount];
+					if (!RollbackSlot(protect, table + changed, entries[changed], replacements[changed], {entries[changed], 0}))
+						survivingDetours[changed] = replacements[changed];
+				}
+				return abortInstall();
+			}
+			changedSlots[changedCount++] = slot;
+		}
+		return true;
 	}
 
 }
