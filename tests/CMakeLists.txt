@@ -86,12 +86,11 @@ set_target_properties(perf_driver_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_
 add_test(NAME perf_driver COMMAND perf_driver_tests)
 set_tests_properties(perf_driver PROPERTIES LABELS perf RUN_SERIAL TRUE)
 
-add_executable(perf_overlay_tests perf_overlay_tests.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationCalc.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationValidity.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationMetrics.cpp)
+target_link_libraries(autodetect_tests PRIVATE calibration_replay_support)
+
+add_executable(perf_overlay_tests perf_overlay_tests.cpp)
 target_include_directories(perf_overlay_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/overlay ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/lib/openvr/headers ${CMAKE_SOURCE_DIR}/lib/minhook/include)
-target_link_libraries(perf_overlay_tests PRIVATE minhook shell32 ole32)
+target_link_libraries(perf_overlay_tests PRIVATE minhook calibration_replay_support)
 target_compile_definitions(perf_overlay_tests PRIVATE NOMINMAX UNICODE _CRT_SECURE_NO_WARNINGS)
 set_target_properties(perf_overlay_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
 add_test(NAME perf_overlay COMMAND perf_overlay_tests)
@@ -109,8 +108,6 @@ set(PERF_OVERLAY_UI_SOURCES
 	${CMAKE_SOURCE_DIR}/lib/imgui/imgui_draw.cpp
 	${CMAKE_SOURCE_DIR}/lib/imgui/imgui_tables.cpp
 	${CMAKE_SOURCE_DIR}/lib/imgui/imgui_widgets.cpp
-	${CMAKE_SOURCE_DIR}/lib/implot/implot.cpp
-	${CMAKE_SOURCE_DIR}/lib/implot/implot_items.cpp
 	${CMAKE_SOURCE_DIR}/src/overlay/ui/MainWindow.cpp
 	${CMAKE_SOURCE_DIR}/src/overlay/ui/Sidebar.cpp
 	${CMAKE_SOURCE_DIR}/src/overlay/ui/Style.cpp
@@ -129,17 +126,13 @@ set(PERF_OVERLAY_UI_SOURCES
 	${CMAKE_SOURCE_DIR}/src/overlay/EmbeddedFontText.cpp
 	${CMAKE_SOURCE_DIR}/src/overlay/EmbeddedFontIcons.cpp
 	${CMAKE_SOURCE_DIR}/src/overlay/VRState.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationDebug.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationMetrics.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationCalc.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationValidity.cpp
 	${CMAKE_SOURCE_DIR}/src/overlay/AutoDetectController.cpp
 	${CMAKE_SOURCE_DIR}/src/overlay/DriverConflictState.cpp
 	${CMAKE_SOURCE_DIR}/src/overlay/LegacyInstall.cpp
 	${CMAKE_SOURCE_DIR}/src/overlay/Updater.cpp)
 add_executable(perf_overlay_ui_tests perf_overlay_ui_tests.cpp ${PERF_OVERLAY_UI_SOURCES})
 target_include_directories(perf_overlay_ui_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/overlay ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/lib/imgui ${CMAKE_SOURCE_DIR}/lib/openvr/headers ${CMAKE_SOURCE_DIR}/lib/minhook/include)
-target_link_libraries(perf_overlay_ui_tests PRIVATE minhook shell32 ole32 winhttp)
+target_link_libraries(perf_overlay_ui_tests PRIVATE minhook shell32 ole32 winhttp crypt32 calibration_replay_support)
 target_compile_definitions(perf_overlay_ui_tests PRIVATE NOMINMAX UNICODE _CRT_SECURE_NO_WARNINGS IMGUI_DEFINE_MATH_OPERATORS IMGUI_ENABLE_TEST_ENGINE VR_API_EXPORT)
 if(MSVC)
 	target_compile_options(perf_overlay_ui_tests PRIVATE /bigobj)
@@ -169,42 +162,30 @@ target_compile_definitions(protocol_tests PRIVATE NOMINMAX)
 set_target_properties(protocol_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
 add_test(NAME protocol COMMAND protocol_tests)
 
-add_executable(math_tests math_tests.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationCalc.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationValidity.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationMetrics.cpp)
+add_executable(math_tests math_tests.cpp)
 target_include_directories(math_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/overlay ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/src/driver ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
-target_link_libraries(math_tests PRIVATE shell32 ole32)
+target_link_libraries(math_tests PRIVATE calibration_replay_support)
 target_compile_definitions(math_tests PRIVATE NOMINMAX UNICODE _CRT_SECURE_NO_WARNINGS)
 set_target_properties(math_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
 add_test(NAME math COMMAND math_tests)
 
-add_executable(solver_tests solver_tests.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationCalc.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationValidity.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationMetrics.cpp)
+add_executable(solver_tests solver_tests.cpp)
 target_include_directories(solver_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/overlay ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/src/driver ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
-target_link_libraries(solver_tests PRIVATE shell32 ole32)
+target_link_libraries(solver_tests PRIVATE calibration_replay_support)
 target_compile_definitions(solver_tests PRIVATE NOMINMAX UNICODE _CRT_SECURE_NO_WARNINGS)
 set_target_properties(solver_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
 add_test(NAME solver COMMAND solver_tests)
 
-add_executable(joint_solver_tests joint_solver_tests.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationCalc.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationValidity.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationMetrics.cpp)
+add_executable(joint_solver_tests joint_solver_tests.cpp)
 target_include_directories(joint_solver_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/overlay ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/src/driver ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
-target_link_libraries(joint_solver_tests PRIVATE shell32 ole32)
+target_link_libraries(joint_solver_tests PRIVATE calibration_replay_support)
 target_compile_definitions(joint_solver_tests PRIVATE NOMINMAX UNICODE _CRT_SECURE_NO_WARNINGS)
 set_target_properties(joint_solver_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
 add_test(NAME joint_solver COMMAND joint_solver_tests)
 
-add_executable(joint_filter_tests joint_filter_tests.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationCalc.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationValidity.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationMetrics.cpp)
+add_executable(joint_filter_tests joint_filter_tests.cpp)
 target_include_directories(joint_filter_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/overlay ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/src/driver ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
-target_link_libraries(joint_filter_tests PRIVATE shell32 ole32)
+target_link_libraries(joint_filter_tests PRIVATE calibration_replay_support)
 target_compile_definitions(joint_filter_tests PRIVATE NOMINMAX UNICODE _CRT_SECURE_NO_WARNINGS)
 set_target_properties(joint_filter_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
 add_test(NAME joint_filter COMMAND joint_filter_tests)
@@ -214,18 +195,6 @@ target_include_directories(headlock_filter_tests PRIVATE ${CMAKE_SOURCE_DIR}/src
 target_compile_definitions(headlock_filter_tests PRIVATE NOMINMAX UNICODE _CRT_SECURE_NO_WARNINGS)
 set_target_properties(headlock_filter_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
 add_test(NAME headlock_filter COMMAND headlock_filter_tests)
-
-set(CALIBRATION_REPLAY_SOURCES
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationCalc.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationValidity.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationMetrics.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationRecording.cpp)
-
-add_library(calibration_replay_support STATIC ${CALIBRATION_REPLAY_SOURCES})
-target_include_directories(calibration_replay_support PUBLIC ${CMAKE_SOURCE_DIR}/src/overlay ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/src/driver ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
-target_link_libraries(calibration_replay_support PUBLIC shell32 ole32)
-target_compile_definitions(calibration_replay_support PUBLIC NOMINMAX UNICODE _CRT_SECURE_NO_WARNINGS)
-set_target_properties(calibration_replay_support PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
 
 foreach(replay_target calibration_replay_tests calibration_replay_tool headlock_guard_tests)
 	add_executable(${replay_target} ${replay_target}.cpp)
@@ -298,12 +267,9 @@ foreach(build_id_target perf_driver_tests driver_race_tests blend_tests smoothin
 	add_dependencies(${build_id_target} spacecal_build_id)
 endforeach()
 
-add_executable(headlock_overlay_tests headlock_overlay_tests.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationCalc.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationValidity.cpp
-	${CMAKE_SOURCE_DIR}/src/overlay/CalibrationMetrics.cpp)
+add_executable(headlock_overlay_tests headlock_overlay_tests.cpp)
 target_include_directories(headlock_overlay_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/overlay ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/src/driver ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
-target_link_libraries(headlock_overlay_tests PRIVATE shell32 ole32)
+target_link_libraries(headlock_overlay_tests PRIVATE calibration_replay_support)
 target_compile_definitions(headlock_overlay_tests PRIVATE NOMINMAX UNICODE _CRT_SECURE_NO_WARNINGS)
 set_target_properties(headlock_overlay_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
 add_test(NAME headlock_overlay COMMAND headlock_overlay_tests)

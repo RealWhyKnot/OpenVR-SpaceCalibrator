@@ -21,7 +21,7 @@ namespace spacecal {
 		const int event = filter.LastEvent().kind;
 		o.restarted = event == jointcal::FilterEvent::Start || event == jointcal::FilterEvent::Jump;
 		o.mountReplaced = event == jointcal::FilterEvent::MountReplace;
-		o.mountVerified = o.mountReplaced;
+		o.mountVerified = filter.Trusted() && o.batchOk;
 		if (o.filterActive) {
 			const jointcal::State& state = filter.Get();
 			o.calibration.linear() = state.Rc;
@@ -36,6 +36,7 @@ namespace spacecal {
 		}
 		if (pair && pair->valid) {
 			o.havePair = true;
+			o.suspectPair = calc.PairStatus() == headlock::PairState::TrackerQuarantine;
 			o.hmd.linear() = pair->ref.rot;
 			o.hmd.translation() = pair->ref.trans;
 			o.tracker.linear() = pair->target.rot;

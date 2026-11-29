@@ -1,9 +1,9 @@
 #pragma once
 
 #include "Calibration.h"
-#include "DeviceAutoDetect.h"
+#include "CalibrationSample.h"
 
-#include <string>
+#include <array>
 
 class AutoDetectController
 {
@@ -13,42 +13,25 @@ public:
 	void Tick(double time);
 	void Cancel();
 	void Undo();
-	void DismissResult();
-
+	void Resume() { cancelled_ = false; }
 	bool Active() const { return running_; }
 	bool Cancelled() const { return cancelled_; }
-	double Progress() const { return progress_; }
-	int Score() const { return score_; }
-	bool HasResult() const { return hasResult_; }
-	const std::string& ResultReferenceLabel() const { return resultReferenceLabel_; }
-	const std::string& ResultTargetLabel() const { return resultTargetLabel_; }
+	bool HasResult() const { return selection_.targetID >= 0; }
+	const DeviceSelection& Selection() const { return selection_; }
 
 private:
-	bool Eligible() const;
-	bool ShouldRun() const;
-	void ApplyResult(int refId, int targetId, const VRState& state);
+	struct Candidate
+	{
+		std::deque<Sample> samples;
+		double timestamp = -INFINITY;
+		uint64_t continuity = 0;
+	};
 
-	spacecal::autodetect::State detect_;
+	std::array<Candidate, vr::k_unMaxTrackedDeviceCount> candidates_;
+	DeviceSelection selection_;
+	VRState cachedState_;
 	bool running_ = false;
 	bool cancelled_ = false;
-	double progress_ = 0.0;
-	int score_ = 0;
-	double lastTickTime_ = 0.0;
-	double lastStateRefresh_ = 0.0;
-	VRState cachedState_;
-
-	bool hasResult_ = false;
-	std::string resultReferenceLabel_;
-	std::string resultTargetLabel_;
-
-	struct Snapshot
-	{
-		std::string referenceTrackingSystem;
-		std::string targetTrackingSystem;
-		int32_t referenceID = -1;
-		int32_t targetID = -1;
-		StandbyDevice referenceStandby;
-		StandbyDevice targetStandby;
-	};
-	Snapshot undo_;
+	double lastStateRefresh_ = -INFINITY;
+	double lastEvaluation_ = -INFINITY;
 };

@@ -6,10 +6,24 @@
 #include <deque>
 #include <iosfwd>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <Eigen/Dense>
 
 namespace Metrics {
+	enum class DiagnosticKind
+	{
+		Lifecycle,
+		Handshake,
+		Blocker,
+		HeadLock,
+		HeadLockDriver,
+		Settings,
+		Count
+	};
+
+	bool WriteDiagnosticEvent(DiagnosticKind kind, std::string_view message);
+	bool AppendDiagnosticEvent(const std::wstring& folder, const char* utc, std::string_view message);
 	extern double TimeSpan, CurrentTime;
 
 	double timestamp();

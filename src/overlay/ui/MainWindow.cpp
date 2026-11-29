@@ -16,33 +16,6 @@
 
 static bool runningInOverlay;
 
-static void DrawCalibrationPage()
-{
-	bool continuousCalibration = CalCtx.state == CalibrationState::Continuous || CalCtx.state == CalibrationState::ContinuousStandby;
-
-	if (VRSess.state != VRConnectionState::Connected) {
-		DrawSteamVRWarning();
-	}
-
-	if (continuousCalibration) {
-		BuildContinuousCalDisplay();
-	}
-	else {
-		DrawAutoDetectCard();
-		static int pickersFrame = -1;
-		const int frame = ImGui::GetFrameCount();
-		if (pickersFrame < 0 || frame - pickersFrame > 1) InvalidateVRStateCache();
-		pickersFrame = frame;
-		const VRState& state = LoadVRState();
-
-		ImGui::BeginDisabled(CalCtx.state == CalibrationState::Continuous);
-		BuildSystemSelection(state);
-		BuildDeviceSelections(state);
-		ImGui::EndDisabled();
-		BuildMenu(runningInOverlay);
-	}
-}
-
 static void DrawSmoothingPage()
 {
 	ui::TextHeading("Smoothing");
@@ -81,14 +54,12 @@ void BuildMainWindow(bool runningInOverlay_)
 	TickIdentifyPulses();
 
 	const bool driverBlocked = DriverConflictCtx.report.tier == spacecal::ConflictTier::Blocking;
-	if (ui::CurrentPage() != ui::Page::Settings) {
+	if (ui::CurrentPage() != ui::Page::Settings && ui::CurrentPage() != ui::Page::Calibration) {
 		DrawDriverConflictPanel();
 	}
 
 	switch (ui::CurrentPage()) {
-		case ui::Page::Calibration:
-			if (!driverBlocked) DrawCalibrationPage();
-			break;
+		case ui::Page::Calibration: DrawCalibrationPage(); break;
 		case ui::Page::BaseStations: DrawBaseStationsPage(); break;
 		case ui::Page::Smoothing:
 			if (!driverBlocked) DrawSmoothingPage();
@@ -98,6 +69,7 @@ void BuildMainWindow(bool runningInOverlay_)
 		case ui::Page::About: DrawAboutPage(); break;
 	}
 
+	DrawLegacyCleanupPopup();
 	DrawUpdatePrompt();
 
 	ImGui::EndChild();
@@ -127,21 +99,4 @@ void ShowVersionLine()
 		ImGui::TextDisabled("- %s", updateStatus.c_str());
 	}
 	ImGui::EndChild();
-}
-
-void BuildContinuousCalDisplay()
-{
-	if (ImGui::BeginTabBar("CCalTabs", 0)) {
-		if (ImGui::BeginTabItem("Status")) {
-			CCal_BasicInfo();
-			ImGui::EndTabItem();
-		}
-
-		if (ImGui::BeginTabItem("More graphs")) {
-			ShowCalibrationDebug(2, 3);
-			ImGui::EndTabItem();
-		}
-
-		ImGui::EndTabBar();
-	}
 }

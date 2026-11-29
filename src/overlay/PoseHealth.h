@@ -65,14 +65,15 @@ namespace spacecal {
 	{
 		Gap,
 		Waiting,
-		Fresh
+		Fresh,
+		Skewed
 	};
 
 	struct MatchedPoses
 	{
 		vr::DriverPose_t reference, target;
 		double referenceTime = 0.0, targetTime = 0.0;
-		uint32_t referenceBasisGeneration = 0, referenceEpoch = 0, targetEpoch = 0;
+		uint32_t referenceBasisGeneration = 0, referenceEpoch = 0, targetEpoch = 0, targetRuntimeEpoch = 0;
 	};
 
 	class PoseCallbacks
@@ -84,13 +85,10 @@ namespace spacecal {
 			const bool usable = sample.admission == protocol::PoseAdmission::Ready && std::fabs(time - callbackTime) <= kStalePoseSec &&
 			                    sample.pose.deviceIsConnected && ClassifySamplePose(sample.pose) == SampleVerdict::Use;
 			if (!usable || (std::isfinite(latestTime_) && time - latestTime_ > kStalePoseSec) ||
-			    sample.referenceBasisGeneration != basisGeneration_ || sample.referenceEpoch != referenceEpoch_) {
-				gap_ = true;
-				history_.Clear();
-				latestTime_ = -INFINITY;
-			}
+			    sample.referenceBasisGeneration != basisGeneration_ || sample.continuityEpoch != continuityEpoch_)
+				DiscardHistory();
 			basisGeneration_ = sample.referenceBasisGeneration;
-			referenceEpoch_ = sample.referenceEpoch;
+			continuityEpoch_ = sample.continuityEpoch;
 			admission_ = sample.admission;
 			if (usable) {
 				if (time > latestTime_) latestTime_ = time;
@@ -98,11 +96,29 @@ namespace spacecal {
 			}
 		}
 
+		void NoteRuntimeTracking(bool tracking)
+		{
+			if (!tracking) DiscardHistory();
+			if (tracking && !runtimeTracking_) ++runtimeEpoch_;
+			runtimeTracking_ = tracking;
+		}
+
 		bool RecoveringOrigin() const { return admission_ == protocol::PoseAdmission::RecoveringOrigin; }
+
+		bool MatchLatest(const PoseCallbacks& target, double now, MatchedPoses& pair) const
+		{
+			if (RecoveringOrigin() || target.RecoveringOrigin() || !target.runtimeTracking_) return false;
+			const auto* tracking = target.history_.Nearest(target.latestTime_);
+			const auto* reference = tracking ? history_.Nearest(tracking->time) : nullptr;
+			if (!reference || !FreshPosePair(now, reference->time, tracking->time)) return false;
+			pair = {reference->pose,  tracking->pose,   reference->time,         tracking->time,
+			        basisGeneration_, continuityEpoch_, target.continuityEpoch_, target.runtimeEpoch_};
+			return true;
+		}
 
 		PairAvailability Match(PoseCallbacks& target, double now, MatchedPoses& pair)
 		{
-			if (gap_ || target.gap_) {
+			if (gap_ || target.gap_ || !target.runtimeTracking_) {
 				gap_ = target.gap_ = false;
 				return PairAvailability::Gap;
 			}
@@ -111,20 +127,27 @@ namespace spacecal {
 			const auto* tracking = target.history_.Nearest(target.latestTime_, target.consumedTime_ + headlock::kMinStep);
 			if (!tracking) return PairAvailability::Waiting;
 			const auto* reference = history_.Nearest(tracking->time, consumedTime_ + headlock::kMinStep);
-			if (!reference || !FreshPosePair(now, reference->time, tracking->time)) return PairAvailability::Waiting;
+			if (!reference || !FreshPosePair(now, reference->time, tracking->time)) return PairAvailability::Skewed;
 			consumedTime_ = reference->time;
 			target.consumedTime_ = tracking->time;
-			pair = {reference->pose,  tracking->pose,  reference->time,       tracking->time,
-			        basisGeneration_, referenceEpoch_, target.referenceEpoch_};
+			pair = {reference->pose,  tracking->pose,   reference->time,         tracking->time,
+			        basisGeneration_, continuityEpoch_, target.continuityEpoch_, target.runtimeEpoch_};
 			return PairAvailability::Fresh;
 		}
 
 	private:
+		void DiscardHistory()
+		{
+			gap_ = true;
+			history_.Clear();
+			latestTime_ = -INFINITY;
+		}
+
 		headlock::PoseHistory<vr::DriverPose_t> history_;
 		double latestTime_ = -INFINITY, consumedTime_ = -INFINITY;
-		uint32_t basisGeneration_ = 0, referenceEpoch_ = 0;
+		uint32_t basisGeneration_ = 0, continuityEpoch_ = 0, runtimeEpoch_ = 0;
 		protocol::PoseAdmission admission_ = protocol::PoseAdmission::Unavailable;
-		bool gap_ = false;
+		bool gap_ = false, runtimeTracking_ = true;
 	};
 
 	inline const char* SampleVerdictName(SampleVerdict verdict)

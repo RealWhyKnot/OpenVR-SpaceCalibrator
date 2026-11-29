@@ -272,7 +272,7 @@ namespace {
 		CHECK((calc.Transformation().translation() - Eigen::Vector3d(0.1, 0.0, 0.0)).norm() < 0.001);
 
 		hmd.admission = protocol::PoseAdmission::Ready;
-		++hmd.referenceEpoch;
+		++hmd.continuityEpoch;
 		tick(120);
 		tick(121);
 		CHECK(calc.SampleCount() == 1);
@@ -284,6 +284,44 @@ namespace {
 		CHECK(calc.SampleCount() == 1);
 		calc.ResetReferenceFrame();
 		CHECK(calc.SampleCount() == 0);
+	}
+
+	void TestTargetEpochAndRebaseTimeout()
+	{
+		CalibrationCalc calc;
+		calc.engine = ContinuousEngine::Filter;
+		calc.enableStaticRecalibration = false;
+		calc.lockRelativePosition = true;
+		const Eigen::AffineCompact3d mount = Eigen::AffineCompact3d::Identity();
+		calc.setRelativeTransformation(mount, true);
+		calc.SetReferenceFrame({0, 3, 0, 0, 0});
+		auto prior = Eigen::AffineCompact3d::Identity();
+		prior.translation().x() = 0.1;
+		calc.SetSolveState({true, prior, 1.0});
+		const auto fill = [&](double start, double delta, double interval = 0.05) {
+			for (int i = 0; i < 120; ++i) {
+				auto observation = MountSample(i, mount);
+				observation.t = start + i * interval;
+				observation.q.x() -= delta;
+				const Sample sample = ToOverlaySample(observation);
+				CHECK(calc.PushSample(sample));
+			}
+		};
+		bool lerp = false;
+		fill(1.0, 0.1);
+		CHECK(calc.SampleCount() == 120 && calc.isValid());
+		calc.SetReferenceFrame({0, 3, 0, 1, 0});
+		CHECK(calc.SampleCount() == 0 && calc.RecoveringRebase());
+		fill(7.0, 0.1);
+		CHECK(calc.SampleCount() > 0);
+		calc.SetReferenceFrame({0, 3, 0, 1, 0, 1});
+		CHECK(calc.SampleCount() == 0 && calc.RecoveringRebase());
+		calc.AdvancePairTime(14.0);
+		fill(14.0, -0.1, 0.04);
+		CHECK(!calc.ComputeIncremental(lerp, 1.0, 0.025, false) && calc.RecoveringRebase());
+		calc.AdvancePairTime(19.0);
+		CHECK(calc.ComputeIncremental(lerp, 1.0, 0.025, false) && !calc.RecoveringRebase());
+		CHECK(std::abs(calc.Transformation().translation().x() + 0.1) < 0.003);
 	}
 
 	void TestCalibrationAfterRebase(bool incremental)
@@ -359,7 +397,8 @@ namespace {
 				o.batchCount = (i + 1) / jointcal::FilterConfig::kBatch;
 				o.restarted = event == jointcal::FilterEvent::Start || event == jointcal::FilterEvent::Jump;
 				o.mountReplaced = event == jointcal::FilterEvent::MountReplace;
-				o.mountVerified = o.mountReplaced;
+				o.batchOk = filter.LastBatchOk();
+				o.mountVerified = filter.Trusted() && o.batchOk;
 				o.calibration.linear() = state.Rc;
 				o.calibration.translation() = state.tc;
 				o.mount.linear() = state.Rx;
@@ -408,12 +447,13 @@ namespace {
 		for (int i = 0; i < 160; ++i)
 			push(i);
 		CHECK(calc.ComputeIncremental(lerp, 1.0, 0.05, false));
-		calc.SetReferenceBasis({}, true);
-		for (int i = 160; i < 799; ++i) {
+		for (int i = 160; i < 640; ++i) {
 			push(i);
 			if ((i + 1) % 10 == 0) calc.ComputeIncremental(lerp, 1.0, 0.05, false);
 		}
-		push(799);
+		calc.SetReferenceBasis({}, true);
+		for (int i = 640; i <= 799; ++i)
+			push(i);
 		CHECK(calc.GetFilterContinuity().recoveringRebase);
 		const auto previous = calc.Transformation();
 		auto& filter = const_cast<jointcal::JointFilter&>(calc.Filter());
@@ -661,6 +701,7 @@ int main()
 	TestDropoutAndFreshness();
 	TestMissingDriverBasisExpires();
 	TestAsynchronousOverlayBatch();
+	TestTargetEpochAndRebaseTimeout();
 	TestReferenceFrameRetainsSamplesAcrossRepeatedBlips(ContinuousEngine::Legacy, false);
 	TestReferenceFrameRetainsSamplesAcrossRepeatedBlips(ContinuousEngine::Filter, false);
 	TestReferenceFrameRetainsSamplesAcrossRepeatedBlips(ContinuousEngine::Filter, true);

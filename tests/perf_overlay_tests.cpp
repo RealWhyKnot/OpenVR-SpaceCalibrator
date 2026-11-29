@@ -594,101 +594,106 @@ namespace {
 	void TestDriverRequestCache()
 	{
 		spacecal::DriverRequestCache cache;
+		const auto send = [&](const auto& request) {
+			const bool needed = cache.ShouldSend(request);
+			if (needed) cache.Acknowledge(request, protocol::Response(protocol::ResponseSuccess));
+			return needed;
+		};
 		const protocol::Request transform = TransformRequest(3, 0.2);
-		PERF_CHECK(cache.ShouldSend(transform));
-		PERF_CHECK(!cache.ShouldSend(transform));
+		PERF_CHECK(send(transform));
+		PERF_CHECK(!send(transform));
 
 		protocol::Request clean(protocol::RequestSetDeviceTransform);
 		clean.setDeviceTransform = {3, true, vr::HmdVector3d_t{0.1, 0.2, 0.3}, vr::HmdQuaternion_t{1, 0, 0, 0}, 1.0};
-		PERF_CHECK(!cache.ShouldSend(clean));
+		PERF_CHECK(!send(clean));
 
 		const protocol::Request moved = TransformRequest(3, 0.25);
-		PERF_CHECK(cache.ShouldSend(moved));
-		PERF_CHECK(!cache.ShouldSend(moved));
-		PERF_CHECK(cache.ShouldSend(TransformRequest(4, 0.25)));
+		PERF_CHECK(send(moved));
+		PERF_CHECK(!send(moved));
+		PERF_CHECK(send(TransformRequest(4, 0.25)));
 
 		protocol::Request lerped = moved;
 		lerped.setDeviceTransform.lerp = true;
-		PERF_CHECK(cache.ShouldSend(lerped));
+		PERF_CHECK(send(lerped));
 		protocol::Request quashed = lerped;
 		quashed.setDeviceTransform.quash = true;
-		PERF_CHECK(cache.ShouldSend(quashed));
+		PERF_CHECK(send(quashed));
 		protocol::Request smoothed = quashed;
 		smoothed.setDeviceTransform.smooth = true;
-		PERF_CHECK(cache.ShouldSend(smoothed));
+		PERF_CHECK(send(smoothed));
 		protocol::Request scaled = smoothed;
 		scaled.setDeviceTransform.scale = 1.01;
-		PERF_CHECK(cache.ShouldSend(scaled));
+		PERF_CHECK(send(scaled));
 		protocol::Request turned = scaled;
 		turned.setDeviceTransform.rotation.y = 0.1;
-		PERF_CHECK(cache.ShouldSend(turned));
+		PERF_CHECK(send(turned));
 		protocol::Request disabled = turned;
 		disabled.setDeviceTransform.enabled = false;
-		PERF_CHECK(cache.ShouldSend(disabled));
+		PERF_CHECK(send(disabled));
 
 		protocol::Request alignment(protocol::RequestSetAlignmentSpeedParams);
 		alignment.setAlignmentSpeedParams.align_speed_large = 2.0;
-		PERF_CHECK(cache.ShouldSend(alignment));
-		PERF_CHECK(!cache.ShouldSend(alignment));
+		PERF_CHECK(send(alignment));
+		PERF_CHECK(!send(alignment));
 		alignment.setAlignmentSpeedParams.thr_rot_tiny = 0.01;
-		PERF_CHECK(cache.ShouldSend(alignment));
+		PERF_CHECK(send(alignment));
 
 		protocol::Request smoothing(protocol::RequestSetSmoothingParams);
 		smoothing.setSmoothingParams.strength = 40;
-		PERF_CHECK(cache.ShouldSend(smoothing));
-		PERF_CHECK(!cache.ShouldSend(smoothing));
+		PERF_CHECK(send(smoothing));
+		PERF_CHECK(!send(smoothing));
 		smoothing.setSmoothingParams.strength = 41;
-		PERF_CHECK(cache.ShouldSend(smoothing));
+		PERF_CHECK(send(smoothing));
 
 		protocol::Request fingers(protocol::RequestSetFingerSmoothing);
 		fingers.setFingerSmoothing = protocol::FingerSmoothingConfig{};
 		fingers.setFingerSmoothing.fingerMask = protocol::kAllFingersMask;
-		PERF_CHECK(cache.ShouldSend(fingers));
-		PERF_CHECK(!cache.ShouldSend(fingers));
+		PERF_CHECK(send(fingers));
+		PERF_CHECK(!send(fingers));
 		fingers.setFingerSmoothing.perFinger[7] = 20;
-		PERF_CHECK(cache.ShouldSend(fingers));
+		PERF_CHECK(send(fingers));
 		fingers.setFingerSmoothing.fingerMask = 0x01FF;
-		PERF_CHECK(cache.ShouldSend(fingers));
+		PERF_CHECK(send(fingers));
 
 		protocol::Request sticks(protocol::RequestSetStickSmoothing);
 		sticks.setStickSmoothing = protocol::StickSmoothingConfig{{{400, 150, 100, 0}, {}}};
-		PERF_CHECK(cache.ShouldSend(sticks));
-		PERF_CHECK(!cache.ShouldSend(sticks));
+		PERF_CHECK(send(sticks));
+		PERF_CHECK(!send(sticks));
 		sticks.setStickSmoothing.sticks[1].strength = 5;
-		PERF_CHECK(cache.ShouldSend(sticks));
+		PERF_CHECK(send(sticks));
 		sticks.setStickSmoothing.sticks[0].releaseMs = 900;
-		PERF_CHECK(cache.ShouldSend(sticks));
-		PERF_CHECK(!cache.ShouldSend(sticks));
+		PERF_CHECK(send(sticks));
+		PERF_CHECK(!send(sticks));
 
 		protocol::Request headLock(protocol::RequestSetHeadLock);
 		headLock.setHeadLock = protocol::DefaultHeadLockConfig();
-		PERF_CHECK(cache.ShouldSend(headLock));
-		PERF_CHECK(!cache.ShouldSend(headLock));
+		PERF_CHECK(send(headLock));
+		PERF_CHECK(!send(headLock));
 		headLock.setHeadLock.enable = 1;
 		headLock.setHeadLock.trackerId = 5;
-		PERF_CHECK(cache.ShouldSend(headLock));
-		PERF_CHECK(!cache.ShouldSend(headLock));
+		PERF_CHECK(send(headLock));
+		PERF_CHECK(!send(headLock));
 		headLock.setHeadLock.mountTranslation.v[1] = 0.01;
-		PERF_CHECK(cache.ShouldSend(headLock));
+		PERF_CHECK(send(headLock));
 		headLock.setHeadLock.mountRotation = {0.0f, 1.0f, 0.0f, 0.0f};
-		PERF_CHECK(cache.ShouldSend(headLock));
-		PERF_CHECK(!cache.ShouldSend(headLock));
+		PERF_CHECK(send(headLock));
+		PERF_CHECK(!send(headLock));
 		headLock.setHeadLock.targetOffset.v[2] = 0.01f;
-		PERF_CHECK(cache.ShouldSend(headLock));
-		PERF_CHECK(!cache.ShouldSend(headLock));
+		PERF_CHECK(send(headLock));
+		PERF_CHECK(!send(headLock));
 		headLock.setHeadLock.enable = 0;
-		PERF_CHECK(cache.ShouldSend(headLock));
+		PERF_CHECK(send(headLock));
 
 		protocol::Request headLockStatus(protocol::RequestGetHeadLockStatus);
-		PERF_CHECK(cache.ShouldSend(headLockStatus));
-		PERF_CHECK(cache.ShouldSend(headLockStatus));
+		PERF_CHECK(send(headLockStatus));
+		PERF_CHECK(send(headLockStatus));
 
 		protocol::Request stats(protocol::RequestGetSmoothingStats);
-		PERF_CHECK(cache.ShouldSend(stats));
-		PERF_CHECK(cache.ShouldSend(stats));
+		PERF_CHECK(send(stats));
+		PERF_CHECK(send(stats));
 
 		cache.Clear();
-		PERF_CHECK(cache.ShouldSend(transform));
+		PERF_CHECK(send(transform));
 
 		std::vector<protocol::Request> profile = {alignment, smoothing, fingers, sticks};
 		profile.reserve(profile.size() + 16);
@@ -697,12 +702,12 @@ namespace {
 		cache.Clear();
 		int firstPass = 0;
 		for (const auto& request : profile)
-			firstPass += cache.ShouldSend(request) ? 1 : 0;
+			firstPass += send(request) ? 1 : 0;
 		int repeats = 0;
 		const auto heap = perf::MeasureHeap([&] {
 			for (int second = 1; second < 600; ++second) {
 				for (const auto& request : profile)
-					repeats += cache.ShouldSend(request) ? 1 : 0;
+					repeats += send(request) ? 1 : 0;
 			}
 		});
 		PERF_CHECK(firstPass == (int)profile.size());

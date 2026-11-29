@@ -113,10 +113,15 @@ bool InstallHooks(vr::IVRDriverContext* context)
 				return false;
 			}
 		}
-		if (!method_hooks::Install(context, 2, {method_hooks::Method<0, &DetourGetGenericInterface>})) {
+		constexpr auto query = method_hooks::Method<0, &DetourGetGenericInterface>;
+		if (!method_hooks::Install(context, 2, {query})) {
 			LOG("%s", "Could not hook IVRDriverContext::GetGenericInterface");
 			return false;
 		}
+		method_hooks::InstallRelatedTables(host, 2, method_hooks::Method<1, &DetourTrackedDevicePoseUpdated>,
+		                                   [](const char* name) { return std::strcmp(name, ".?AVIVRServerDriverHost@vr@@") == 0; });
+		method_hooks::InstallRelatedTables(context, 2, query,
+		                                   [](const char* name) { return std::strcmp(name, ".?AVIVRDriverContext@vr@@") == 0; });
 		return true;
 	}
 	catch (...) {

@@ -225,6 +225,7 @@ namespace calrec {
 			                        continuity.guardMountSet, continuity.waitForDriverBasis, continuity.fresh, continuity.recoveringRebase})
 				PutFlag(out, flag);
 			PutNumber(out, continuity.driverBasisDeadline);
+			PutNumber(out, continuity.rebaseDeadline);
 		}
 
 		bool ReadFilterHistory(LineReader& reader, jointcal::FilterCheckpoint& checkpoint, CalibrationCalc::FilterContinuity& continuity)
@@ -284,7 +285,9 @@ namespace calrec {
 			                   &continuity.guardMountSet, &continuity.waitForDriverBasis, &continuity.fresh})
 				if (!reader.Flag(*flag)) return false;
 			if (!reader.AtEnd() && !reader.Flag(continuity.recoveringRebase)) return false;
-			if (!reader.AtEnd()) return reader.Number(continuity.driverBasisDeadline) && std::isfinite(continuity.driverBasisDeadline);
+			if (!reader.AtEnd() && (!reader.Number(continuity.driverBasisDeadline) || !std::isfinite(continuity.driverBasisDeadline)))
+				return false;
+			if (!reader.AtEnd()) return reader.Number(continuity.rebaseDeadline) && std::isfinite(continuity.rebaseDeadline);
 			return true;
 		}
 
@@ -459,10 +462,11 @@ namespace calrec {
 				calc.SetSolveState(state);
 				return {};
 			}
-			if (kind == "solve") {
+			if (kind == "solve" || kind == "solve-auto") {
 				ReplayedSolve solve;
 				solve.line = number;
 				solve.samplesBefore = report.samples;
+				solve.call.automatic = kind == "solve-auto";
 				bool enableStatic = false;
 				bool lockRelative = false;
 				if (!reader.Flag(solve.call.incremental) || !reader.Flag(enableStatic) || !reader.Flag(lockRelative) ||
@@ -474,10 +478,17 @@ namespace calrec {
 				calc.lockRelativePosition = options.lockRelative.value_or(lockRelative);
 				bool lerp = false;
 				if (options.keepSamples) Metrics::CurrentTime = static_cast<double>(number);
-				const bool returned =
-				    solve.call.incremental
-				        ? calc.ComputeIncremental(lerp, solve.call.threshold, solve.call.relPoseMaxError, solve.call.ignoreOutliers)
-				        : calc.ComputeOneshot(solve.call.ignoreOutliers);
+				bool returned;
+				if (solve.call.automatic) {
+					const bool hadCalibration = calc.isValid();
+					returned = solve.call.incremental ? calc.ApplyAutomaticFilter() : calc.ComputeAutomaticOneshot();
+					lerp = solve.call.incremental && hadCalibration && returned;
+				}
+				else {
+					returned = solve.call.incremental ? calc.ComputeIncremental(lerp, solve.call.threshold, solve.call.relPoseMaxError,
+					                                                            solve.call.ignoreOutliers)
+					                                  : calc.ComputeOneshot(solve.call.ignoreOutliers);
+				}
 				solve.replayed = Capture(calc, returned, lerp);
 				if (returned && Metrics::error_rawComputed.lastTs() == Metrics::CurrentTime)
 					solve.rmsMm = Metrics::error_rawComputed.last();
@@ -634,7 +645,7 @@ namespace calrec {
 
 	void Recorder::OnSolve(const CalibrationCalc& calc, const SolveCall& call, bool returned, bool lerp)
 	{
-		out_ << "solve";
+		out_ << (call.automatic ? "solve-auto" : "solve");
 		PutFlag(out_, call.incremental);
 		PutFlag(out_, calc.enableStaticRecalibration);
 		PutFlag(out_, calc.lockRelativePosition);

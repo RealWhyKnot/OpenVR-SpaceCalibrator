@@ -21,6 +21,8 @@ struct VRDevice
 	std::string model = "";
 	std::string serial = "";
 	std::string trackingSystem = "";
+	bool connected = true;
+	bool operator==(const VRDevice&) const = default;
 	vr::ETrackedControllerRole controllerRole = vr::ETrackedControllerRole::TrackedControllerRole_Invalid;
 };
 
@@ -29,7 +31,16 @@ struct VRState
 	std::vector<std::string> trackingSystems;
 	std::vector<VRDevice> devices;
 
-	[[nodiscard]] int FindDevice(const std::string& trackingSystem, const std::string& model, const std::string& serial) const;
+	[[nodiscard]] int FindDevice(const std::string& trackingSystem, const std::string& model, const std::string& serial) const
+	{
+		if (trackingSystem.empty() || (model.empty() && serial.empty())) return -1;
+		for (const auto& device : devices) {
+			if (device.connected && device.trackingSystem == trackingSystem &&
+			    (!serial.empty() ? device.serial == serial : device.model == model))
+				return device.id;
+		}
+		return -1;
+	}
 
 	void DropIgnoredTrackingSystems()
 	{

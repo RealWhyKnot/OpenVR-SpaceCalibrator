@@ -68,6 +68,28 @@ namespace {
 		CHECK(std::strcmp(GetPrettyTrackingSystemName(oculus), "oculus") == 0);
 	}
 
+	void TestSavedDeviceIdentityAcrossSlots()
+	{
+		VRState state;
+		VRDevice oldSlot, moved, disconnected;
+		oldSlot.id = 3;
+		oldSlot.trackingSystem = "lighthouse";
+		oldSlot.model = "Tracker";
+		oldSlot.serial = "OTHER";
+		moved = oldSlot;
+		moved.id = 11;
+		moved.serial = "SAVED";
+		disconnected = moved;
+		disconnected.id = oldSlot.id;
+		disconnected.connected = false;
+		state.devices = {oldSlot, disconnected, moved};
+		CHECK(state.FindDevice("lighthouse", "Tracker", "SAVED") == 11);
+		CHECK(state.FindDevice("lighthouse", "Renamed Tracker", "SAVED") == 11);
+		CHECK(state.FindDevice("oculus", "Tracker", "SAVED") == -1);
+		state.devices.pop_back();
+		CHECK(state.FindDevice("lighthouse", "Tracker", "SAVED") == -1);
+	}
+
 	void TestIgnoredSystems()
 	{
 		CHECK(IsIgnoredTrackingSystem("null"));
@@ -102,6 +124,7 @@ int main()
 	TestFixupSystemNames();
 	TestPrettyNames();
 	TestIgnoredSystems();
+	TestSavedDeviceIdentityAcrossSlots();
 
 	if (failures == 0) {
 		std::printf("fixup_tests: all tests passed\n");

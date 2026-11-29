@@ -37,8 +37,8 @@ void IPCServer::HandleRequest(const protocol::Request& request, protocol::Respon
 				break;
 
 			case protocol::RequestSetDeviceTransform:
-				driver->SetDeviceTransform(request.setDeviceTransform);
-				response.type = protocol::ResponseSuccess;
+				response.type =
+				    driver->SetDeviceTransform(request.setDeviceTransform) ? protocol::ResponseSuccess : protocol::ResponseInvalid;
 				break;
 
 			case protocol::RequestDebugOffset:
