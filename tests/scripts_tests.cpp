@@ -4,7 +4,10 @@
 #include "UnregisterDriverScript.h"
 #include "UpdateHelperScript.h"
 
+#include <Windows.h>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -145,23 +148,77 @@ namespace {
 	void TestUninstallScriptQuotesEveryPath()
 	{
 		for (const std::string& path : HostilePaths()) {
-			UninstallHelperParams p;
-			p.overlayPid = 99;
-			p.logPath = path + "\\uninstall-old.log";
-			p.runtimeDriverDirs = {path + "\\drivers\\01spacecalibrator"};
-			p.uninstallExe = path + "\\Uninstall.exe";
-			p.programFilesDir = path;
-			p.registryKeys = {"HKLM:\\Software\\SpaceCalibrator"};
-			p.startMenuShortcut = path + "\\Space Calibrator.lnk";
-			const std::string script = BuildUninstallHelperScript(p);
-			CHECK(script.find("Remove-Item -LiteralPath " + QuotePowerShell(p.runtimeDriverDirs[0]) + " -Recurse -Force") !=
-			      std::string::npos);
-			CHECK(script.find("Start-Process -FilePath " + QuotePowerShell(p.uninstallExe)) != std::string::npos);
-			CHECK(script.find("Remove-Item -LiteralPath " + QuotePowerShell(p.programFilesDir) + " -Recurse -Force") != std::string::npos);
-			CHECK(script.find("Remove-Item -LiteralPath " + QuotePowerShell(p.startMenuShortcut) + " -Force") != std::string::npos);
-			CHECK(script.find("-Path " + QuotePowerShell(path)) == std::string::npos);
+			const UninstallHelperParams params{{path}, {path}, false};
+			const std::string script = BuildUninstallHelperScript(params);
+			CHECK(script.find("Remove-OldDirectory " + QuotePowerShell(path)) != std::string::npos);
+			CHECK(script.find("Remove-Item -LiteralPath " + QuotePowerShell(path)) != std::string::npos);
 			CHECK(QuotesBalanced(script));
 		}
+	}
+
+	void TestUninstallScriptInSandbox()
+	{
+		namespace fs = std::filesystem;
+		std::error_code error;
+		const auto sandbox = fs::temp_directory_path(error) /
+		                     ("spacecal-cleanup-test-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64()));
+		const auto directory = sandbox / "old folder's copy";
+		const auto keep = sandbox / "active";
+		const auto marker = sandbox / "test.ps1";
+		if (error || !fs::create_directory(sandbox, error)) {
+			CHECK(false);
+			return;
+		}
+
+		const auto run = [&](const UninstallHelperParams& params) {
+			std::ofstream script(marker, std::ios::binary | std::ios::trunc);
+			script << BuildUninstallHelperScript(params);
+			script.close();
+			wchar_t system[MAX_PATH]{};
+			if (!GetSystemDirectoryW(system, MAX_PATH)) return DWORD(-1);
+			const auto powershell = fs::path(system) / L"WindowsPowerShell/v1.0/powershell.exe";
+			std::wstring command = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + marker.wstring() + L"\"";
+			STARTUPINFOW startup{};
+			startup.cb = sizeof(startup);
+			PROCESS_INFORMATION process{};
+			if (!CreateProcessW(powershell.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup,
+			                    &process))
+				return DWORD(-1);
+			CloseHandle(process.hThread);
+			DWORD code = DWORD(-1);
+			if (WaitForSingleObject(process.hProcess, 15000) == WAIT_OBJECT_0) GetExitCodeProcess(process.hProcess, &code);
+			CloseHandle(process.hProcess);
+			return code;
+		};
+
+		fs::create_directory(directory, error);
+		std::ofstream(directory / "old.bin") << "legacy";
+		std::ofstream(keep) << "active";
+		const std::string key = "Software\\SpaceCalibratorCleanupTest-" + std::to_string(GetCurrentProcessId()) + "-" +
+		                        std::to_string(GetTickCount64()) + "\\OpenVRSpaceCalibrator";
+		HKEY old{};
+		CHECK(RegCreateKeyExA(HKEY_CURRENT_USER, key.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &old, nullptr) == ERROR_SUCCESS);
+		if (old) RegCloseKey(old);
+		const UninstallHelperParams registryOnly{{}, {"HKCU:\\" + key}, false};
+		CHECK(run(registryOnly) == 0);
+		const auto remaining = RegOpenKeyExA(HKEY_CURRENT_USER, key.c_str(), 0, KEY_QUERY_VALUE, &old);
+		CHECK(remaining == ERROR_FILE_NOT_FOUND);
+		if (remaining == ERROR_SUCCESS) {
+			RegCloseKey(old);
+			RegDeleteTreeA(HKEY_CURRENT_USER, key.c_str());
+		}
+		RegDeleteKeyA(HKEY_CURRENT_USER, key.substr(0, key.rfind('\\')).c_str());
+		CHECK(fs::exists(directory) && fs::exists(keep));
+
+		CHECK(run({{directory.string()}, {}, false}) == 0);
+		CHECK(!fs::exists(directory) && fs::exists(keep));
+		CHECK(run({{keep.string()}, {}, false}) == 1);
+		CHECK(fs::exists(keep));
+		fs::remove(marker, error);
+		fs::remove(keep, error);
+		fs::remove(directory / "old.bin", error);
+		fs::remove(directory, error);
+		fs::remove(sandbox, error);
 	}
 
 	void TestUnregisterScriptQuotesEveryPath()
@@ -186,7 +243,7 @@ namespace {
 		UpdateHelperParams update;
 		update.logPath = "C:\\Users\\J\xC3\xB6rg\\update.log";
 		UninstallHelperParams uninstall;
-		uninstall.logPath = "C:\\Users\\J\xC3\xB6rg\\uninstall-old.log";
+
 		UnregisterDriverParams unregister;
 		unregister.logPath = "C:\\Users\\J\xC3\xB6rg\\register-driver.log";
 		unregister.vrpathregExe = "C:\\SteamVR\\bin\\win64\\vrpathreg.exe";
@@ -199,7 +256,7 @@ namespace {
 	void TestScriptsUseCrlfOnly()
 	{
 		UninstallHelperParams uninstall;
-		uninstall.runtimeDriverDirs = {"C:\\a", "C:\\b"};
+		uninstall.directories = {"C:\\a", "C:\\b"};
 		UnregisterDriverParams unregister;
 		unregister.driverDirs = {"C:\\a"};
 		for (const std::string& script :
@@ -261,6 +318,7 @@ int main()
 	TestQuoteDoublesTypographicApostrophes();
 	TestUpdateScriptQuotesEveryPath();
 	TestUninstallScriptQuotesEveryPath();
+	TestUninstallScriptInSandbox();
 	TestUnregisterScriptQuotesEveryPath();
 	TestEveryHelperScriptIsUtf8WithBom();
 	TestScriptsUseCrlfOnly();

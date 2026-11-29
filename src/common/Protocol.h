@@ -18,7 +18,7 @@
 #endif
 
 #define OPENVR_SPACECALIBRATOR_PIPE_NAME "\\\\.\\pipe\\OpenVRSpaceCalibratorDriver"
-#define OPENVR_SPACECALIBRATOR_SHMEM_NAME "OpenVRSpaceCalibratorPoseMemoryV4"
+#define OPENVR_SPACECALIBRATOR_SHMEM_NAME "OpenVRSpaceCalibratorPoseMemoryV5"
 
 #ifdef _OPENVR_API
 
@@ -59,7 +59,7 @@ namespace vr {
 #endif
 
 namespace protocol {
-	const uint32_t Version = 14;
+	const uint32_t Version = 15;
 
 	enum RequestType
 	{
@@ -153,7 +153,10 @@ namespace protocol {
 		HeadLockReasonOriginPending = 5,
 		HeadLockReasonTrackerQuarantine = 6,
 		HeadLockReasonOriginRecovery = 7,
-		HeadLockReasonPairSkew = 8
+		HeadLockReasonPairSkew = 8,
+		HeadLockReasonOutputLimit = 9,
+		HeadLockReasonVerifyingReturn = 10,
+		HeadLockReasonMountUnverified = 11
 	};
 
 	struct HeadLockConfig
@@ -359,7 +362,7 @@ namespace protocol {
 			LARGE_INTEGER sample_time;
 			int deviceId;
 			uint32_t referenceBasisGeneration;
-			uint32_t referenceEpoch;
+			uint32_t continuityEpoch;
 			PoseAdmission admission;
 			vr::DriverPose_t pose;
 		};
@@ -546,7 +549,7 @@ namespace protocol {
 		}
 
 		void SetPose(int index, const vr::DriverPose_t& pose, uint32_t referenceBasisGeneration = 0, int64_t callbackTime = 0,
-		             PoseAdmission admission = PoseAdmission::Ready, uint32_t referenceEpoch = 0)
+		             PoseAdmission admission = PoseAdmission::Ready, uint32_t continuityEpoch = 0)
 		{
 			if (index < 0 || index >= (int)vr::k_unMaxTrackedDeviceCount) return;
 			if (!writerClaim || !pData) return;
@@ -556,7 +559,7 @@ namespace protocol {
 			augPose.pose = pose;
 			augPose.referenceBasisGeneration = referenceBasisGeneration;
 			augPose.admission = admission;
-			augPose.referenceEpoch = referenceEpoch;
+			augPose.continuityEpoch = continuityEpoch;
 			augPose.sample_time.QuadPart = callbackTime;
 			if (callbackTime == 0) QueryPerformanceCounter(&augPose.sample_time);
 

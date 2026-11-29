@@ -23,13 +23,13 @@ namespace {
 	using spacecal::HeadLockStatusFor;
 	using spacecal::HeadLockStatusTone;
 
-	const char* kLearning = "Learning how the tracker sits on your headset. Look around.";
-	const char* kLearningSlow = "Still learning. Check the tracker is tight and a base station can see it.";
+	const char* kLearning = "Learning mount. Turn and tilt.";
+	const char* kLearningSlow = "Check the mount and tracker visibility.";
 	const char* kLocking = "Locking...";
-	const char* kLocked = "Locked";
-	const char* kHolding = "Holding. The head tracker isn't visible.";
-	const char* kSoon = "The mount moved. Using Continuous, locking again soon.";
-	const char* kHandback = "Switching back to Continuous.";
+	const char* kLocked = "Head-Lock active.";
+	const char* kHolding = "Coasting on headset tracking.";
+	const char* kSoon = "Using headset tracking.";
+	const char* kHandback = "Returning to headset tracking.";
 	const char* kDriver = "Waiting for the driver.";
 
 	HeadLockReport Report(HeadLockStage stage)
@@ -49,7 +49,7 @@ namespace {
 
 	std::string Countdown(int seconds)
 	{
-		return "The mount moved. Using Continuous, locking again in " + std::to_string(seconds) + " s.";
+		return "Using headset tracking. Re-lock in " + std::to_string(seconds) + " s.";
 	}
 
 	std::string RelockText(double wait)
@@ -97,11 +97,11 @@ namespace {
 		CHECK(Text(r) == Countdown(42));
 		r.stage = HeadLockStage::Settling;
 		r.relockWaitSeconds = 0.0;
-		CHECK(Text(r) == kLocking);
+		CHECK(Text(r) == "Checking alignment.");
 		r.relockWaitSeconds = std::numeric_limits<double>::quiet_NaN();
-		CHECK(Text(r) == kLocking);
+		CHECK(Text(r) == "Checking alignment.");
 		r.relockWaitSeconds = -10.0;
-		CHECK(Text(r) == kLocking);
+		CHECK(Text(r) == "Checking alignment.");
 		r.relockWaitSeconds = 1.0e9;
 		CHECK(Text(r) == Countdown(240));
 		for (HeadLockStage stage : {HeadLockStage::LearningMount, HeadLockStage::Locked, HeadLockStage::Handback}) {
@@ -114,7 +114,7 @@ namespace {
 	void EveryStageHasItsLine()
 	{
 		CHECK(Text(Report(HeadLockStage::LearningMount)) == kLearning);
-		CHECK(Text(Report(HeadLockStage::Settling)) == kLocking);
+		CHECK(Text(Report(HeadLockStage::Settling)) == "Checking alignment.");
 		CHECK(Text(Report(HeadLockStage::Locked)) == kLocked);
 		CHECK(Text(Report(HeadLockStage::Handback)) == kHandback);
 		CHECK(RelockText(29.0) == Countdown(29));
@@ -174,27 +174,27 @@ namespace {
 		r.holdReason = protocol::HeadLockReasonOriginPending;
 		CHECK(Text(r) == "Checking the headset origin.");
 		r.holdReason = protocol::HeadLockReasonOriginRecovery;
-		CHECK(Text(r) == "Returning to headset tracking.");
+		CHECK(Text(r) == "Checking the headset origin.");
 		CHECK(HeadLockStatusFor(r, true).tone == HeadLockStatusTone::Pending);
 		r.holdReason = protocol::HeadLockReasonTrackerQuarantine;
-		CHECK(Text(r) == "Waiting for the head tracker to settle.");
+		CHECK(Text(r) == "Checking the tracker mount.");
 		r.holdReason = protocol::HeadLockReasonSettling;
 		CHECK(Text(r) == kLocking);
 		r.holdReason = protocol::HeadLockReasonNone;
-		CHECK(Text(r) == "Holding.");
+		CHECK(Text(r) == kLocking);
 
 		r.holdReason = protocol::HeadLockReasonTrackerLost;
 		r.driverState = protocol::HeadLockOff;
-		CHECK(Text(r) == "Head-Lock is off.");
+		CHECK(Text(r) == "Using headset tracking.");
 		r.driverState = protocol::HeadLockLocking;
 		CHECK(Text(r) == kLocking);
 		r.driverState = protocol::HeadLockLocked;
 		CHECK(Text(r) == kLocked);
 		r.driverState = protocol::HeadLockExiting;
-		CHECK(Text(r) == kHandback);
+		CHECK(Text(r) == "Using headset tracking.");
 		r.driverState = 200;
 		r.holdReason = 200;
-		CHECK(Text(r) == kLocking);
+		CHECK(Text(r) == "Using headset tracking.");
 	}
 
 	void DriverWaitOnlyAppliesWhileLocked()
@@ -243,7 +243,7 @@ namespace {
 		CHECK(spacecal::HeadLockRelockCountdown(1.0e9) == 240);
 		CHECK(spacecal::HeadLockRelockCountdown(std::numeric_limits<double>::quiet_NaN()) == 0);
 		CHECK(spacecal::HeadLockRelockCountdown(-1.0) == 0);
-		CHECK(RelockText(1.0e9) == "The mount moved. Using Continuous, locking again in 240 s.");
+		CHECK(RelockText(1.0e9) == "Using headset tracking. Re-lock in 240 s.");
 	}
 
 	void UnknownStageIsHidden()

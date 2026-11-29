@@ -40,13 +40,22 @@ namespace spacecal {
 	class DriverRequestCache
 	{
 	public:
-		bool ShouldSend(const protocol::Request& request)
+		bool ShouldSend(const protocol::Request& request) const
 		{
-			const uint64_t key = KeyFor(request);
-			const auto it = sent_.find(key);
-			if (it != sent_.end() && SameDriverState(it->second, request)) return false;
-			sent_.insert_or_assign(key, request);
+			const auto it = sent_.find(KeyFor(request));
+			return it == sent_.end() || !SameDriverState(it->second, request);
+		}
+
+		bool Acknowledge(const protocol::Request& request, const protocol::Response& response)
+		{
+			if (response.type != protocol::ResponseSuccess) return false;
+			sent_.insert_or_assign(KeyFor(request), request);
 			return true;
+		}
+
+		template <class Send> bool SendState(const protocol::Request& request, Send&& send)
+		{
+			return !ShouldSend(request) || Acknowledge(request, send(request));
 		}
 
 		void Clear() { sent_.clear(); }
@@ -60,5 +69,28 @@ namespace spacecal {
 
 		std::map<uint64_t, protocol::Request> sent_;
 	};
+
+	template <class Send>
+	bool SendDriverSettings(const protocol::AlignmentSpeedParams& alignment, const protocol::SmoothingParams& smoothing,
+	                        const protocol::FingerSmoothingConfig& fingers, const protocol::StickSmoothingConfig& sticks,
+	                        const protocol::HeadLockConfig& headLock, Send&& send)
+	{
+		protocol::Request requests[] = {
+		    protocol::Request(alignment),
+		    protocol::Request(protocol::RequestSetSmoothingParams),
+		    protocol::Request(protocol::RequestSetFingerSmoothing),
+		    protocol::Request(protocol::RequestSetStickSmoothing),
+		    protocol::Request(protocol::RequestSetHeadLock),
+		};
+		requests[1].setSmoothingParams = smoothing;
+		requests[2].setFingerSmoothing = fingers;
+		requests[3].setStickSmoothing = sticks;
+		requests[4].setHeadLock = headLock;
+		bool accepted = true;
+		for (const auto& request : requests) {
+			if (!send(request)) accepted = false;
+		}
+		return accepted;
+	}
 
 }

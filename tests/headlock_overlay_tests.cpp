@@ -5,9 +5,11 @@
 #include "CalibrationMetrics.h"
 #include "HeadLockController.h"
 #include "HeadLockObserve.h"
+#include "DriverRequestCache.h"
 
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <random>
 
 CalibrationContext CalCtx;
@@ -187,6 +189,85 @@ namespace {
 		return s.now - start;
 	}
 
+	void TestSettingsAcknowledgments()
+	{
+		spacecal::DriverRequestCache cache;
+		protocol::Request request(protocol::RequestSetSmoothingParams);
+		request.setSmoothingParams.strength = 37;
+		unsigned sent = 0;
+		auto send = [&](protocol::ResponseType response) {
+			return cache.SendState(request, [&](const auto& wire) {
+				++sent;
+				CHECK(wire.type == request.type && wire.setSmoothingParams.strength == request.setSmoothingParams.strength);
+				return protocol::Response(response);
+			});
+		};
+		CHECK(!send(protocol::ResponseInvalid));
+		CHECK(!send(protocol::ResponseHandshake));
+		CHECK(send(protocol::ResponseSuccess));
+		CHECK(send(protocol::ResponseInvalid) && sent == 3);
+		request.setSmoothingParams.strength = 99;
+		CHECK(!send(protocol::ResponseInvalid));
+		request.setSmoothingParams.strength = 37;
+		CHECK(send(protocol::ResponseSuccess) && sent == 4);
+		cache.Clear();
+		CHECK(send(protocol::ResponseSuccess) && sent == 5);
+
+		cache.Clear();
+		std::vector<protocol::RequestType> delivered;
+		const auto startup = [&](bool rejectFingers) {
+			return spacecal::SendDriverSettings({}, {37}, {}, {}, protocol::DefaultHeadLockConfig(), [&](const auto& req) {
+				return cache.SendState(req, [&](const auto& wire) {
+					delivered.push_back(wire.type);
+					const bool reject = rejectFingers && wire.type == protocol::RequestSetFingerSmoothing;
+					return protocol::Response(reject ? protocol::ResponseInvalid : protocol::ResponseSuccess);
+				});
+			});
+		};
+		CHECK(!startup(true));
+		const std::vector<protocol::RequestType> expected = {
+		    protocol::RequestSetAlignmentSpeedParams, protocol::RequestSetSmoothingParams, protocol::RequestSetFingerSmoothing,
+		    protocol::RequestSetStickSmoothing,       protocol::RequestSetHeadLock,
+		};
+		CHECK(delivered == expected);
+		delivered.clear();
+		CHECK(startup(false));
+		CHECK(delivered == std::vector{protocol::RequestSetFingerSmoothing});
+		delivered.clear();
+		CHECK(startup(true) && delivered.empty());
+	}
+
+	void TestAlwaysOnDiagnosticFile()
+	{
+		wchar_t temp[MAX_PATH];
+		const DWORD length = GetTempPathW(MAX_PATH, temp);
+		CHECK(length > 0 && length < MAX_PATH);
+		if (length == 0 || length >= MAX_PATH) return;
+		const auto folder = std::wstring(temp) + L"spacecal-diagnostics-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+		                    std::to_wstring(GetTickCount64());
+		const bool created = CreateDirectoryW(folder.c_str(), nullptr) != FALSE;
+		CHECK(created);
+		if (!created) return;
+		const auto active = folder + L"\\spacecal_events.log";
+		const auto archived = folder + L"\\spacecal_events.old.log";
+		CHECK(!Metrics::enableLogs);
+		CHECK(Metrics::AppendDiagnosticEvent(folder, "2026-11-29T00:00:00.000Z", "No pose callbacks from the target tracker."));
+		{
+			std::ifstream input(active, std::ios::binary);
+			std::string line;
+			CHECK(std::getline(input, line) && line.ends_with("No pose callbacks from the target tracker."));
+		}
+		for (int i = 0; i < 140; ++i)
+			CHECK(Metrics::AppendDiagnosticEvent(folder, "2026-11-29T00:00:01.000Z", std::string(560, 'x')));
+		for (const auto& path : {active, archived}) {
+			WIN32_FILE_ATTRIBUTE_DATA attr{};
+			CHECK(GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attr));
+			CHECK(attr.nFileSizeHigh == 0 && attr.nFileSizeLow > 0 && attr.nFileSizeLow <= 64 * 1024);
+			CHECK(DeleteFileW(path.c_str()));
+		}
+		CHECK(RemoveDirectoryW(folder.c_str()));
+	}
+
 	void TestEngageNeedsTrustedMountAndSettling()
 	{
 		Rig rig(11);
@@ -200,6 +281,8 @@ namespace {
 		CHECK(s.ctl.Phase() == HeadLockPhase::Locked);
 		CHECK(s.locks == 1);
 		CHECK(s.ctl.Frozen());
+		const auto verified = spacecal::MakeHeadLockObservation(s.calc, s.now, true, nullptr);
+		CHECK(verified.mountVerified && !verified.mountReplaced);
 		CHECK(report.settled);
 		CHECK(report.sigmaRotDeg <= HeadLockController::kSettleSigmaRotDeg);
 		CHECK(report.sigmaPosMm <= HeadLockController::kSettleSigmaPosMm);
@@ -346,7 +429,7 @@ namespace {
 		}
 		std::printf("  relocked %.1f s after the fallback (hold %.0f s)\n", relockAt - exitAt, HeadLockController::kRelockBaseSeconds);
 		CHECK(relockAt > 0.0);
-		CHECK(relockAt - exitAt >= HeadLockController::kRelockBaseSeconds);
+		CHECK(relockAt - exitAt < HeadLockController::kRelockBaseSeconds);
 		CHECK(s.ctl.Phase() == HeadLockPhase::Locked);
 		CHECK(RotDeg(s.ctl.LockedMount(), rig.truth.X) < 1.5);
 		CHECK(RotDeg(s.ctl.LockedMount(), lockedMount) > 2.0);
@@ -357,7 +440,7 @@ namespace {
 		HeadLockController ctl;
 		ctl.SetMode(spacecal::CalibrationMode::HeadLock, 0.0);
 		ctl.Start();
-		CHECK(ctl.RelockHold(0.0) == HeadLockController::kRelockBaseSeconds);
+		CHECK(ctl.RelockHold(0.0) == 0.0);
 
 		spacecal::HeadLockObservation o;
 		o.running = true;
@@ -398,21 +481,21 @@ namespace {
 		CHECK(settleAndLock());
 		CHECK(slip());
 		CHECK(finishHandback());
-		CHECK(ctl.RelockHold(now) == HeadLockController::kRelockBaseSeconds);
+		CHECK(ctl.RelockHold(now) == 0.0);
 		CHECK(settleAndLock());
 		CHECK(slip());
 		CHECK(finishHandback());
-		CHECK(ctl.RelockHold(now) == 2.0 * HeadLockController::kRelockBaseSeconds);
+		CHECK(ctl.RelockHold(now) == HeadLockController::kRelockBaseSeconds);
 		CHECK(settleAndLock());
 		CHECK(slip());
-		CHECK(ctl.RelockHold(now) == 4.0 * HeadLockController::kRelockBaseSeconds);
+		CHECK(ctl.RelockHold(now) == 2.0 * HeadLockController::kRelockBaseSeconds);
 		for (int i = 0; i < 12; ++i) {
 			finishHandback();
 			settleAndLock();
 			slip();
 		}
 		CHECK(ctl.RelockHold(now) <= HeadLockController::kRelockMaxSeconds);
-		CHECK(ctl.RelockHold(now + HeadLockController::kRelockWindowSeconds + 1.0) == HeadLockController::kRelockBaseSeconds);
+		CHECK(ctl.RelockHold(now + HeadLockController::kRelockWindowSeconds + 1.0) == 0.0);
 	}
 
 	spacecal::HeadLockObservation GoodObservation()
@@ -460,10 +543,10 @@ namespace {
 		o.mountReplaced = false;
 		const double slipAt = now;
 		CHECK(finishHandback());
-		CHECK(ctl.RelockWait(now) > 0.0);
+		CHECK(ctl.RelockWait(now) == 0.0);
 		const double relock = lockWithin(120.0);
 		CHECK(relock > 0.0);
-		CHECK(now - slipAt >= HeadLockController::kRelockBaseSeconds);
+		CHECK(now - slipAt < HeadLockController::kRelockBaseSeconds);
 
 		for (int i = 0; i < 20; ++i)
 			step();
@@ -531,8 +614,8 @@ namespace {
 		for (int i = 0; i < HeadLockController::kSettleBatches + 2; ++i)
 			step();
 		r = ctl.Report(now);
-		CHECK(r.stage == spacecal::HeadLockStage::RelockHold);
-		CHECK(r.relockWaitSeconds > 0.0);
+		CHECK(r.stage == spacecal::HeadLockStage::Locked);
+		CHECK(r.relockWaitSeconds == 0.0);
 		while (ctl.Phase() != HeadLockPhase::Locked && batch < 400)
 			step();
 		CHECK(ctl.Report(now).stage == spacecal::HeadLockStage::Locked);
@@ -937,6 +1020,8 @@ int main()
 {
 	Metrics::enableLogs = false;
 
+	TestSettingsAcknowledgments();
+	TestAlwaysOnDiagnosticFile();
 	TestEngageNeedsTrustedMountAndSettling();
 	TestLockedPublishesNothingAndShadowKeepsRunning();
 	TestConfigCarriesTheLockedMount();

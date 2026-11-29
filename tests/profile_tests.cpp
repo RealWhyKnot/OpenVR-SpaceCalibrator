@@ -1548,6 +1548,8 @@ namespace {
 		Fill(*saved);
 		saved->filterMount = MountPose(0.1, 0.2, 0.3, Eigen::Vector3d(1, 2, 3));
 		saved->filterMountTrusted = false;
+		saved->mountHeadset = {"oculus", "Headset", "saved-headset"};
+		saved->mountTracker = {"lighthouse", "Tracker", "saved-tracker"};
 		const std::string text = Write(*saved);
 		CHECK(text.find("filter_mount") == std::string::npos);
 
@@ -1556,6 +1558,8 @@ namespace {
 		loaded->filterMountTrusted = true;
 		CHECK(Parse(*loaded, text) == Outcome::Loaded);
 		CHECK(!loaded->filterMountTrusted);
+		CHECK(loaded->mountHeadset.MatchesIdentity(saved->mountHeadset));
+		CHECK(loaded->mountTracker.MatchesIdentity(saved->mountTracker));
 		CHECK((loaded->filterMount.matrix() - Eigen::AffineCompact3d::Identity().matrix()).cwiseAbs().maxCoeff() == 0.0);
 	}
 

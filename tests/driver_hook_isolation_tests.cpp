@@ -296,6 +296,9 @@ namespace driver_test {
 		std::array<void*, 2> contextTable{query, handleMethod}, unrelatedTable{query, handleMethod};
 		FoldedContext driverContext{contextTable.data(), &context};
 		UnqueriedHost otherHost;
+		std::array<void*, 12> otherHostTable{};
+		std::copy_n(InterfaceTable(&otherHost), otherHostTable.size(), otherHostTable.data());
+		InterlockedExchangePointer(reinterpret_cast<void**>(&otherHost), otherHostTable.data());
 		CollisionContext otherContext(&otherHost, 3);
 		FoldedContext unrelated{unrelatedTable.data(), &otherContext};
 		const auto rawPoseUpdate = InterfaceTable(&otherHost)[1];

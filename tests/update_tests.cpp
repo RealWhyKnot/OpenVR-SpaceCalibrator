@@ -272,30 +272,17 @@ namespace {
 
 	void TestUninstallScript()
 	{
-		UninstallHelperParams p;
-		p.overlayPid = 777;
-		p.logPath = "C:\\Users\\it's me\\AppData\\Local\\SpaceCalibrator\\uninstall-old.log";
-		p.runtimeDriverDirs = {"C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR\\drivers\\01spacecalibrator"};
-		p.uninstallExe = "C:\\Program Files\\SpaceCalibrator\\Uninstall.exe";
-		p.programFilesDir = "C:\\Program Files\\SpaceCalibrator";
-		p.registryKeys = {"HKLM:\\Software\\SpaceCalibrator"};
-		p.startMenuShortcut = "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Space Calibrator.lnk";
-		std::string script = BuildUninstallHelperScript(p);
-		CHECK(script.find("Wait-Process -Id 777") != std::string::npos);
-		CHECK(script.find("Get-Process vrserver") != std::string::npos);
-		CHECK(script.find("Get-Process vrmonitor") != std::string::npos);
-		CHECK(script.find("drivers\\01spacecalibrator") != std::string::npos);
-		CHECK(script.find("-ArgumentList '/S' -Wait") != std::string::npos);
-		CHECK(script.find("HKLM:\\Software\\SpaceCalibrator") != std::string::npos);
-		CHECK(script.find("Space Calibrator.lnk") != std::string::npos);
-		CHECK(script.find("'C:\\Users\\it''s me\\AppData\\Local\\SpaceCalibrator\\uninstall-old.log'") != std::string::npos);
-		CHECK(script.find("Wait-Process") < script.find("Remove-Item"));
-
-		UninstallHelperParams noExe = p;
-		noExe.uninstallExe.clear();
-		std::string scriptNoExe = BuildUninstallHelperScript(noExe);
-		CHECK(scriptNoExe.find("Uninstall.exe") == std::string::npos);
-		CHECK(scriptNoExe.find("'C:\\Program Files\\SpaceCalibrator'") != std::string::npos);
+		UninstallHelperParams params;
+		params.registryKeys = {"HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OpenVRSpaceCalibrator"};
+		const std::string registryOnly = BuildUninstallHelperScript(params);
+		CHECK(registryOnly.find("Get-Process vrserver,vrmonitor,vrcompositor") <
+		      registryOnly.find(QuotePowerShell(params.registryKeys[0])));
+		CHECK(registryOnly.find("SpaceCalibratorSmoothing") == std::string::npos);
+		CHECK(registryOnly.find("Start-Process") == std::string::npos);
+		params.directories = {"C:\\Program Files\\SpaceCalibrator"};
+		const auto files = BuildUninstallHelperScript(params);
+		CHECK(files.find("Remove-OldDirectory " + QuotePowerShell(params.directories[0])) != std::string::npos);
+		CHECK(files.find("[IO.FileAttributes]::ReparsePoint") != std::string::npos);
 	}
 
 } // namespace

@@ -11,6 +11,8 @@
 
 namespace spacecal::method_hooks {
 
+	using TableMatch = bool (*)(const char*);
+
 	struct Patch
 	{
 		size_t slot;
@@ -19,6 +21,7 @@ namespace spacecal::method_hooks {
 	};
 
 	bool Install(void* object, size_t requiredSlots, std::span<const Patch> patches, decltype(&VirtualProtect) protect = &VirtualProtect);
+	void InstallRelatedTables(void* object, size_t requiredSlots, const Patch& patch, TableMatch match);
 
 	inline bool Install(void* object, size_t requiredSlots, std::initializer_list<Patch> patches)
 	{

@@ -18,8 +18,8 @@ namespace {
 	constexpr const char* kLogPath = "space_calibrator_driver.log";
 	constexpr const char* kOldLogPath = "space_calibrator_driver.old.log";
 	constexpr uint64_t kMaxLogBytes = 8ull * 1024 * 1024;
-	constexpr ULONGLONG kFlushIntervalMs = 1000;
 	constexpr ULONGLONG kRetryIntervalMs = 1000;
+	constexpr ULONGLONG kDiagnosticFlushIntervalMs = 1000;
 	constexpr DWORD kLockTimeoutMs = 250;
 	constexpr size_t kLineBytes = 1024;
 
@@ -28,8 +28,8 @@ namespace {
 	bool g_logRequested = false;
 	bool g_rotationPending = false;
 	uint64_t g_ownedBytes = 0;
-	ULONGLONG g_lastFlushMs = 0;
 	ULONGLONG g_retryAfterMs = 0;
+	ULONGLONG g_lastFlushMs = 0;
 	uint64_t g_fallbackLines = 0;
 
 	bool LockFor(DWORD timeoutMs)
@@ -118,23 +118,22 @@ namespace {
 
 	void FlushOwnedLocked(ULONGLONG now)
 	{
+		if (!g_ownedFile) return;
 		g_lastFlushMs = now;
-		if (!g_ownedFile || fflush(g_ownedFile) == 0) return;
+		if (fflush(g_ownedFile) == 0) return;
 		const int error = errno;
 		CloseOwnedLocked(now);
 		DeferRetry(now, "flush", (unsigned long)error);
 	}
 
-	void WriteOwnedLocked(const char* line, size_t length, ULONGLONG now)
+	void WriteOwnedLocked(const char* line, size_t length, ULONGLONG now, bool flush)
 	{
 		if (!g_ownedFile || g_ownedBytes > kMaxLogBytes) PrepareOwnedLocked(now);
 		if (g_ownedFile && g_ownedBytes <= kMaxLogBytes) {
 			if (fwrite(line, 1, length, g_ownedFile) == length) {
 				g_ownedBytes += length;
-				if (g_ownedBytes > kMaxLogBytes)
-					PrepareOwnedLocked(now);
-				else if (now - g_lastFlushMs >= kFlushIntervalMs)
-					FlushOwnedLocked(now);
+				if (flush || now - g_lastFlushMs >= kDiagnosticFlushIntervalMs) FlushOwnedLocked(now);
+				if (g_ownedBytes > kMaxLogBytes) PrepareOwnedLocked(now);
 				return;
 			}
 			const int error = errno;
@@ -191,18 +190,19 @@ bool DriverVerboseLoggingEnabled()
 void LogFlush()
 {
 	if (!LockFor(kLockTimeoutMs)) return;
+	const ULONGLONG now = GetTickCount64();
 	if (LogFile != nullptr) {
 		fflush(LogFile);
+		g_lastFlushMs = now;
 	}
 	else if (g_logRequested) {
-		const ULONGLONG now = GetTickCount64();
 		if (!g_ownedFile) PrepareOwnedLocked(now);
 		FlushOwnedLocked(now);
 	}
 	Unlock();
 }
 
-void LogLine(const char* fmt, ...)
+static void WriteLogLine(bool flush, const char* fmt, va_list args)
 {
 	const tm now = TimeForLog();
 	char line[kLineBytes];
@@ -210,10 +210,7 @@ void LogLine(const char* fmt, ...)
 	                            now.tm_year + 1900, now.tm_mon + 1, now.tm_mday);
 	if (prefix < 0 || (size_t)prefix >= sizeof line - 2) return;
 	const size_t room = sizeof line - (size_t)prefix - 1;
-	va_list args;
-	va_start(args, fmt);
 	const int body = vsnprintf(line + prefix, room, fmt, args);
-	va_end(args);
 	size_t length = (size_t)prefix;
 	if (body > 0) {
 		length += (size_t)body < room ? (size_t)body : room - 1;
@@ -226,13 +223,29 @@ void LogLine(const char* fmt, ...)
 	if (LogFile != nullptr || !g_logRequested) {
 		FILE* out = LogFile ? LogFile : stderr;
 		fputs(line, out);
-		if (tick - g_lastFlushMs >= kFlushIntervalMs) {
+		if (flush || tick - g_lastFlushMs >= kDiagnosticFlushIntervalMs) {
 			fflush(out);
 			g_lastFlushMs = tick;
 		}
 	}
 	else {
-		WriteOwnedLocked(line, length, tick);
+		WriteOwnedLocked(line, length, tick, flush);
 	}
 	Unlock();
+}
+
+void LogLine(const char* fmt, ...)
+{
+	va_list args;
+	va_start(args, fmt);
+	WriteLogLine(true, fmt, args);
+	va_end(args);
+}
+
+void LogDiagnosticLine(const char* fmt, ...)
+{
+	va_list args;
+	va_start(args, fmt);
+	WriteLogLine(false, fmt, args);
+	va_end(args);
 }

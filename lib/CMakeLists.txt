@@ -28,17 +28,6 @@ add_library(imgui STATIC
 target_include_directories(imgui PUBLIC ${CMAKE_SOURCE_DIR}/lib/imgui)
 target_compile_definitions(imgui PRIVATE IMGUI_DEFINE_MATH_OPERATORS)
 
-# ImPlot
-message("Adding ImPlot...")
-message("Adding ImGui...")
-add_library(implot STATIC 
-	${CMAKE_SOURCE_DIR}/lib/implot/implot.cpp
-	${CMAKE_SOURCE_DIR}/lib/implot/implot_demo.cpp
-	${CMAKE_SOURCE_DIR}/lib/implot/implot_items.cpp)
-target_include_directories(implot PUBLIC ${CMAKE_SOURCE_DIR}/lib/implot)
-target_compile_definitions(implot PRIVATE IMGUI_DEFINE_MATH_OPERATORS)
-target_link_libraries(implot PRIVATE imgui)
-
 # gl3w
 message("Adding gl3w...")
 add_library(gl3w STATIC ${CMAKE_SOURCE_DIR}/lib/gl3w/src/gl3w.c)
@@ -51,5 +40,4 @@ set_property(TARGET glfw PROPERTY FOLDER "lib/glfw")
 set_property(TARGET update_mappings PROPERTY FOLDER "lib/glfw")
 
 set_property(TARGET imgui PROPERTY FOLDER "lib")
-set_property(TARGET implot PROPERTY FOLDER "lib")
 set_property(TARGET gl3w PROPERTY FOLDER "lib")

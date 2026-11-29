@@ -1,12 +1,9 @@
 #include "stdafx.h"
 #include "AutoDetectController.h"
+#include "DeviceAutoDetect.h"
 #include "VRSession.h"
 
-#include <openvr.h>
-
-#include <iostream>
-#include <string_view>
-#include <vector>
+#include <algorithm>
 
 AutoDetectController& AutoDetectController::Get()
 {
@@ -14,134 +11,107 @@ AutoDetectController& AutoDetectController::Get()
 	return instance;
 }
 
-bool AutoDetectController::Eligible() const
-{
-	if (cancelled_) return false;
-	if (VRSess.state != VRConnectionState::Connected) return false;
-	if (CalCtx.validProfile) return false;
-	return CalCtx.state == CalibrationState::None;
-}
-
-bool AutoDetectController::ShouldRun() const
-{
-	return Eligible() && cachedState_.trackingSystems.size() >= 2;
-}
-
 void AutoDetectController::Cancel()
 {
 	cancelled_ = true;
 	running_ = false;
-	spacecal::autodetect::Cancel(detect_);
-}
-
-void AutoDetectController::DismissResult()
-{
-	hasResult_ = false;
 }
 
 void AutoDetectController::Undo()
 {
-	CalCtx.referenceTrackingSystem = undo_.referenceTrackingSystem;
-	CalCtx.targetTrackingSystem = undo_.targetTrackingSystem;
-	CalCtx.referenceID = undo_.referenceID;
-	CalCtx.targetID = undo_.targetID;
-	CalCtx.referenceStandby = undo_.referenceStandby;
-	CalCtx.targetStandby = undo_.targetStandby;
-	hasResult_ = false;
-	cancelled_ = true;
-}
-
-void AutoDetectController::ApplyResult(int refId, int targetId, const VRState& state)
-{
-	undo_.referenceTrackingSystem = CalCtx.referenceTrackingSystem;
-	undo_.targetTrackingSystem = CalCtx.targetTrackingSystem;
-	undo_.referenceID = CalCtx.referenceID;
-	undo_.targetID = CalCtx.targetID;
-	undo_.referenceStandby = CalCtx.referenceStandby;
-	undo_.targetStandby = CalCtx.targetStandby;
-
-	const VRDevice* ref = nullptr;
-	const VRDevice* target = nullptr;
-	for (const auto& device : state.devices) {
-		if (device.id == refId) ref = &device;
-		if (device.id == targetId) target = &device;
-	}
-	if (!ref || !target) return;
-
-	CalCtx.referenceTrackingSystem = ref->trackingSystem;
-	CalCtx.targetTrackingSystem = target->trackingSystem;
-	CalCtx.referenceID = refId;
-	CalCtx.targetID = targetId;
-	CalCtx.referenceStandby = {ref->trackingSystem, ref->model, ref->serial};
-	CalCtx.targetStandby = {target->trackingSystem, target->model, target->serial};
-
-	resultReferenceLabel_ = ref->model + " | " + ref->serial;
-	resultTargetLabel_ = target->model + " | " + target->serial;
-	hasResult_ = true;
-
-	std::cerr << "auto-detect selected reference '" << resultReferenceLabel_ << "' target '" << resultTargetLabel_ << "'\n";
+	Cancel();
+	selection_.targetID = -1;
+	selection_.targetStandby = {};
+	selection_.targetTrackingSystem.clear();
 }
 
 void AutoDetectController::Tick(double time)
 {
-	const double dt = lastTickTime_ > 0.0 ? time - lastTickTime_ : 0.0;
-	lastTickTime_ = time;
-
-	if (Eligible() && time - lastStateRefresh_ >= 2.0) {
-		lastStateRefresh_ = time;
-		cachedState_ = VRState::Load();
-		cachedState_.DropIgnoredTrackingSystems();
-	}
-
-	if (!ShouldRun()) {
-		if (running_) {
-			running_ = false;
-			spacecal::autodetect::Cancel(detect_);
-		}
+	running_ = false;
+	if (VRSess.state != VRConnectionState::Connected) {
+		lastStateRefresh_ = -INFINITY;
 		return;
 	}
+	if (CalCtx.state != CalibrationState::None) return;
 
-	if (!running_) {
-		running_ = true;
-		spacecal::autodetect::Begin(detect_, time);
-		std::cerr << "auto-detect watching for a moving tracker pair\n";
+	if (time - lastStateRefresh_ >= 1.0) {
+		lastStateRefresh_ = time;
+		VRState state = VRState::Load();
+		state.DropIgnoredTrackingSystems();
+		const auto headset = [](const VRDevice& device) {
+			return device.connected && device.deviceClass == vr::TrackedDeviceClass_HMD;
+		};
+		const auto found = std::find_if(state.devices.begin(), state.devices.end(), headset);
+		const DeviceSelection previous = selection_;
+		selection_ = {};
+		if (found != state.devices.end()) {
+			const VRDevice& device = *found;
+			selection_.referenceID = device.id;
+			selection_.referenceTrackingSystem = device.trackingSystem;
+			selection_.referenceStandby = {device.trackingSystem, device.model, device.serial};
+			if (CalCtx.mountHeadset.MatchesIdentity(selection_.referenceStandby) && !CalCtx.mountTracker.serial.empty()) {
+				selection_.targetStandby = CalCtx.mountTracker;
+				selection_.targetTrackingSystem = CalCtx.mountTracker.trackingSystem;
+				for (const VRDevice& tracker : state.devices) {
+					if (tracker.connected && tracker.deviceClass == vr::TrackedDeviceClass_GenericTracker &&
+					    tracker.trackingSystem == CalCtx.mountTracker.trackingSystem && tracker.serial == CalCtx.mountTracker.serial) {
+						selection_.targetID = tracker.id;
+						break;
+					}
+				}
+			}
+			else if (!cancelled_ && previous.targetID >= 0 && previous.referenceStandby.MatchesIdentity(selection_.referenceStandby)) {
+				selection_.targetID =
+				    state.FindDevice(previous.targetTrackingSystem, previous.targetStandby.model, previous.targetStandby.serial);
+				if (selection_.targetID >= 0) {
+					selection_.targetStandby = previous.targetStandby;
+					selection_.targetTrackingSystem = previous.targetTrackingSystem;
+				}
+			}
+		}
+		if (cachedState_.devices != state.devices) {
+			for (auto& candidate : candidates_)
+				candidate = {};
+		}
+		cachedState_ = std::move(state);
 	}
 
-	std::vector<spacecal::autodetect::DeviceMotionInput> inputs;
-	inputs.reserve(cachedState_.devices.size());
-	for (const auto& device : cachedState_.devices) {
-		if (device.id < 0) continue;
-		if (device.deviceClass != vr::TrackedDeviceClass_HMD && device.deviceClass != vr::TrackedDeviceClass_Controller &&
-		    device.deviceClass != vr::TrackedDeviceClass_GenericTracker) {
+	const int headsetId = selection_.referenceID;
+	if (cancelled_ || headsetId < 0 || !selection_.targetStandby.serial.empty()) return;
+
+	const bool evaluate = time - lastEvaluation_ >= 0.75;
+	spacecal::autodetect::Confidence confidence;
+	for (const VRDevice& device : cachedState_.devices) {
+		if (device.deviceClass != vr::TrackedDeviceClass_GenericTracker || !device.connected || device.serial.empty() ||
+		    device.trackingSystem == selection_.referenceTrackingSystem)
+			continue;
+		running_ = true;
+		auto& candidate = candidates_[device.id];
+		Sample sample;
+		double timestamp;
+		uint64_t continuity;
+		if (!ReadDetectionPair(headsetId, device.id, sample, timestamp, continuity)) {
+			candidate = {};
 			continue;
 		}
-		const auto& pose = CalCtx.devicePoses[device.id];
-		spacecal::autodetect::DeviceMotionInput input;
-		input.id = device.id;
-		input.valid = pose.poseIsValid && pose.result == vr::ETrackingResult::TrackingResult_Running_OK;
-		input.position = Eigen::Vector3d(pose.vecPosition[0], pose.vecPosition[1], pose.vecPosition[2]);
-		input.trackingSystem = device.trackingSystem;
-		inputs.push_back(input);
-	}
-
-	std::string_view hmdSystem;
-	for (const auto& device : cachedState_.devices) {
-		if (device.deviceClass == vr::TrackedDeviceClass_HMD) {
-			hmdSystem = device.trackingSystem;
-			break;
+		if (candidate.continuity != continuity || timestamp - candidate.timestamp > 0.65) candidate.samples.clear();
+		candidate.continuity = continuity;
+		if (timestamp > candidate.timestamp) {
+			candidate.timestamp = timestamp;
+			candidate.samples.push_back(sample);
 		}
+		while (!candidate.samples.empty() && (timestamp - candidate.samples.front().timestamp > 6.0 || candidate.samples.size() > 80))
+			candidate.samples.pop_front();
+		if (evaluate && candidate.samples.size() >= 16) confidence.Add(device.id, FitRigidCalibration(candidate.samples).score);
 	}
-
-	const auto result = spacecal::autodetect::Tick(detect_, inputs, time, dt, hmdSystem);
-	progress_ = result.fractionComplete;
-	score_ = result.score;
-
-	switch (result.phase) {
-		case spacecal::autodetect::Phase::Succeeded:
-			running_ = false;
-			ApplyResult(result.refId, result.targetId, cachedState_);
-			break;
-		case spacecal::autodetect::Phase::Failed: running_ = false; break;
-		default: break;
-	}
+	if (!evaluate) return;
+	lastEvaluation_ = time;
+	const int winner = confidence.Winner();
+	if (winner < 0) return;
+	const auto& device = *std::find_if(cachedState_.devices.begin(), cachedState_.devices.end(),
+	                                   [winner](const VRDevice& entry) { return entry.id == winner; });
+	selection_.targetID = device.id;
+	selection_.targetTrackingSystem = device.trackingSystem;
+	selection_.targetStandby = {device.trackingSystem, device.model, device.serial};
+	running_ = false;
 }

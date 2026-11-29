@@ -2,64 +2,13 @@
 
 #include "CalibrationFilter.h"
 #include "HeadLockFilter.h"
+#include "CalibrationSample.h"
 
 #include <Eigen/Dense>
 #include <openvr.h>
 #include <vector>
 #include <deque>
 #include <iostream>
-
-struct Pose
-{
-	Eigen::Matrix3d rot;
-	Eigen::Vector3d trans;
-
-	Pose() {}
-	Pose(const Eigen::AffineCompact3d& transform)
-	{
-		rot = transform.rotation();
-		trans = transform.translation();
-	}
-
-	Pose(vr::HmdMatrix34_t hmdMatrix)
-	{
-		for (int i = 0; i < 3; i++) {
-			for (int j = 0; j < 3; j++) {
-				rot(i, j) = hmdMatrix.m[i][j];
-			}
-		}
-		trans = Eigen::Vector3d(hmdMatrix.m[0][3], hmdMatrix.m[1][3], hmdMatrix.m[2][3]);
-	}
-	Pose(vr::HmdQuaternion_t rot, const double* trans)
-	{
-		this->rot = Eigen::Matrix3d(Eigen::Quaterniond(rot.w, rot.x, rot.y, rot.z));
-		this->trans = Eigen::Vector3d(trans[0], trans[1], trans[2]);
-	}
-	Pose(double x, double y, double z) : trans(Eigen::Vector3d(x, y, z)) {}
-
-	Eigen::Matrix4d ToAffine() const
-	{
-		Eigen::Matrix4d matrix = Eigen::Matrix4d::Identity();
-
-		for (int i = 0; i < 3; i++) {
-			for (int j = 0; j < 3; j++) {
-				matrix(i, j) = rot(i, j);
-			}
-			matrix(i, 3) = trans(i);
-		}
-
-		return matrix;
-	}
-};
-
-struct Sample
-{
-	Pose ref, target;
-	bool valid;
-	double timestamp;
-	Sample() : valid(false), timestamp(0) {}
-	Sample(Pose ref, Pose target, double timestamp) : valid(true), ref(ref), target(target), timestamp(timestamp) {}
-};
 
 class CalibrationCalc;
 
@@ -75,6 +24,7 @@ struct SolveCall
 	double threshold = 0.0;
 	double relPoseMaxError = 0.0;
 	bool ignoreOutliers = false;
+	bool automatic = false;
 };
 
 enum class SolveRejection
@@ -123,7 +73,7 @@ public:
 		long long batches = 0;
 		int age = 0, held = 0;
 		bool guardMountSet = false, waitForDriverBasis = false, fresh = false, recoveringRebase = false;
-		double driverBasisDeadline = 0.0;
+		double driverBasisDeadline = 0.0, rebaseDeadline = 0.0;
 	};
 
 	bool enableStaticRecalibration;
@@ -166,6 +116,8 @@ public:
 	bool isValid() const { return m_isValid; }
 
 	SolveRejection LastRejection() const { return m_lastRejection; }
+	bool RecoveringRebase() const { return m_recoveringRebase; }
+	const std::string& RejectionDetail() const { return m_rejectionDetail; }
 
 	const Eigen::AffineCompact3d RelativeTransformation() const { return m_refToTargetPose; }
 
@@ -220,7 +172,7 @@ public:
 	struct ReferenceFrame
 	{
 		int referenceID = -1, targetID = -1;
-		uint32_t referenceEpoch = 0, targetEpoch = 0, basisGeneration = 0;
+		uint32_t referenceEpoch = 0, targetEpoch = 0, basisGeneration = 0, targetRuntimeEpoch = 0;
 		bool operator==(const ReferenceFrame&) const = default;
 	};
 	void SetReferenceFrame(const ReferenceFrame& frame);
@@ -236,6 +188,8 @@ public:
 	double TargetJitter() const;
 
 	bool ComputeOneshot(const bool ignoreOutliers);
+	bool ComputeAutomaticOneshot();
+	bool ApplyAutomaticFilter();
 	bool ComputeIncremental(bool& lerp, double threshold, double relPoseMaxError, const bool ignoreOutliers);
 
 	size_t SampleCount() const { return m_samples.size(); }
@@ -261,7 +215,11 @@ private:
 	Eigen::AffineCompact3d m_refToTargetPose = Eigen::AffineCompact3d::Identity();
 
 	std::deque<Sample> m_samples;
+	RigidCalibrationFit m_previousFit;
+	size_t m_lastFitSamples = 0;
+	double m_lastAutomaticApply = -INFINITY;
 	SolveRejection m_lastRejection = SolveRejection::None;
+	std::string m_rejectionDetail;
 
 	jointcal::JointFilter m_filter;
 	spacecal::headlock::PairGuard m_pairGuard;
@@ -275,6 +233,8 @@ private:
 	double m_lastPairTime = -INFINITY;
 	bool m_filterFresh = false;
 	bool m_recoveringRebase = false;
+	double m_rebaseDeadline = 0.0;
+	static constexpr double kRebaseRecoverySeconds = 5.0;
 	int m_filterAge = 0;
 	int m_filterHeld = 0;
 	long long m_filterBatches = 0;

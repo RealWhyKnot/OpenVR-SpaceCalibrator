@@ -32,7 +32,7 @@ namespace {
 		ImGui::Spacing();
 
 		const ImVec2 card(360.0f, 0.0f);
-		if (ui::IconButton(ICON_MI_MY_LOCATION, "Standard calibration", card)) {
+		if (ui::IconButton(ICON_MI_MY_LOCATION, "One-Shot calibration", card)) {
 			currentArticle = LearnArticle::Standard;
 		}
 		if (ui::IconButton(ICON_MI_SYNC, "Continuous calibration", card)) {
@@ -48,32 +48,23 @@ namespace {
 
 	void DrawStandard()
 	{
-		ui::TextHeading("Standard calibration");
-		ui::TextWrapped("Lines up two tracking systems once, like lighthouse trackers with a standalone headset. The target "
-		                "(usually a tracker) is aligned to the reference (usually a controller).");
+		ui::TextHeading("One-Shot calibration");
+		ui::TextWrapped("Aligns two tracking systems once.");
 		ImGui::Spacing();
-		Bullet("Hold the reference and target devices together in one hand, as firmly as you can so they never move apart.");
-		Bullet("Pick both devices on the Calibration page, then press Start calibration.");
-		Bullet("Walk around your space while drawing a figure eight with your hand until the progress bar fills.");
-		ImGui::Spacing();
-		ui::TextWrapped("When the bar fills, the devices line up. If they're off, run it again on Slow or Very slow for a more "
-		                "accurate result.");
-		ImGui::Spacing();
-		ui::TextWrapped("Tracking drifts over time. If you keep having to recalibrate, switch to continuous calibration.");
+		Bullet("Select One-Shot and choose a controller and tracker.");
+		Bullet("Hold them firmly together and press Start calibration.");
+		Bullet("Turn and tilt until calibration is saved.");
 	}
 
 	void DrawContinuous()
 	{
 		ui::TextHeading("Continuous calibration");
-		ui::TextWrapped("Keeps the two tracking systems aligned all session. It needs a tracker fixed to your headset to measure "
-		                "and correct drift.");
+		ui::TextWrapped("Keeps tracking spaces aligned while you play.");
 		ImGui::Spacing();
-		Bullet("Attach the tracker to your headset. A fixed mount works far better than tape.");
-		Bullet("Select the headset as reference and the mounted tracker as target, then press Continuous calibration.");
-		Bullet("Leave it running. The calibration refines itself as you play, and it restarts with SteamVR.");
-		ImGui::Spacing();
-		ui::TextWrapped("Hide tracker keeps the headset tracker out of games. To change how often it corrects, adjust "
-		                "Recalibration threshold in Settings.");
+		Bullet("Mount a tracker firmly to your headset.");
+		Bullet("Select Continuous and press Start calibration.");
+		Bullet("Turn and tilt your head.");
+		Bullet("Use Hide tracker in Settings to keep it out of games.");
 	}
 
 	void DrawBaseStations()

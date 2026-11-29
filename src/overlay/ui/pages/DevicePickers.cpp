@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "AutoDetectController.h"
 #include "ui/UiCommon.h"
 #include "ui/Widgets.h"
 #include "AppWindow.h"
@@ -39,6 +40,8 @@ namespace {
 
 	DeviceSelection pending;
 	DeviceSelection synced;
+	DeviceSelection manualSelection;
+	bool manualChoice = false;
 	bool selectionSynced = false;
 
 	IdentifyPulses identify;
@@ -266,12 +269,12 @@ static void BuildDeviceSelection(const VRState& state, int& initialSelected, con
 
 	bool standby = CalCtx.state == CalibrationState::ContinuousStandby;
 
-	if (selected == -1 && !standby) {
+	if (selected == -1 && (!standby && (standbyDevice.serial.empty() || standbyDevice.trackingSystem != system))) {
 		for (auto& device : state.devices) {
 			if (device.trackingSystem != system) continue;
 			if (!DeviceIsSelectable(device)) continue;
 
-			if (device.controllerRole == vr::TrackedControllerRole_LeftHand) {
+			if (device.deviceClass == vr::TrackedDeviceClass_HMD) {
 				selected = device.id;
 				break;
 			}
@@ -360,8 +363,7 @@ void BuildDeviceSelections(const VRState& state)
 	ImGui::EndChild();
 
 	ui::BeginDisabledLook(VRSess.state != VRConnectionState::Connected || selection.referenceID < 0 || selection.targetID < 0);
-	if (ImGui::Button("Identify selected devices (vibrates)",
-	                  ImVec2(ImGui::GetWindowContentRegionWidth(), ImGui::GetTextLineHeightWithSpacing() + 4.0f))) {
+	if (ImGui::Button("Identify devices", ImVec2(ImGui::GetWindowContentRegionWidth(), ImGui::GetTextLineHeightWithSpacing() + 4.0f))) {
 		const double now = ImGui::GetTime();
 		identify.active = true;
 		identify.startedAt = now;
@@ -386,6 +388,48 @@ void TickIdentifyPulses()
 		PulseIdentifiedDevices(now, gap);
 	}
 	RequestImmediateRedraw();
+}
+
+DeviceSelection CalibrationDeviceSelection(const VRState& state, bool oneShot, bool running)
+{
+	DeviceSelection selected;
+	if (running || (oneShot && CalCtx.validProfile && !manualChoice)) {
+		CopySelection(selected, CalCtx);
+		if (running) return selected;
+	}
+	else {
+		selected = manualChoice ? manualSelection : AutoDetectController::Get().Selection();
+	}
+	if (selected.referenceStandby.trackingSystem.empty() && !manualChoice) {
+		for (const auto& device : state.devices) {
+			if (device.connected && device.id >= 0 && device.deviceClass == vr::TrackedDeviceClass_HMD) {
+				selected.referenceStandby = {device.trackingSystem, device.model, device.serial};
+				selected.referenceTrackingSystem = device.trackingSystem;
+				break;
+			}
+		}
+	}
+	selected.referenceID =
+	    state.FindDevice(selected.referenceTrackingSystem, selected.referenceStandby.model, selected.referenceStandby.serial);
+	selected.targetID = state.FindDevice(selected.targetTrackingSystem, selected.targetStandby.model, selected.targetStandby.serial);
+	return selected;
+}
+
+void BeginChooseDevices(const DeviceSelection& selection)
+{
+	PendingSelection() = selection;
+}
+
+void UseChosenDevices()
+{
+	manualSelection = PendingSelection();
+	manualChoice = true;
+}
+
+void ResetChosenDevices()
+{
+	manualChoice = false;
+	AutoDetectController::Get().Resume();
 }
 
 void CommitDeviceSelection()

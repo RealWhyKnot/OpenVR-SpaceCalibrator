@@ -32,60 +32,40 @@ namespace spacecal {
 	{
 		switch (reason) {
 			case protocol::HeadLockReasonTrackerLost:
-			case protocol::HeadLockReasonTrackerStale: return "Holding. The head tracker isn't visible.";
+			case protocol::HeadLockReasonTrackerStale: return "Coasting on headset tracking.";
 			case protocol::HeadLockReasonHmdInvalid: return "Waiting for headset tracking.";
-			case protocol::HeadLockReasonOriginPending: return "Checking the headset origin.";
-			case protocol::HeadLockReasonOriginRecovery: return "Returning to headset tracking.";
-			case protocol::HeadLockReasonTrackerQuarantine: return "Waiting for the head tracker to settle.";
+			case protocol::HeadLockReasonOriginPending:
+			case protocol::HeadLockReasonOriginRecovery: return "Checking the headset origin.";
+			case protocol::HeadLockReasonTrackerQuarantine:
+			case protocol::HeadLockReasonVerifyingReturn: return "Checking the tracker mount.";
 			case protocol::HeadLockReasonPairSkew: return "Waiting for matching poses.";
-			case protocol::HeadLockReasonSettling: return "Locking...";
-			default: return "Holding.";
+			default: return "Locking...";
 		}
 	}
 
 	inline HeadLockStatusLine HeadLockStatusFor(const HeadLockReport& report, bool running)
 	{
-		HeadLockStatusLine line;
-		if (!running) return line;
-		const bool relockPending = report.stage == HeadLockStage::Settling && HeadLockRelockCountdown(report.relockWaitSeconds) > 0;
-		switch (relockPending ? HeadLockStage::RelockHold : report.stage) {
+		if (!running) return {};
+		const int wait = HeadLockRelockCountdown(report.relockWaitSeconds);
+		if (wait > 0 && (report.stage == HeadLockStage::Settling || report.stage == HeadLockStage::RelockHold))
+			return {"Using headset tracking. Re-lock in " + std::to_string(wait) + " s."};
+		switch (report.stage) {
 			case HeadLockStage::LearningMount:
-				line.text = report.stageSeconds > kHeadLockSlowLearnSeconds
-				                ? "Still learning. Check the tracker is tight and a base station can see it."
-				                : "Learning how the tracker sits on your headset. Look around.";
-				break;
-			case HeadLockStage::Settling: line.text = "Locking..."; break;
+				return {report.stageSeconds > kHeadLockSlowLearnSeconds ? "Check the mount and tracker visibility."
+				                                                        : "Learning mount. Turn and tilt."};
+			case HeadLockStage::Settling: return {"Checking alignment."};
 			case HeadLockStage::Locked:
-				if (!report.driverStatusValid) {
-					line.text = "Waiting for the driver.";
-				}
-				else if (report.driverState == protocol::HeadLockHolding) {
-					line.text = HeadLockHoldText(report.holdReason);
-				}
-				else if (report.driverState == protocol::HeadLockLocked) {
-					line.text = "Locked";
-					line.tone = HeadLockStatusTone::Ok;
-				}
-				else if (report.driverState == protocol::HeadLockExiting) {
-					line.text = "Switching back to Continuous.";
-				}
-				else if (report.driverState == protocol::HeadLockOff) {
-					line.text = "Head-Lock is off.";
-				}
-				else {
-					line.text = "Locking...";
-				}
-				break;
-			case HeadLockStage::RelockHold: {
-				const int seconds = HeadLockRelockCountdown(report.relockWaitSeconds);
-				line.text = seconds > 0 ? "The mount moved. Using Continuous, locking again in " + std::to_string(seconds) + " s."
-				                        : "The mount moved. Using Continuous, locking again soon.";
-				break;
-			}
-			case HeadLockStage::Handback: line.text = "Switching back to Continuous."; break;
-			default: break;
+				if (!report.driverStatusValid) return {"Waiting for the driver."};
+				if (report.driverState == protocol::HeadLockLocked) return {"Head-Lock active.", HeadLockStatusTone::Ok};
+				if (report.driverState == protocol::HeadLockHolding) return {HeadLockHoldText(report.holdReason)};
+				return {report.driverState == protocol::HeadLockLocking ? "Locking..." : "Using headset tracking."};
+			case HeadLockStage::RelockHold: return {"Using headset tracking."};
+			case HeadLockStage::Handback:
+				return {report.lastFallback == HeadLockFallback::MountSlipped || report.lastFallback == HeadLockFallback::MountReplaced
+				            ? "Mount shifted. Returning to headset tracking."
+							: "Returning to headset tracking."};
+			default: return {};
 		}
-		return line;
 	}
 
 }

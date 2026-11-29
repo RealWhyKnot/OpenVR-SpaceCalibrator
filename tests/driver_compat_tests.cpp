@@ -62,21 +62,42 @@ namespace {
 		}
 	};
 
+	class ExternalDriverContext final : public SharedDriverContext
+	{
+	public:
+		using SharedDriverContext::SharedDriverContext;
+
+		__declspec(noinline) void* GetGenericInterface(const char* version, vr::EVRInitError* error) override
+		{
+			++queries;
+			return SharedDriverContext::GetGenericInterface(version, error);
+		}
+
+		unsigned queries = 0;
+	};
+
 	void TestSharedDriverContextHostCoverage(vr::IServerTrackedDeviceProvider& provider)
 	{
 		PoseHost primary, cached;
 		SharedTargetHost external;
-		DistinctTargetHost late;
-		SharedDriverContext ownContext(&primary, 2), externalContext(&external, 3), cachedContext(&cached, 4), lateContext(&late, 5);
-		for (auto* context : {&externalContext, &cachedContext, &lateContext}) {
-			CHECK(InterfaceTable(context) == InterfaceTable(&ownContext) && context->GetDriverHandle() != ownContext.GetDriverHandle());
-		}
+		DistinctTargetHost cachedExternal, late;
+		std::array<void*, 12> lateTable{};
+		std::copy_n(InterfaceTable(&late), lateTable.size(), lateTable.data());
+		InterlockedExchangePointer(reinterpret_cast<void**>(&late), lateTable.data());
+		SharedDriverContext ownContext(&primary, 2), cachedContext(&cached, 4);
+		ExternalDriverContext externalContext(&external, 3), lateContext(&late, 5);
+		CHECK(InterfaceTable(&externalContext) != InterfaceTable(&ownContext));
+		CHECK(ContextQuery(&externalContext) != ContextQuery(&ownContext));
+		CHECK(InterfaceTable(&cachedContext) == InterfaceTable(&ownContext));
 		auto* cachedHost =
 		    static_cast<vr::IVRServerDriverHost*>(ContextQuery(&cachedContext)(&cachedContext, vr::IVRServerDriverHost_Version, nullptr));
 		CHECK(cachedHost == &cached);
 		CHECK(cachedHost != &primary && InterfaceTable(cachedHost) == InterfaceTable(&primary));
 		CHECK(InterfaceTable(&external) != InterfaceTable(&primary) && InterfaceTable(&external)[1] == InterfaceTable(&primary)[1]);
 		CHECK(InterfaceTable(&late) != InterfaceTable(&external) && InterfaceTable(&late)[1] != InterfaceTable(&primary)[1]);
+		ExternalDriverContext cachedExternalContext(&cachedExternal, 6);
+		CHECK(ContextQuery(&cachedExternalContext)(&cachedExternalContext, vr::IVRServerDriverHost_Version, nullptr) == &cachedExternal);
+		const auto rawLateUpdate = lateTable[1];
 
 		const auto result = provider.Init(&ownContext);
 		CHECK(result == vr::VRInitError_None);
@@ -106,6 +127,9 @@ namespace {
 		const auto cachedUpdate = reinterpret_cast<PoseUpdate>(InterfaceTable(cachedHost)[1]);
 		cachedUpdate(cachedHost, 0, pose, sizeof(pose));
 		checkTransformed(cached);
+		reinterpret_cast<PoseUpdate>(InterfaceTable(&cachedExternal)[1])(&cachedExternal, 0, pose, sizeof(pose));
+		checkTransformed(cachedExternal);
+		CHECK(cachedExternalContext.queries == 1 && lateTable[1] == rawLateUpdate);
 
 		vr::EVRInitError unchangedError = vr::VRInitError_Unknown;
 		auto* externalHost =
@@ -120,12 +144,13 @@ namespace {
 		CHECK(lateHost == &late);
 		CHECK(InterfaceTable(externalHost)[1] == externalCallback);
 		const auto lateCallback = InterfaceTable(lateHost)[1];
-		CHECK(lateCallback != externalCallback);
+		CHECK(lateCallback != rawLateUpdate && lateCallback != externalCallback);
 		reinterpret_cast<PoseUpdate>(InterfaceTable(lateHost)[1])(lateHost, 0, pose, sizeof(pose));
 		checkTransformed(late);
 		CHECK(query(&externalContext, vr::IVRServerDriverHost_Version, &unchangedError) == externalHost);
 		CHECK(InterfaceTable(externalHost)[1] == externalCallback && InterfaceTable(lateHost)[1] == lateCallback);
 		CHECK(late.calls == 1 && primary.poses == 1 && pose.vecWorldFromDriverTranslation[0] == 3.0);
+		CHECK(externalContext.queries == 2 && lateContext.queries == 1);
 		provider.Cleanup();
 		cachedUpdate(cachedHost, 0, pose, sizeof(pose));
 		CHECK(cached.poses == 2 && cached.lastOriginX == 3.0 && ReadPoseCount(ring) == 0);

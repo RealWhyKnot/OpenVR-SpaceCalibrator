@@ -98,7 +98,11 @@ bool CalibrationCalc::AdmitSample(Sample sample, double referenceTime, double tr
 			m_filter.Interrupt(true);
 			m_filterFresh = false;
 		}
-		if (origin) BeginRebaseRecovery();
+		if (origin) {
+			m_samples.clear();
+			BeginRebaseRecovery();
+			AdvancePairTime(sample.timestamp);
+		}
 		if (state != hl::PairState::Accept && !origin) {
 			m_filter.Interrupt();
 			m_filterFresh = false;
@@ -137,14 +141,26 @@ void CalibrationCalc::SetPairPolicy(bool guardMotion, bool originGuard, bool dri
 void CalibrationCalc::AdvancePairTime(double time)
 {
 	if (m_waitForDriverBasis && time >= m_driverBasisDeadline) SetReferenceBasis(m_driverBasis, false, true);
+	if (!m_recoveringRebase || !std::isfinite(time)) return;
+	if (!m_rebaseDeadline) m_rebaseDeadline = time + kRebaseRecoverySeconds;
+	if (time >= m_rebaseDeadline) {
+		m_recoveringRebase = false;
+		m_filterFresh = true;
+		m_filterAge = kFilterConfirmBatches;
+	}
 }
 
 void CalibrationCalc::SetReferenceFrame(const ReferenceFrame& frame)
 {
 	if (frame == m_referenceFrame) return;
-	const bool confirmedRebase = m_referenceFrame.basisGeneration != frame.basisGeneration && frame.basisGeneration != 0;
+	const bool sameDevices = m_referenceFrame.referenceID == frame.referenceID && m_referenceFrame.targetID == frame.targetID;
+	const bool basisChanged = m_referenceFrame.basisGeneration != frame.basisGeneration;
+	const bool continuityChanged = m_referenceFrame.referenceEpoch != frame.referenceEpoch ||
+	                               m_referenceFrame.targetEpoch != frame.targetEpoch ||
+	                               m_referenceFrame.targetRuntimeEpoch != frame.targetRuntimeEpoch;
+	const hl::Pose basis = sameDevices && !basisChanged ? m_pairGuard.Basis() : hl::Pose{};
 	m_referenceFrame = frame;
-	SetReferenceBasis({}, confirmedRebase, true);
+	SetReferenceBasis(basis, sameDevices && (basisChanged || continuityChanged), true);
 }
 
 void CalibrationCalc::ResetReferenceFrame()
@@ -163,6 +179,8 @@ void CalibrationCalc::SetReferenceBasis(const hl::Pose& basis, bool confirmedReb
 	m_pairStatus = hl::PairState::Accept;
 	if (discardSamples) {
 		m_samples.clear();
+		m_previousFit = {};
+		m_lastFitSamples = 0;
 		m_recoveringRebase = false;
 	}
 	InterruptSamples(true);
@@ -175,6 +193,7 @@ void CalibrationCalc::BeginRebaseRecovery()
 	m_filterAge = 0;
 	m_filterHeld = 0;
 	m_recoveringRebase = engine == ContinuousEngine::Filter && m_isValid;
+	m_rebaseDeadline = 0.0;
 }
 
 void CalibrationCalc::Clear()
@@ -182,11 +201,15 @@ void CalibrationCalc::Clear()
 	m_estimatedTransformation.setIdentity();
 	m_isValid = false;
 	m_samples.clear();
+	m_previousFit = {};
+	m_lastFitSamples = 0;
+	m_lastAutomaticApply = -INFINITY;
 	m_axisVariance = 0.0;
 	m_refToTargetPose = Eigen::AffineCompact3d::Identity();
 	m_relativePosCalibrated = false;
 	m_mountTrusted = false;
 	m_lastRejection = SolveRejection::None;
+	m_rejectionDetail.clear();
 	SeedFilter();
 	if (observer) observer->OnClear();
 }
@@ -205,7 +228,7 @@ CalibrationCalc::FilterContinuity CalibrationCalc::GetFilterContinuity() const
 	return {m_pairGuard.Checkpoint(), m_guardMount,         m_driverBasis, m_pairStatus,
 	        m_lastPairTime,           m_filterBatches,      m_filterAge,   m_filterHeld,
 	        m_guardMountSet,          m_waitForDriverBasis, m_filterFresh, m_recoveringRebase,
-	        m_driverBasisDeadline};
+	        m_driverBasisDeadline,    m_rebaseDeadline};
 }
 
 void CalibrationCalc::RestoreFilterContinuity(const FilterContinuity& continuity)
@@ -224,6 +247,7 @@ void CalibrationCalc::RestoreFilterContinuity(const FilterContinuity& continuity
 	if (m_waitForDriverBasis) m_pairGuard.SetBasis(m_driverBasis);
 	m_filterFresh = continuity.fresh;
 	m_recoveringRebase = continuity.recoveringRebase;
+	m_rebaseDeadline = continuity.rebaseDeadline;
 }
 
 void CalibrationCalc::SeedFilter()
@@ -365,14 +389,17 @@ bool CalibrationCalc::ComputeOneshot(const bool ignoreOutliers)
 bool CalibrationCalc::ComputeIncremental(bool& lerp, double threshold, double relPoseMaxError, const bool ignoreOutliers)
 {
 	const bool returned = ComputeIncrementalImpl(lerp, threshold, relPoseMaxError, ignoreOutliers);
-	if (returned) m_lastRejection = SolveRejection::None;
+	if (returned) {
+		m_lastRejection = SolveRejection::None;
+		m_rejectionDetail.clear();
+	}
 	if (observer) observer->OnSolve(*this, SolveCall{true, threshold, relPoseMaxError, ignoreOutliers}, returned, lerp);
 	return returned;
 }
 
 void CalibrationCalc::NoteRejection(SolveRejection reason, double value, double other)
 {
-	if (reason == m_lastRejection) return;
+	const bool changed = reason != m_lastRejection;
 	m_lastRejection = reason;
 
 	char line[200];
@@ -388,9 +415,10 @@ void CalibrationCalc::NoteRejection(SolveRejection reason, double value, double 
 			         "Rejected solve: new result doesn't beat the current one by the recalibration threshold (%.2f mm vs %.2f mm)",
 			         value * 1000.0, other * 1000.0);
 			break;
-		default: return;
+		default: m_rejectionDetail.clear(); return;
 	}
-	Metrics::WriteLogAnnotation(line);
+	m_rejectionDetail = line;
+	if (changed) Metrics::WriteLogAnnotation(line);
 }
 
 namespace {
@@ -613,6 +641,96 @@ bool CalibrationCalc::CalibrateByRelPose(Eigen::AffineCompact3d& out) const
 	return true;
 }
 
+RigidCalibrationFit FitRigidCalibration(const std::deque<Sample>& samples)
+{
+	RigidCalibrationFit fit;
+	std::vector<jointcal::Sample> training, validation;
+	training.reserve(samples.size());
+	validation.reserve(samples.size() / 4);
+	for (const Sample& s : samples) {
+		if (!s.valid || !s.ref.rot.allFinite() || !s.ref.trans.allFinite() || !s.target.rot.allFinite() || !s.target.trans.allFinite())
+			continue;
+		auto& partition = (training.size() + validation.size()) % 4 == 3 ? validation : training;
+		partition.push_back({s.ref.rot, s.ref.trans, s.target.rot, s.target.trans, s.timestamp});
+	}
+	if (training.size() < 12 || validation.size() < 4) return fit;
+
+	Eigen::Matrix3d diversity = Eigen::Matrix3d::Zero();
+	const auto& anchor = training.front().R;
+	for (const auto& pair : training) {
+		const Eigen::AngleAxisd rotation(anchor.transpose() * pair.R);
+		const Eigen::Vector3d turn = rotation.axis() * rotation.angle();
+		diversity.noalias() += turn * turn.transpose();
+	}
+	const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> axes(diversity / double(training.size()), Eigen::EigenvaluesOnly);
+	if (axes.info() != Eigen::Success || axes.eigenvalues()(1) < 0.0025) return fit;
+
+	const auto solved = jointcal::JointSolve(training);
+	if (!solved.ok || !jointcal::WellDetermined(training.cbegin(), training.cend(), 1, solved)) return fit;
+	fit.calibration.linear() = solved.state.Rc;
+	fit.calibration.translation() = solved.state.tc;
+	fit.mount.linear() = solved.state.Rx;
+	fit.mount.translation() = solved.state.x;
+	if (!fit.calibration.matrix().allFinite() || !fit.mount.matrix().allFinite()) return fit;
+
+	std::vector<double> errors;
+	errors.reserve(validation.size());
+	for (const auto& pair : validation) {
+		const Eigen::Matrix3d turn = (pair.R * fit.mount.linear()).transpose() * fit.calibration.linear() * pair.Q;
+		const Eigen::Vector3d offset = fit.calibration * pair.q - (pair.p + pair.R * fit.mount.translation());
+		errors.push_back(std::max(offset.norm() / 0.012, Eigen::AngleAxisd(turn).angle() / (2.0 * jointcal::kDeg)));
+	}
+	auto limit = errors.begin() + (errors.size() - 1) * 9 / 10;
+	std::nth_element(errors.begin(), limit, errors.end());
+	fit.score = *limit;
+	return fit;
+}
+
+bool CalibrationCalc::ComputeAutomaticOneshot()
+{
+	if (m_samples.size() < 40 || m_samples.size() < m_lastFitSamples + 12) return false;
+	m_lastFitSamples = m_samples.size();
+	const RigidCalibrationFit fit = FitRigidCalibration(m_samples);
+	const Eigen::Vector3d point = m_samples.back().target.trans;
+	const bool converged =
+	    fit.score <= 1.0 && m_previousFit.score <= 1.0 && (fit.calibration * point - m_previousFit.calibration * point).norm() <= 0.008 &&
+	    Eigen::AngleAxisd(fit.calibration.linear() * m_previousFit.calibration.linear().transpose()).angle() <= 0.7 * jointcal::kDeg &&
+	    (fit.mount.translation() - m_previousFit.mount.translation()).norm() <= 0.008 &&
+	    Eigen::AngleAxisd(fit.mount.linear() * m_previousFit.mount.linear().transpose()).angle() <= 0.7 * jointcal::kDeg;
+	m_previousFit = fit;
+	if (converged) {
+		m_estimatedTransformation = fit.calibration;
+		m_refToTargetPose = fit.mount;
+		m_relativePosCalibrated = true;
+		m_isValid = true;
+	}
+	if (observer) observer->OnSolve(*this, SolveCall{false, 0.0, 0.0, true, true}, converged, false);
+	return converged;
+}
+
+bool CalibrationCalc::ApplyAutomaticFilter()
+{
+	if (m_samples.size() < 30 || !FilterActive() || !m_filterFresh || !m_filter.LastBatchOk()) return false;
+	const auto& estimate = m_filter.Get();
+	const auto& sample = m_samples.back();
+	const int event = m_filter.LastEvent().kind;
+	const bool mountUpdated =
+	    !m_relativePosCalibrated || event == jointcal::FilterEvent::MountConfirm || event == jointcal::FilterEvent::MountReplace;
+	if (m_isValid && !m_recoveringRebase && !mountUpdated) {
+		const Eigen::Vector3d& point = sample.target.trans;
+		const double delta = (estimate.Rc * point + estimate.tc - m_estimatedTransformation * point).norm();
+		const double turn = Eigen::AngleAxisd(estimate.Rc * m_estimatedTransformation.linear().transpose()).angle();
+		const bool meaningful = delta >= 0.00075 || turn >= 0.08 * jointcal::kDeg;
+		const bool drifted = delta >= 0.008 || turn >= 0.75 * jointcal::kDeg;
+		if (!meaningful || sample.timestamp - m_lastAutomaticApply < (drifted ? 0.20 : 0.80)) return false;
+	}
+	bool blend = false;
+	const bool applied = ApplyFilter(blend) == FilterOutcome::Applied;
+	if (applied) m_lastAutomaticApply = sample.timestamp;
+	if (observer) observer->OnSolve(*this, SolveCall{true, 1.5, 0.005, true, true}, applied, blend);
+	return applied;
+}
+
 bool CalibrationCalc::TryJointOneshot()
 {
 	if (!solveTilt || m_samples.size() < 8) return false;
@@ -661,7 +779,8 @@ bool CalibrationCalc::ComputeOneshotImpl(const bool ignoreOutliers)
 
 	auto calibration = ComputeCalibration(ignoreOutliers);
 
-	bool valid = ValidateCalibration(calibration);
+	double error = INFINITY;
+	const bool valid = ValidateCalibration(calibration, &error);
 
 	if (valid) {
 		m_estimatedTransformation = calibration;
@@ -669,6 +788,7 @@ bool CalibrationCalc::ComputeOneshotImpl(const bool ignoreOutliers)
 		return true;
 	}
 	else {
+		NoteRejection(SolveRejection::FailedValidation, error, 0.0);
 		CalCtx.Log("Not updating: Low-quality calibration result\n");
 		return false;
 	}
@@ -690,6 +810,7 @@ bool CalibrationCalc::ComputeIncrementalImpl(bool& lerp, double threshold, doubl
 {
 	Metrics::RecordTimestamp();
 	if (m_samples.size() < 3) return false;
+	AdvancePairTime(m_samples.back().timestamp);
 
 	if (engine == ContinuousEngine::Filter) {
 		const FilterOutcome outcome = ApplyFilter(lerp);

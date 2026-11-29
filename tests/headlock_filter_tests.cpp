@@ -1404,6 +1404,30 @@ namespace {
 		CHECK(filter.Rebases() == 0 && !filter.Pending() && !filter.Bridging());
 	}
 
+	void TestLiveMotionWithoutTracker(bool pending)
+	{
+		Filter filter;
+		const Pose eye{{}, {0.0, 1.5, 0.0}};
+		for (int i = 0; i < 35; ++i) {
+			const double time = 1.0 + i * 0.01;
+			filter.Step({time, eye, time, eye, true});
+		}
+		Pose recentered = eye;
+		recentered.p.x += 0.18;
+		const auto held = filter.Step({1.35, recentered, 1.35, eye, pending});
+		CHECK(held.hold == (pending ? Hold::OriginPending : Hold::OriginRecovery));
+		Pose raw = recentered;
+		Pose expected = held.out;
+		for (int i = 1; i <= 8; ++i) {
+			const Pose next = Product(raw, {d::Exp({0.0, 0.02, 0.0}), {0.003, 0.001, 0.0}});
+			expected = Product(expected, Product(Inverse(raw), next));
+			const Pose out = filter.Step({1.35 + i * 0.01, next}).out;
+			CHECK(Distance(out, expected) < 0.003);
+			CHECK(Turn(out, expected) < 0.004);
+			raw = next;
+		}
+	}
+
 	void TestExitWithUnspentRelease(bool loseTracking)
 	{
 		Filter filter;
@@ -1439,8 +1463,43 @@ namespace {
 	}
 }
 
+static bool VerifyReturningMount()
+{
+	namespace hl = spacecal::headlock;
+	using Result = hl::MountVerification::Result;
+	hl::MountVerification verification;
+	verification.Begin(0.0, false);
+	Result shortGap = Result::Checking;
+	for (int i = 0; i <= 30; ++i)
+		shortGap = verification.Observe(i * 0.01, {}, {}, true);
+
+	verification.Begin(0.0, true);
+	Result still = Result::Checking;
+	for (int i = 0; i <= 130; ++i)
+		still = verification.Observe(i * 0.01, {}, {}, true);
+
+	verification.Begin(0.0, true);
+	Result drift = Result::Checking;
+	Result slip = Result::Checking;
+	hl::MountVerification shifted;
+	shifted.Begin(0.0, true);
+	const hl::Pose world{{}, {0.14, 0.01, -0.02}};
+	const hl::Pose mount{{}, {0.1, 0.0, 0.0}};
+	for (int i = 0; i < 70; ++i) {
+		const hl::Pose head{hl::detail::Exp({0.0, 0.03 * i, 0.015 * i}), {}};
+		if (drift == Result::Checking) drift = verification.Observe(i * 0.01, head, hl::Product(world, head), false);
+		if (slip == Result::Checking) slip = shifted.Observe(i * 0.01, head, hl::Product(head, mount), false);
+	}
+	return shortGap == Result::Verified && still == Result::Expired && drift == Result::Verified && slip == Result::Suspect;
+}
+
 int main()
 {
+	if (!VerifyReturningMount()) {
+		std::printf("FAIL warm tracker return evidence\n");
+		return 1;
+	}
+
 	TestImpliedHmd();
 	TestRestJitter();
 	TestConvergesAndRate();
@@ -1472,6 +1531,8 @@ int main()
 	TestWakeNeedsFreshUninterruptedTrackerPairs();
 	TestTrackerReturnAfterExpiredHintKeepsBasis(308);
 	TestTrackerReturnAfterExpiredHintKeepsBasis(800);
+	TestLiveMotionWithoutTracker(false);
+	TestLiveMotionWithoutTracker(true);
 	TestExitWithUnspentRelease(false);
 	TestExitWithUnspentRelease(true);
 	TestExitRamp();

@@ -60,7 +60,9 @@ namespace spacecal {
 		UserStopped,
 		ModeChanged,
 		MountReplaced,
-		MountSlipped
+		MountSlipped,
+		OutputLimit,
+		MountUnverified
 	};
 
 	inline const char* HeadLockFallbackName(HeadLockFallback why)
@@ -70,6 +72,8 @@ namespace spacecal {
 			case HeadLockFallback::ModeChanged: return "mode changed";
 			case HeadLockFallback::MountReplaced: return "mount estimate replaced";
 			case HeadLockFallback::MountSlipped: return "mount slipped";
+			case HeadLockFallback::MountUnverified: return "mount could not be verified";
+			case HeadLockFallback::OutputLimit: return "headset correction reached its safety limit";
 			default: return "none";
 		}
 	}
@@ -105,7 +109,10 @@ namespace spacecal {
 			case protocol::HeadLockReasonOriginPending: return "origin change pending";
 			case protocol::HeadLockReasonTrackerQuarantine: return "tracker quarantined";
 			case protocol::HeadLockReasonOriginRecovery: return "origin recovery";
+			case protocol::HeadLockReasonVerifyingReturn: return "verifying mount on return";
+			case protocol::HeadLockReasonMountUnverified: return "mount unverified";
 			case protocol::HeadLockReasonPairSkew: return "pose timestamps skewed";
+			case protocol::HeadLockReasonOutputLimit: return "headset correction reached its safety limit";
 			default: return "none";
 		}
 	}
@@ -147,6 +154,7 @@ namespace spacecal {
 		double sigmaRotDeg = INFINITY;
 		double sigmaPosMm = INFINITY;
 		bool havePair = false;
+		bool suspectPair = false;
 		Eigen::AffineCompact3d hmd = Eigen::AffineCompact3d::Identity();
 		Eigen::AffineCompact3d tracker = Eigen::AffineCompact3d::Identity();
 	};
@@ -270,7 +278,7 @@ namespace spacecal {
 		{
 			shadowValid_ = o.filterActive && o.batchOk && o.calibration.matrix().allFinite();
 			if (shadowValid_) shadow_ = o.calibration;
-			if (phase_ == HeadLockPhase::Locked && o.havePair) UpdateImplied(o);
+			if (phase_ == HeadLockPhase::Locked && o.havePair && !o.suspectPair) UpdateImplied(o);
 			if (phase_ == HeadLockPhase::Handback) {
 				const double elapsed = o.time - handbackStart_;
 				const bool fresh = o.time - statusTime_ <= kStatusStaleSeconds;
@@ -301,6 +309,13 @@ namespace spacecal {
 	public:
 		void NoteDriverStatus(const protocol::HeadLockStatus& status, double now)
 		{
+			if (phase_ == HeadLockPhase::Locked &&
+			    (status.reason == protocol::HeadLockReasonOutputLimit || status.reason == protocol::HeadLockReasonMountUnverified)) {
+				const bool unverified = status.reason == protocol::HeadLockReasonMountUnverified;
+				BeginHandback(unverified ? HeadLockFallback::MountUnverified : HeadLockFallback::OutputLimit, now);
+				if (!unverified) CaptureHandback();
+				pendingUnlock_ = true;
+			}
 			if (status.state != protocol::HeadLockExiting || status_.state != status.state || status_.exitSample != status.exitSample)
 				statusTime_ = now;
 			status_ = status;
@@ -315,6 +330,14 @@ namespace spacecal {
 		}
 
 		void ClearDriverStatus() { haveStatus_ = false; }
+
+		void RequestRelock(double now)
+		{
+			exitCount_ = 0;
+			if (phase_ != HeadLockPhase::Locked) return;
+			BeginHandback(HeadLockFallback::UserStopped, now);
+			pendingUnlock_ = true;
+		}
 
 		void DriverDisconnected(double now)
 		{
@@ -392,8 +415,8 @@ namespace spacecal {
 			for (int i = 0; i < exitCount_; ++i) {
 				if (now - exits_[i] <= kRelockWindowSeconds) ++recent;
 			}
-			if (recent <= 1) return kRelockBaseSeconds;
-			return std::min(kRelockBaseSeconds * std::pow(2.0, recent - 1), kRelockMaxSeconds);
+			if (recent <= 1) return 0.0;
+			return std::min(kRelockBaseSeconds * std::pow(2.0, recent - 2), kRelockMaxSeconds);
 		}
 
 	private:
@@ -421,7 +444,8 @@ namespace spacecal {
 
 		Action ObserveEngaging(const HeadLockObservation& o)
 		{
-			const bool usable = o.filterActive && o.batchOk && o.calibration.matrix().allFinite() && o.mount.matrix().allFinite();
+			const bool usable = o.filterActive && o.batchOk && o.mountVerified && !o.suspectPair && o.calibration.matrix().allFinite() &&
+			                    o.mount.matrix().allFinite();
 			const bool restart = o.restarted;
 			bool quiet = usable && !restart && havePrev_;
 			if (usable && havePrev_) {
@@ -481,7 +505,8 @@ namespace spacecal {
 			ClearDriverStatus();
 			status_ = {};
 			statusTime_ = -INFINITY;
-			if (why == HeadLockFallback::MountReplaced || why == HeadLockFallback::MountSlipped) {
+			if (why == HeadLockFallback::MountReplaced || why == HeadLockFallback::MountSlipped || why == HeadLockFallback::OutputLimit ||
+			    why == HeadLockFallback::MountUnverified) {
 				if (exitCount_ == kMaxExits) {
 					std::copy(exits_ + 1, exits_ + kMaxExits, exits_);
 					--exitCount_;

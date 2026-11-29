@@ -41,6 +41,26 @@ endif()
 file(GLOB_RECURSE SOURCES_API ${CMAKE_SOURCE_DIR}/src/overlay "*.c" "*.h" "*.hpp" "*.cpp")
 file(GLOB_RECURSE SOURCES_HEADERS ${CMAKE_SOURCE_DIR}/src/common "*.h" "*.hpp")
 
+set(CALIBRATION_REPLAY_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/CalibrationCalc.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/CalibrationValidity.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/CalibrationMetrics.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/CalibrationRecording.cpp)
+list(REMOVE_ITEM SOURCES_API ${CALIBRATION_REPLAY_SOURCES})
+add_library(calibration_replay_support STATIC ${CALIBRATION_REPLAY_SOURCES})
+target_include_directories(calibration_replay_support PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/src/common
+    ${CMAKE_SOURCE_DIR}/lib
+    ${CMAKE_SOURCE_DIR}/lib/openvr/headers
+    PRIVATE ${CMAKE_BINARY_DIR}/generated)
+target_compile_definitions(calibration_replay_support PUBLIC NOMINMAX PRIVATE UNICODE _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(calibration_replay_support PUBLIC shell32 ole32 PRIVATE spacecal_warnings)
+if(MSVC)
+    target_compile_options(calibration_replay_support PRIVATE /bigobj)
+endif()
+set_target_properties(calibration_replay_support PROPERTIES FOLDER "build")
+
 foreach(SOURCE IN ITEMS ${SOURCES_API})
     get_filename_component(SOURCE_PATH "${SOURCE}" PATH)
     string(REPLACE "${CMAKE_CURRENT_SOURCE_DIR}" "" GROUP_PATH "${SOURCE_PATH}")
@@ -75,14 +95,15 @@ target_include_directories(SpaceCalibratorOverlay
 
 target_link_libraries(SpaceCalibratorOverlay
     PRIVATE spacecal_warnings
+    PRIVATE calibration_replay_support
     PRIVATE opengl32.lib
     PRIVATE dwmapi.lib
     PRIVATE winhttp.lib
+    PRIVATE crypt32.lib
     PRIVATE windowsapp.lib
     PRIVATE glfw
     PRIVATE gl3w
     PRIVATE imgui
-    PRIVATE implot
     PRIVATE ${CMAKE_SOURCE_DIR}/lib/openvr/lib/win64/openvr_api.lib)
 
 target_compile_definitions(SpaceCalibratorOverlay

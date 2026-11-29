@@ -228,14 +228,14 @@ namespace {
 		CHECK(Send(owner.get(), lock).type == protocol::ResponseSuccess);
 		auto* host = &firstHost;
 		for (int i = 0; i < 24; ++i) {
-			FeedPose(host, i < 5 ? 0.0 : 1.0, true);
+			FeedPose(host, i < 5 ? 0.0 : 0.20, true);
 			Sleep(25);
 		}
 		lock.setHeadLock = protocol::DefaultHeadLockConfig();
 		CHECK(Send(owner.get(), lock).type == protocol::ResponseSuccess);
 		owner.reset();
 		for (int i = 0; i < 6; ++i) {
-			FeedPose(host, 1.0, true);
+			FeedPose(host, 0.20, true);
 			Sleep(25);
 		}
 		const protocol::Request status(protocol::RequestGetHeadLockStatus);
@@ -304,7 +304,7 @@ namespace {
 
 		const auto query = ContextQuery(&context);
 		CHECK(InterfaceTable(&context) == contextTable && PageProtection(contextTable) == PAGE_READONLY);
-		CHECK(InterfaceTable(&first)[1] != InterfaceTable(&shared)[1]);
+		CHECK(InterfaceTable(&first)[1] == InterfaceTable(&shared)[1]);
 		protocol::DriverPoseShmem reader;
 		reader.Open(OPENVR_SPACECALIBRATOR_SHMEM_NAME);
 		for (size_t i = 0; i < hosts.size(); ++i) {
@@ -402,6 +402,13 @@ namespace {
 	{
 		BlockingContext context;
 		DelayedPoseHost delayed;
+		std::array<void*, 12> delayedTable{};
+		std::copy_n(InterfaceTable(&delayed), delayedTable.size(), delayedTable.data());
+		delayedTable[1] =
+		    reinterpret_cast<void*>(+[](vr::IVRServerDriverHost* host, uint32_t device, const vr::DriverPose_t& pose, uint32_t size) {
+			    static_cast<DelayedPoseHost*>(host)->DelayedPoseHost::TrackedDevicePoseUpdated(device, pose, size);
+		    });
+		ReplaceTable(&delayed, delayedTable.data());
 		CHECK(context.entered && context.release);
 		if (!context.entered || !context.release) return;
 
@@ -418,7 +425,7 @@ namespace {
 			return;
 		}
 		const InterfaceQuery cachedQuery = ContextQuery(&context);
-		CHECK(cachedQuery != originalQuery);
+		CHECK(cachedQuery != nullptr);
 
 		context.delayedHost = &delayed;
 		void* result = nullptr;

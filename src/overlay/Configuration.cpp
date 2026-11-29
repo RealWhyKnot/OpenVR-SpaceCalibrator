@@ -439,6 +439,8 @@ static void ParseProfile(CalibrationContext& ctx, std::istream& stream)
 	ctx.calibrationMode = ModeOr(obj["calibration_mode"]);
 	ctx.filterMount = Eigen::AffineCompact3d::Identity();
 	ctx.filterMountTrusted = false;
+	ctx.mountHeadset = {};
+	ctx.mountTracker = {};
 
 	if (!hasCalibration) {
 		ctx.validProfile = false;
@@ -458,6 +460,12 @@ static void ParseProfile(CalibrationContext& ctx, std::istream& stream)
 	ctx.relativePosCalibrated = calibration.relativePosCalibrated;
 	ctx.refToTargetPose = calibration.refToTargetPose;
 	ctx.filterMountTrusted = ReadMountPose(obj["filter_mount"], ctx.filterMount);
+	LoadStandby(ctx.mountHeadset, obj["mount_headset"]);
+	LoadStandby(ctx.mountTracker, obj["mount_tracker"]);
+	if (ctx.filterMountTrusted && obj["mount_headset"].is<picojson::null>() && obj["mount_tracker"].is<picojson::null>()) {
+		ctx.mountHeadset = ctx.referenceStandby;
+		ctx.mountTracker = ctx.targetStandby;
+	}
 
 	ctx.validProfile = true;
 }
@@ -500,8 +508,11 @@ static void WriteProfile(CalibrationContext& ctx, std::ostream& out)
 	profile["smoothing"].set<picojson::object>(SaveSmoothingParams(ctx));
 
 	if (CalibrationIsWritable(ctx)) {
-		profile["reference_tracking_system"].set<std::string>(ctx.referenceTrackingSystem);
-		profile["target_tracking_system"].set<std::string>(ctx.targetTrackingSystem);
+		const bool pending = ctx.hasSelectionBeforeCommit;
+		profile["reference_tracking_system"].set<std::string>(pending ? ctx.selectionBeforeCommit.referenceTrackingSystem
+		                                                              : ctx.referenceTrackingSystem);
+		profile["target_tracking_system"].set<std::string>(pending ? ctx.selectionBeforeCommit.targetTrackingSystem
+		                                                           : ctx.targetTrackingSystem);
 		profile["roll"].set<double>(ctx.calibratedRotation(0));
 		profile["yaw"].set<double>(ctx.calibratedRotation(1));
 		profile["pitch"].set<double>(ctx.calibratedRotation(2));
@@ -509,8 +520,8 @@ static void WriteProfile(CalibrationContext& ctx, std::ostream& out)
 		profile["y"].set<double>(ctx.calibratedTranslation(1));
 		profile["z"].set<double>(ctx.calibratedTranslation(2));
 		profile["scale"].set<double>(ctx.calibratedScale);
-		WriteStandby(ctx.referenceStandby, profile["reference_device"]);
-		WriteStandby(ctx.targetStandby, profile["target_device"]);
+		WriteStandby(pending ? ctx.selectionBeforeCommit.referenceStandby : ctx.referenceStandby, profile["reference_device"]);
+		WriteStandby(pending ? ctx.selectionBeforeCommit.targetStandby : ctx.targetStandby, profile["target_device"]);
 		bool isInContinuousCalibrationMode = ctx.state == CalibrationState::Continuous || ctx.state == CalibrationState::ContinuousStandby;
 		profile["autostart_continuous_calibration"].set<bool>(isInContinuousCalibrationMode);
 
@@ -527,6 +538,10 @@ static void WriteProfile(CalibrationContext& ctx, std::ostream& out)
 		profile["relative_transform"].set<picojson::object>(refToTarget);
 		if (ctx.filterMountTrusted && ctx.filterMount.matrix().allFinite()) {
 			profile["filter_mount"].set<picojson::object>(WriteMountPose(ctx.filterMount));
+		}
+		if (!ctx.mountHeadset.serial.empty() && !ctx.mountTracker.serial.empty()) {
+			WriteStandby(ctx.mountHeadset, profile["mount_headset"]);
+			WriteStandby(ctx.mountTracker, profile["mount_tracker"]);
 		}
 	}
 

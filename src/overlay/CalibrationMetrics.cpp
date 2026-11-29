@@ -4,6 +4,7 @@
 #include "Version.h"
 #include <shlobj_core.h>
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <cwchar>
 #include <fstream>
@@ -192,12 +193,12 @@ namespace Metrics {
 		}
 	}
 
-	bool OpenLogStream(const wchar_t* prefix, std::ofstream& out)
+	static std::wstring LogFolder()
 	{
 		PWSTR RootPath = nullptr;
 		if (S_OK != SHGetKnownFolderPath(FOLDERID_LocalAppDataLow, 0, nullptr, &RootPath)) {
 			CoTaskMemFree(RootPath);
-			return false;
+			return {};
 		}
 
 		std::wstring path(RootPath);
@@ -205,14 +206,71 @@ namespace Metrics {
 
 		path += LR"(\SpaceCalibrator)";
 		if (CreateDirectoryW(path.c_str(), 0) == 0 && GetLastError() != ERROR_ALREADY_EXISTS) {
-			return false;
+			return {};
 		}
 
 		path += LR"(\Logs)";
 		if (CreateDirectoryW(path.c_str(), 0) == 0 && GetLastError() != ERROR_ALREADY_EXISTS) {
-			return false;
+			return {};
 		}
 
+		return path;
+	}
+
+	bool AppendDiagnosticEvent(const std::wstring& folder, const char* utc, std::string_view message)
+	{
+		constexpr uint64_t maxBytes = 64 * 1024;
+		const auto path = folder + L"\\spacecal_events.log";
+		const auto old = folder + L"\\spacecal_events.old.log";
+		std::string line(utc);
+		line += ' ';
+		for (const char c : message.substr(0, 480))
+			line += c == '\r' || c == '\n' ? ' ' : c;
+		line += '\n';
+
+		WIN32_FILE_ATTRIBUTE_DATA info{};
+		if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info)) {
+			const uint64_t size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+			if (size + line.size() > maxBytes && !MoveFileExW(path.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING)) return false;
+		}
+		std::ofstream out(path, std::ios::binary | std::ios::app);
+		out.write(line.data(), static_cast<std::streamsize>(line.size()));
+		out.close();
+		return out.good();
+	}
+
+	bool WriteDiagnosticEvent(DiagnosticKind kind, std::string_view message)
+	{
+		struct Channel
+		{
+			std::string last;
+			ULONGLONG nextWrite = 0;
+		};
+		static std::array<Channel, static_cast<size_t>(DiagnosticKind::Count)> channels;
+		auto& channel = channels[static_cast<size_t>(kind)];
+		if (message.empty()) {
+			channel.last.clear();
+			return false;
+		}
+		const ULONGLONG now = GetTickCount64();
+		if (kind != DiagnosticKind::Lifecycle && (message == channel.last || now < channel.nextWrite)) return false;
+		channel.nextWrite = now + 1000;
+		static const std::wstring folder = LogFolder();
+		if (folder.empty()) return false;
+		SYSTEMTIME utc{};
+		GetSystemTime(&utc);
+		char time[32];
+		snprintf(time, sizeof time, "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ", utc.wYear, utc.wMonth, utc.wDay, utc.wHour, utc.wMinute,
+		         utc.wSecond, utc.wMilliseconds);
+		if (!AppendDiagnosticEvent(folder, time, message)) return false;
+		channel.last.assign(message);
+		return true;
+	}
+
+	bool OpenLogStream(const wchar_t* prefix, std::ofstream& out)
+	{
+		std::wstring path = LogFolder();
+		if (path.empty()) return false;
 		const uint64_t segment = std::wcscmp(prefix, L"spacecal_replay") == 0 ? kReplaySegmentBytes : kCsvSegmentBytes;
 		PruneLogs(path, prefix, kLogKeepSeconds, kLogKeepBytes - segment);
 

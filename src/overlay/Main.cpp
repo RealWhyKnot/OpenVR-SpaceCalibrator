@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "AppWindow.h"
+#include "BuildId.h"
 #include "Calibration.h"
 #include "CommandLine.h"
 #include "Configuration.h"
@@ -13,6 +14,7 @@
 
 #include <GLFW/glfw3.h>
 #include <openvr.h>
+#include "CalibrationMetrics.h"
 #include <direct.h>
 
 #include <cstdio>
@@ -40,6 +42,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 {
 	if (_getcwd(cwd, MAX_PATH) == nullptr) {}
 	HandleCommandLine(lpCmdLine);
+	Metrics::WriteDiagnosticEvent(Metrics::DiagnosticKind::Lifecycle, "Overlay started, build " SPACECAL_BUILD_ID);
 
 #ifdef DEBUG_LOGS
 	CreateConsole();
@@ -57,13 +60,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 		return 0;
 	}
 
-	bool isRunningViaSteam = false;
 	char steamAppId[256] = {};
 	DWORD result = GetEnvironmentVariableA("SteamAppId", steamAppId, sizeof(steamAppId));
 	if (result > 0 && steamAppId != nullptr) {
 		if (strcmp(SPACE_CALIBRATOR_STEAM_APP_ID, steamAppId) == 0 || strcmp(STEAMVR_STEAM_APP_ID, steamAppId) == 0) {
 			hSteamMutex = CreateMutexA(NULL, FALSE, STEAM_MUTEX_KEY);
-			isRunningViaSteam = true;
 			if (hSteamMutex == nullptr) {
 				hSteamMutex = INVALID_HANDLE_VALUE;
 			}
@@ -78,9 +79,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 	}
 
 	try {
-		if (isRunningViaSteam) {
-			CheckGithubVersionInstalledOnSteam();
-		}
+		CheckLegacyCleanup();
 		DriverConflictCtx.Refresh(spacecal::HandshakeOutcome::Unavailable, {});
 		CreateGLFWWindow(IsVRServerRunning());
 		LoadProfile(CalCtx);

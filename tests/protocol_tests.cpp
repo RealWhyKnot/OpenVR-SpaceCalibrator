@@ -37,9 +37,10 @@ namespace {
 	static_assert(protocol::Version != 11 || offsetof(protocol::StickRampConfig, lockedPct) == 5, "StickRampConfig.lockedPct moved");
 	static_assert(protocol::Version != 11 || sizeof(protocol::SmoothingStats) == 32, "SmoothingStats changed size");
 	static_assert(protocol::Version != 11 || sizeof(protocol::DriverPoseShmem::AugmentedPose) == 296, "AugmentedPose changed size");
-	static_assert(protocol::Version != 14 || sizeof(protocol::DriverPoseShmem::AugmentedPose) == 304, "AugmentedPose changed size");
-	static_assert(protocol::Version != 14 || offsetof(protocol::DriverPoseShmem::AugmentedPose, admission) == 20,
-	              "AugmentedPose.admission moved");
+	static_assert(protocol::Version == 15 && sizeof(protocol::DriverPoseShmem::AugmentedPose) == 304, "AugmentedPose changed size");
+	static_assert(offsetof(protocol::DriverPoseShmem::AugmentedPose, admission) == 20, "AugmentedPose.admission moved");
+	static_assert(offsetof(protocol::DriverPoseShmem::AugmentedPose, continuityEpoch) == 16);
+	static_assert(offsetof(protocol::DriverPoseShmem::AugmentedPose, pose) == 24);
 	static_assert(protocol::Version != 11 || offsetof(protocol::Request, setDeviceTransform) == 8, "Request payload moved");
 	static_assert(protocol::Version != 11 || offsetof(protocol::Response, protocol.version) == 8, "handshake version moved");
 	static_assert(protocol::Version != 11 || offsetof(protocol::Response, protocol.buildMagic) == 12, "handshake build magic moved");

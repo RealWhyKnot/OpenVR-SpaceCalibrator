@@ -120,13 +120,13 @@ namespace spacecal::skeletal_hook {
 					entries.push_back(item.second);
 				}
 			}
-			LOG("[skeletal] motion handle=%llu range=%d max_pos_delta=%.4fm bone=%d min_quat_dot=%.4f bone=%d",
-			    (unsigned long long)entry.handle, (int)motionRange, result.maxPosDelta, result.maxPosDeltaBone, result.minQuatDot,
-			    result.minQuatDotBone);
-			LOG("[skeletal] handle_map(%zu entries)", entries.size());
+			LogDiagnosticLine("[skeletal] motion handle=%llu range=%d max_pos_delta=%.4fm bone=%d min_quat_dot=%.4f bone=%d",
+			                  (unsigned long long)entry.handle, (int)motionRange, result.maxPosDelta, result.maxPosDeltaBone,
+			                  result.minQuatDot, result.minQuatDotBone);
+			LogDiagnosticLine("[skeletal] handle_map(%zu entries)", entries.size());
 			for (const auto& item : entries) {
-				LOG("[skeletal] handle=%llu hand=%s container=%llu", (unsigned long long)item->handle, HandName(item->handedness),
-				    (unsigned long long)item->container);
+				LogDiagnosticLine("[skeletal] handle=%llu hand=%s container=%llu", (unsigned long long)item->handle,
+				                  HandName(item->handedness), (unsigned long long)item->container);
 			}
 		}
 

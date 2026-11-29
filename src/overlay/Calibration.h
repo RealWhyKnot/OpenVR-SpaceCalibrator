@@ -6,6 +6,7 @@
 #include <openvr.h>
 #include <vector>
 #include <deque>
+#include <iostream>
 
 #include "HandshakeOutcome.h"
 #include "HeadLockController.h"
@@ -28,6 +29,11 @@ struct StandbyDevice
 {
 	std::string trackingSystem;
 	std::string model, serial;
+
+	bool MatchesIdentity(const StandbyDevice& other) const
+	{
+		return !serial.empty() && serial == other.serial && trackingSystem == other.trackingSystem;
+	}
 };
 
 struct DeviceSelection
@@ -40,8 +46,7 @@ struct DeviceSelection
 	StandbyDevice targetStandby;
 };
 
-inline constexpr const char* kFailureSamplesMismatch =
-    "The samples didn't line up. Hold the devices tighter together, or pick Slow speed, then try again.";
+inline constexpr const char* kFailureSamplesMismatch = "The samples didn't line up. Hold the devices together, then turn and tilt.";
 inline constexpr const char* kFailureTargetNotTracking =
     "Target device is not tracking. Check that both devices are on and tracking, then try again.";
 inline constexpr const char* kFailureReferenceNotTracking =
@@ -100,6 +105,9 @@ struct CalibrationContext
 	bool relativePosCalibrated = false;
 	Eigen::AffineCompact3d filterMount = Eigen::AffineCompact3d::Identity();
 	bool filterMountTrusted = false;
+	StandbyDevice mountHeadset, mountTracker;
+	double attemptStarted = 0.0;
+	bool calibrationSaved = false;
 
 	enum Speed
 	{
@@ -188,6 +196,8 @@ struct CalibrationContext
 		relativePosCalibrated = true;
 		filterMount = Eigen::AffineCompact3d::Identity();
 		filterMountTrusted = false;
+		mountHeadset = {};
+		mountTracker = {};
 	}
 
 	bool MountSeed(bool filterEngine, Eigen::AffineCompact3d& pose, bool& trusted) const
@@ -227,6 +237,7 @@ struct CalibrationContext
 	};
 
 	std::deque<Message> messages;
+	std::string activeBlocker;
 	std::string failureReason;
 
 	DeviceSelection selectionBeforeCommit;
@@ -313,6 +324,7 @@ inline void CancelCalibration()
 		return;
 	}
 	CalCtx.state = CalibrationState::None;
+	CalCtx.RestoreSelectionBeforeCommit();
 	CalCtx.failureReason.clear();
 	CalCtx.Log("Calibration cancelled\n");
 }
@@ -348,6 +360,8 @@ spacecal::CalibrationMode GetCalibrationMode();
 bool ReferenceOriginRecovering();
 void StartHeadLock();
 void StopHeadLock();
+void RelockHeadset(bool relearn);
+bool ReadDetectionPair(int referenceId, int trackerId, struct Sample& sample, double& timestamp, uint64_t& continuity);
 spacecal::HeadLockReport GetHeadLockReport();
 void LoadChaperoneBounds();
 void ApplyChaperoneBounds();
@@ -355,6 +369,4 @@ void ApplyChaperoneBounds();
 void ApplySmoothingSettings();
 bool QuerySmoothingStats(uint32_t id, protocol::SmoothingStats& stats);
 
-void PushCalibrationApplyTime();
-void ShowCalibrationDebug(int r, int c);
 void DebugApplyRandomOffset();

@@ -347,7 +347,7 @@ namespace {
 		protocol::SmoothingParams off{0};
 		g_provider.HandleSetSmoothingParams(off);
 		g_provider.SetDeviceTransform(protocol::SetDeviceTransform(0, false));
-		g_provider.SetDeviceTransform(CalibratedTransform(3, false));
+		g_provider.SetDeviceTransform(protocol::SetDeviceTransform(3, true, {{0.01, -0.005, 0.02}}, YawQuat(0.025), 1.0));
 
 		protocol::HeadLockConfig disable = protocol::DefaultHeadLockConfig();
 		PERF_CHECK(g_provider.HandleSetHeadLock(disable));
@@ -366,7 +366,7 @@ namespace {
 
 		protocol::HeadLockStatus status{};
 		g_provider.HandleGetHeadLockStatus(status);
-		PERF_CHECK(status.state != protocol::HeadLockOff);
+		PERF_CHECK(status.state == protocol::HeadLockLocked && status.deltaMm > 1.0f);
 
 		const auto heap = perf::MeasureHeap([&] {
 			for (int i = 0; i < 100000; ++i) {
@@ -1105,14 +1105,14 @@ namespace {
 	{
 		std::vector<uint64_t> samples(2000);
 		const auto single = driverlat::Measure(samples, [](int i) { LOG("[perf] log cost probe %d value=%.4f", i, i * 0.5); });
-		driverlat::Print("LOG(): one line to a buffered file", single);
+		driverlat::Print("LOG(): one lifecycle line, immediate flush", single);
 
 		std::vector<uint64_t> bursts(300);
 		const auto burst = driverlat::Measure(bursts, [](int i) {
 			for (int k = 0; k < 8; ++k)
-				LOG("[perf] stats burst %d line %d value=%.4f", i, k, k * 0.25);
+				LogDiagnosticLine("[perf] stats burst %d line %d value=%.4f", i, k, k * 0.25);
 		});
-		driverlat::Print("LOG(): 8-line skeletal stats burst", burst);
+		driverlat::Print("LogDiagnosticLine(): 8-line skeletal stats burst", burst);
 
 		const std::string path = std::string(std::getenv("TEMP") ? std::getenv("TEMP") : ".") + "\\spacecal_perf_driver_buffered_" +
 		                         std::to_string(GetCurrentProcessId()) + ".log";
@@ -1184,6 +1184,7 @@ namespace {
 		OpenLogFile();
 		LOG("%s", "crosses the rotation threshold");
 		LOG("%s", "after threshold");
+		PERF_CHECK(ReadLogFile(active).find("after threshold") != std::string::npos);
 		CloseLogFile();
 		const auto rotated = ReadLogFile(archive);
 		const auto fresh = ReadLogFile(active);

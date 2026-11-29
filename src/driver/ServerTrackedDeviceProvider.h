@@ -52,7 +52,7 @@ public:
 
 
 	ServerTrackedDeviceProvider() : server(this) {}
-	void SetDeviceTransform(const protocol::SetDeviceTransform& newTransform);
+	bool SetDeviceTransform(const protocol::SetDeviceTransform& newTransform);
 	bool HandleDevicePoseUpdated(uint32_t openVRID, vr::DriverPose_t& pose);
 	void HandleApplyRandomOffset();
 	void HandleSetAlignmentSpeedParams(const protocol::AlignmentSpeedParams params);
@@ -138,6 +138,10 @@ private:
 		uint32_t settingsSeen = 0;
 		uint32_t snapTranslationGen = 0;
 		uint32_t snapRotationGen = 0;
+		int64_t lastReady = 0;
+		uint32_t continuityEpoch = 0;
+		bool continuityInterrupted = false;
+		spacecal::headlock::Pose lastOrigin, lastRaw;
 		SmoothingStatsSnapshot publishedStats;
 		DesiredTransform desired;
 		DriverSettings settings;
@@ -196,11 +200,11 @@ private:
 		TrackerSnapshot snapshot;
 		uint32_t snapshotSeen = UINT32_MAX;
 		bool locked = false;
+		double lockEvidenceSince = INFINITY;
+		uint8_t exitReason = protocol::HeadLockReasonNone;
 		int64_t lastHmdCallback = 0;
-		int64_t lastReferenceReady = 0;
-		spacecal::headlock::Pose referenceOrigin;
-		bool referenceRecovering = false;
-		uint32_t referenceEpoch = 0;
+		spacecal::headlock::Pose safeCorrection;
+		bool outputLimited = false;
 		int64_t lastStatusQpc = 0;
 		protocol::HeadLockStatus published{};
 		uint8_t lastState = 0;
@@ -218,10 +222,12 @@ private:
 
 	int64_t HeadLockNow() const;
 	void ApplyHeadLockConfig(const HeadLockDesired& desired);
-	protocol::PoseAdmission StepHeadLock(vr::DriverPose_t& pose, int64_t now);
+	protocol::PoseAdmission StepHeadLock(vr::DriverPose_t& pose, const vr::DriverPose_t& native, int64_t now);
 	void PublishHeadLockStatus(const protocol::HeadLockStatus& status, int64_t now, bool force);
 	void PublishTrackerSnapshot(const DeviceTransform& device, uint32_t openVRID, const vr::DriverPose_t& pose);
 
+	void NotePoseContinuity(DeviceTransform& device, const vr::DriverPose_t& pose, bool hmd, int64_t now,
+	                        protocol::PoseAdmission admission);
 	void SyncDeviceState(uint32_t openVRID, DeviceTransform& device);
 	void ApplySmoothing(DeviceTransform& device, vr::DriverPose_t& devicePose);
 	void PublishSmoothingStats(uint32_t openVRID, DeviceTransform& device);

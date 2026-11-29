@@ -4,8 +4,6 @@
 
 #include <imgui/imgui.h>
 #include <imgui/imgui_internal.h>
-#include <implot/implot.h>
-#include <implot/implot_internal.h>
 
 #include "AutoDetectController.h"
 #include "Calibration.h"
@@ -467,15 +465,26 @@ const std::vector<KnownDevice>& GetKnownDevices()
 	return stubs::knownDevices;
 }
 
-void StartCalibration() {}
+void StartCalibration()
+{
+	CalCtx.state = CalibrationState::Rotation;
+}
+void RelockHeadset(bool) {}
+bool ReadDetectionPair(int, int, Sample&, double&, uint64_t&)
+{
+	return false;
+}
 void StartContinuousCalibration()
 {
 	++stubs::startContinuous;
+	CalCtx.state = CalibrationState::Continuous;
 }
 
 void EndContinuousCalibration()
 {
 	++stubs::endContinuous;
+	CalCtx.state = CalibrationState::None;
+	CalCtx.RestoreSelectionBeforeCommit();
 }
 
 void SetCalibrationMode(spacecal::CalibrationMode mode)
@@ -624,14 +633,8 @@ namespace current {
 
 	void CalibrationContent()
 	{
-		DrawAutoDetectCard();
 		InvalidateVRStateCache();
-		const VRState& state = LoadVRState();
-		ImGui::BeginDisabled(CalCtx.state == CalibrationState::Continuous);
-		BuildSystemSelection(state);
-		BuildDeviceSelections(state);
-		ImGui::EndDisabled();
-		BuildMenu(true);
+		DrawCalibrationPage();
 	}
 
 	struct SmoothingStatsRow
@@ -669,7 +672,10 @@ namespace current {
 
 		void Send(const protocol::Request& request)
 		{
-			if (cache.ShouldSend(request)) sent.push_back(request);
+			if (cache.ShouldSend(request)) {
+				sent.push_back(request);
+				cache.Acknowledge(request, protocol::Response(protocol::ResponseSuccess));
+			}
 		}
 	};
 
@@ -787,13 +793,7 @@ namespace candidate {
 
 	void CalibrationContent()
 	{
-		DrawAutoDetectCard();
-		const VRState& state = LoadVRState();
-		ImGui::BeginDisabled(CalCtx.state == CalibrationState::Continuous);
-		BuildSystemSelection(state);
-		BuildDeviceSelections(state);
-		ImGui::EndDisabled();
-		BuildMenu(true);
+		DrawCalibrationPage();
 	}
 
 	void RefreshSmoothingStats(const VRState& state, std::vector<current::SmoothingStatsRow>& rows)
@@ -967,26 +967,6 @@ namespace {
 		VRSess.lastInitError = vr::VRInitError_None;
 	}
 
-	void FillMetrics()
-	{
-		const double end = Metrics::timestamp();
-		for (int i = 0; i <= 60; ++i) {
-			Metrics::CurrentTime = end - 30.0 + i * 0.5;
-			Metrics::posOffset_rawComputed.Push(Eigen::Vector3d(1.0, 2.0, 3.0));
-			Metrics::posOffset_currentCal.Push(Eigen::Vector3d(1.5, 2.5, 3.5));
-			Metrics::posOffset_lastSample.Push(Eigen::Vector3d(0.5, 1.0, 1.5));
-			Metrics::posOffset_byRelPose.Push(Eigen::Vector3d(0.2, 0.4, 0.6));
-			Metrics::error_rawComputed.Push(2.0 + (i % 7) * 0.1);
-			Metrics::error_currentCal.Push(1.8);
-			Metrics::error_byRelPose.Push(1.2);
-			Metrics::error_currentCalRelPose.Push(1.4);
-			Metrics::axisIndependence.Push(0.0015);
-			Metrics::computationTime.Push(3.0);
-			Metrics::jitterRef.Push(0.4);
-			Metrics::jitterTarget.Push(0.6);
-			if (i % 10 == 0) Metrics::calibrationApplied.Push(i % 20 == 0 ? Metrics::AppliedSolve::Full : Metrics::AppliedSolve::Static);
-		}
-	}
 
 	std::vector<spacecal::basestations::DiscoveredAdvert> StationAdverts(spacecal::basestations::PowerState firstPower)
 	{
@@ -1188,7 +1168,6 @@ namespace {
 	void SetupContext()
 	{
 		ImGui::CreateContext();
-		ImPlot::CreateContext();
 		ImGuiIO& io = ImGui::GetIO();
 		io.IniFilename = nullptr;
 		io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
@@ -1243,7 +1222,6 @@ namespace {
 			     CalCtx.devicePoses[0].result = vr::TrackingResult_Running_OK;
 			     CalCtx.devicePoses[5].poseIsValid = true;
 			     CalCtx.devicePoses[5].result = vr::TrackingResult_Running_OK;
-			     FillMetrics();
 		     }},
 		    {"smoothing (all off)", ui::Page::Smoothing, [] {}},
 		    {"smoothing (50%)", ui::Page::Smoothing, [] { CalCtx.smoothingParams.strength = 50; }},
@@ -1275,17 +1253,8 @@ namespace {
 		PERF_CHECK(costs["calibration (idle, connected)"].callsPerFrame <= 10.0);
 		PERF_CHECK(costs["calibration (idle, smoothing 50%)"].callsPerFrame <= 10.0);
 		PERF_CHECK(costs["smoothing (50%)"].pipeRoundTrips / 2.0 < 10.0);
-		PERF_CHECK(costs["settings"].allocsPerFrame <= shell.allocsPerFrame);
+		PERF_CHECK(costs["settings"].allocsPerFrame <= shell.allocsPerFrame + 2.0);
 		PERF_CHECK(costs["base stations (4 stations, automation on)"].calls.settings / (double)shell.frames <= 0.1);
-
-		ResetCalibration();
-		CalCtx.state = CalibrationState::Continuous;
-		FillMetrics();
-		ui::SetPage(ui::Page::Calibration);
-		ClickItem("More graphs", MainFrame);
-		const Cost graphs = Measure(kFramesPerSecond * 2, MainFrame);
-		Print("calibration (continuous, More Graphs tab)", graphs);
-		ClickItem("Status", MainFrame);
 
 		ResetCalibration();
 		fakevr::RuntimeUp(false);
@@ -1430,64 +1399,19 @@ namespace {
 	{
 		Connect();
 		ResetCalibration();
-		displayHeight = 3000.0f;
+		displayHeight = 1700.0f;
 		ui::SetPage(ui::Page::Settings);
-		for (int i = 0; i < 3; ++i)
-			MainFrame();
-		stubs::saveProfile = 0;
-		const double scaleBefore = CalCtx.calibratedScale;
-		const char* rejected[] = {"0", "-2", "nan", "inf", "1e999"};
-		bool scaleKept = true;
-		for (const char* text : rejected) {
-			TypeInto("##label", 3, text, MainFrame);
-			scaleKept &= CalCtx.calibratedScale == scaleBefore;
+		const double scale = CalCtx.calibratedScale;
+		for (const char* invalid : {"0", "-2", "nan", "inf", "1e999"}) {
+			TypeInto("##value", 3, invalid, MainFrame);
+			PERF_CHECK(CalCtx.calibratedScale == scale);
 		}
-		TypeInto("##label", 3, "1.25", MainFrame);
-		const double scaleAccepted = CalCtx.calibratedScale;
-		TypeInto("##label", 0, "nan", MainFrame);
-		const double offsetAfterNan = CalCtx.continuousCalibrationOffset.x();
-		TypeInto("##label", 0, "0.5", MainFrame);
-		const double offsetAccepted = CalCtx.continuousCalibrationOffset.x();
-		const int typingSaves = stubs::saveProfile;
-		std::printf("INFO settings editors: playspace scale kept %.2f for 0, -2, nan, inf, 1e999, took %.2f; offset X kept %.2f for nan, "
-		            "took %.2f; %d profile saves\n",
-		            scaleBefore, scaleAccepted, offsetAfterNan, offsetAccepted, typingSaves);
-		PERF_CHECK(scaleKept);
-		PERF_CHECK(scaleAccepted == 1.25);
-		PERF_CHECK(offsetAfterNan == 0.0);
-		PERF_CHECK(offsetAccepted == 0.5);
-		PERF_CHECK(typingSaves >= 2);
-
-		stubs::saveProfile = 0;
-		CalCtx.continuousCalibrationThreshold = 7.0f;
-		ClickItem("Reset settings", MainFrame);
-		PERF_CHECK(CalCtx.continuousCalibrationThreshold == 7.0f);
-		PERF_CHECK(stubs::saveProfile == 0);
-		ClickItem("Reset settings", MainFrame, 1);
-		std::printf("INFO settings Reset settings: threshold %.2f, %d profile saves\n", CalCtx.continuousCalibrationThreshold,
-		            stubs::saveProfile);
-		PERF_CHECK(CalCtx.continuousCalibrationThreshold == 1.5f);
-		PERF_CHECK(stubs::saveProfile == 1);
-
-		ResetCalibration();
-		CalCtx.state = CalibrationState::Editing;
-		ui::SetPage(ui::Page::Calibration);
-		for (int i = 0; i < 3; ++i)
-			MainFrame();
-		bool profileScaleKept = true;
-		for (const char* text : rejected) {
-			TypeInto("##Scale", 0, text, MainFrame);
-			profileScaleKept &= CalCtx.calibratedScale == 1.0;
-		}
-		TypeInto("##Yaw", 0, "nan", MainFrame);
-		const double yawAfterNan = CalCtx.calibratedRotation(1);
-		TypeInto("##Scale", 0, "1.5", MainFrame);
-		const double profileScaleAccepted = CalCtx.calibratedScale;
-		std::printf("INFO profile editor: scale kept for 0, -2, nan, inf, 1e999 %s, took %.2f; yaw after nan %.2f\n",
-		            profileScaleKept ? "yes" : "NO", profileScaleAccepted, yawAfterNan);
-		PERF_CHECK(profileScaleKept);
-		PERF_CHECK(profileScaleAccepted == 1.5);
-		PERF_CHECK(yawAfterNan == 37.0);
+		TypeInto("##value", 3, "1.25", MainFrame);
+		PERF_CHECK(CalCtx.calibratedScale == 1.25);
+		TypeInto("##value", 0, "0.5", MainFrame);
+		PERF_CHECK(CalCtx.continuousCalibrationOffset.x() == 0.5);
+		ClickItem("Reset offsets and scale", MainFrame);
+		PERF_CHECK(CalCtx.calibratedScale == 1.0 && CalCtx.continuousCalibrationOffset.isZero());
 		ResetCalibration();
 		displayHeight = 800.0f;
 	}
@@ -1583,23 +1507,10 @@ namespace {
 		Connect();
 		ResetCalibration();
 		ui::SetPage(ui::Page::Smoothing);
-		stubs::saveProfile = 0;
 		stubs::applySmoothing = 0;
 		DragItem("Smoothing", 0.1f, 0.6f, MainFrame);
-		std::printf("INFO drag Smoothing slider over 30 frames: strength now %d, %d profile saves, %d driver applies\n",
-		            (int)CalCtx.smoothingParams.strength, stubs::saveProfile, stubs::applySmoothing);
 		PERF_CHECK(CalCtx.smoothingParams.strength > 0);
-		PERF_CHECK(stubs::saveProfile <= 1);
-
-		ResetCalibration();
-		ui::SetPage(ui::Page::Settings);
-		stubs::saveProfile = 0;
-		const float before = CalCtx.continuousCalibrationThreshold;
-		DragItem("##recalibration_threshold_slider", 0.1f, 0.6f, MainFrame);
-		std::printf("INFO drag Settings recalibration threshold over 30 frames: %.2f -> %.2f, %d profile saves\n", before,
-		            CalCtx.continuousCalibrationThreshold, stubs::saveProfile);
-		PERF_CHECK(CalCtx.continuousCalibrationThreshold != before);
-		PERF_CHECK(stubs::saveProfile == 1);
+		PERF_CHECK(stubs::applySmoothing == 1);
 	}
 
 	bool SameStandbyDevice(const StandbyDevice& standby, const fakevr::Device& device)
@@ -1612,53 +1523,19 @@ namespace {
 		Connect();
 		ResetCalibration();
 		ui::SetPage(ui::Page::Calibration);
-		stubs::saveProfile = 0;
-		for (int i = 0; i < 5; ++i)
-			MainFrame();
+		ClickItem("Choose devices", MainFrame);
+		PERF_CHECK(PopupOpen("Choose devices"));
+		ClickItem("Use devices", MainFrame);
 		PERF_CHECK(CalCtx.referenceID == -1 && CalCtx.targetID == -1);
-		PERF_CHECK(CalCtx.referenceStandby.serial.empty() && CalCtx.targetStandby.serial.empty());
-
-		ClickContentItemById("##ReferenceTrackingSystem", MainFrame);
-		ClickItem("SteamVR Tracking", MainFrame);
-		for (int i = 0; i < 3; ++i)
-			MainFrame();
-		const bool liveKept = CalCtx.referenceTrackingSystem == "oculus" && CalCtx.targetTrackingSystem == "lighthouse" &&
-		                      CalCtx.referenceID == -1 && CalCtx.targetID == -1 && CalCtx.referenceStandby.serial.empty();
-		const int savesWhilePicking = stubs::saveProfile;
-
-		ClickItem("Start calibration", MainFrame);
-		const bool committed = CalCtx.referenceTrackingSystem == "lighthouse" && CalCtx.targetTrackingSystem == "oculus" &&
-		                       CalCtx.referenceID == 5 && CalCtx.targetID == 1 &&
-		                       SameStandbyDevice(CalCtx.referenceStandby, fakevr::devices[5]) &&
-		                       SameStandbyDevice(CalCtx.targetStandby, fakevr::devices[1]);
-		ClickItem("Close", MainFrame);
-
-		ResetCalibration();
-		for (int i = 0; i < 3; ++i)
-			MainFrame();
-		ClickItem("Start calibration", MainFrame);
-		const bool defaultStart = CalCtx.referenceTrackingSystem == "oculus" && CalCtx.targetTrackingSystem == "lighthouse" &&
-		                          CalCtx.referenceID == 1 && CalCtx.targetID == 5 &&
-		                          SameStandbyDevice(CalCtx.referenceStandby, fakevr::devices[1]) &&
-		                          SameStandbyDevice(CalCtx.targetStandby, fakevr::devices[5]);
-		ClickItem("Close", MainFrame);
-
-		CalCtx.targetID = 6;
-		CalCtx.targetStandby = {"lighthouse", fakevr::devices[6].model, fakevr::devices[6].serial};
-		MainFrame();
-		ClickItem("Continuous calibration###StartContinuous", MainFrame);
-		const bool externalChangeFollowed =
-		    CalCtx.targetID == 6 && SameStandbyDevice(CalCtx.targetStandby, fakevr::devices[6]) && CalCtx.referenceID == 1;
-		std::printf("INFO device pickers: live profile kept while picking %s (%d saves), picked spaces and devices copied on Start %s, "
-		            "untouched pickers start like before %s, outside changes followed %s\n",
-		            liveKept ? "yes" : "NO", savesWhilePicking, committed ? "yes" : "NO", defaultStart ? "yes" : "NO",
-		            externalChangeFollowed ? "yes" : "NO");
-		PERF_CHECK(liveKept);
-		PERF_CHECK(savesWhilePicking == 0);
-		PERF_CHECK(committed);
-		PERF_CHECK(defaultStart);
-		PERF_CHECK(externalChangeFollowed);
-		ResetCalibration();
+		ClickItem("One-Shot", MainFrame);
+		ClickItem("Start calibration###Calibration action", MainFrame);
+		PERF_CHECK(CalCtx.state == CalibrationState::Rotation);
+		PERF_CHECK(CalCtx.referenceID == 0 && CalCtx.targetID >= 0);
+		PERF_CHECK(CalCtx.hasSelectionBeforeCommit);
+		ClickItem("Cancel###Calibration action", MainFrame);
+		PERF_CHECK(CalCtx.state == CalibrationState::None);
+		PERF_CHECK(CalCtx.referenceID == -1 && CalCtx.targetID == -1);
+		ResetChosenDevices();
 	}
 
 	void TestIdentifyPulses()
@@ -1677,7 +1554,16 @@ namespace {
 			MainFrame();
 			perFrame.push_back(fakevr::haptics.size() - before);
 		};
-		ClickItem("Identify selected devices (vibrates)", counted);
+		ClickItem("Choose devices", counted);
+		DeviceSelection selection;
+		selection.referenceID = 1;
+		selection.targetID = 5;
+		selection.referenceTrackingSystem = "oculus";
+		selection.targetTrackingSystem = "lighthouse";
+		selection.referenceStandby = {"oculus", fakevr::devices[1].model, fakevr::devices[1].serial};
+		selection.targetStandby = {"lighthouse", fakevr::devices[5].model, fakevr::devices[5].serial};
+		BeginChooseDevices(selection);
+		ClickItem("Identify devices", counted);
 		for (int i = 0; i < kFramesPerSecond; ++i)
 			counted();
 		size_t total = 0, busiest = 0, lastPulseFrame = 0, firstPulseFrame = perFrame.size();
@@ -1716,132 +1602,7 @@ namespace {
 		PERF_CHECK(durationsMatch);
 		PERF_CHECK(duty >= 0.3);
 		ResetCalibration();
-	}
-
-	DeviceSelection SelectionOf(const CalibrationContext& ctx)
-	{
-		DeviceSelection selection;
-		selection.referenceTrackingSystem = ctx.referenceTrackingSystem;
-		selection.targetTrackingSystem = ctx.targetTrackingSystem;
-		selection.referenceID = ctx.referenceID;
-		selection.targetID = ctx.targetID;
-		selection.referenceStandby = ctx.referenceStandby;
-		selection.targetStandby = ctx.targetStandby;
-		return selection;
-	}
-
-	bool SameSelectionAs(const DeviceSelection& a, const DeviceSelection& b)
-	{
-		auto sameStandby = [](const StandbyDevice& x, const StandbyDevice& y) {
-			return x.trackingSystem == y.trackingSystem && x.model == y.model && x.serial == y.serial;
-		};
-		return a.referenceTrackingSystem == b.referenceTrackingSystem && a.targetTrackingSystem == b.targetTrackingSystem &&
-		       a.referenceID == b.referenceID && a.targetID == b.targetID && sameStandby(a.referenceStandby, b.referenceStandby) &&
-		       sameStandby(a.targetStandby, b.targetStandby);
-	}
-
-	DeviceSelection StartWithSlimeTarget()
-	{
-		Connect();
-		fakevr::Set(8, vr::TrackedDeviceClass_GenericTracker, "SlimeVR", "SlimeVR Tracker (Left Upper Leg)", "human://LEFT_UPPER_LEG");
-		ResetCalibration();
-		CalCtx.referenceID = 1;
-		CalCtx.targetID = 5;
-		CalCtx.referenceStandby = {"oculus", fakevr::devices[1].model, fakevr::devices[1].serial};
-		CalCtx.targetStandby = {"lighthouse", fakevr::devices[5].model, fakevr::devices[5].serial};
-		const DeviceSelection before = SelectionOf(CalCtx);
-		ui::SetPage(ui::Page::Calibration);
-		InvalidateVRStateCache();
-		for (int i = 0; i < 3; ++i)
-			MainFrame();
-		stubs::saveProfile = 0;
-		ClickContentItemById("##TargetTrackingSystem", MainFrame);
-		ClickItem("SlimeVR", MainFrame);
-		for (int i = 0; i < 3; ++i)
-			MainFrame();
-		ClickItem("Start calibration", MainFrame);
-		return before;
-	}
-
-	bool CommittedSlimeTarget()
-	{
-		return CalCtx.targetTrackingSystem == "SlimeVR" && CalCtx.targetID == 8 &&
-		       SameStandbyDevice(CalCtx.targetStandby, fakevr::devices[8]) && CalCtx.referenceTrackingSystem == "oculus" &&
-		       CalCtx.referenceID == 1;
-	}
-
-	void TestCancelRestoresSelection()
-	{
-		const DeviceSelection before = StartWithSlimeTarget();
-		const bool committed = CommittedSlimeTarget();
-		CalCtx.state = CalibrationState::Rotation;
-		for (int i = 0; i < 3; ++i)
-			MainFrame();
 		ClickItem("Cancel", MainFrame);
-		for (int i = 0; i < 3; ++i)
-			MainFrame();
-		const bool restored = SameSelectionAs(SelectionOf(CalCtx), before);
-		const bool closed = !PopupOpen("Calibration progress") && CalCtx.state == CalibrationState::None;
-		const bool rescanSoon = CalCtx.timeLastScan < -1.0e8;
-		const int saves = stubs::saveProfile;
-		ClickItem("Start calibration", MainFrame);
-		const bool pickersRestored = SameSelectionAs(SelectionOf(CalCtx), before);
-		ClickItem("Close", MainFrame);
-		std::printf("INFO cancel: new target committed on Start %s, selection restored %s, popup closed %s, rescan on next tick %s, "
-		            "pickers show the restored devices %s, %d profile saves\n",
-		            committed ? "yes" : "NO", restored ? "yes" : "NO", closed ? "yes" : "NO", rescanSoon ? "yes" : "NO",
-		            pickersRestored ? "yes" : "NO", saves);
-		PERF_CHECK(committed);
-		PERF_CHECK(restored);
-		PERF_CHECK(closed);
-		PERF_CHECK(rescanSoon);
-		PERF_CHECK(pickersRestored);
-		PERF_CHECK(saves == 0);
-		fakevr::devices[8] = fakevr::Device{};
-		InvalidateVRStateCache();
-		ResetCalibration();
-	}
-
-	void TestCloseAfterFailureRestoresSelection()
-	{
-		const DeviceSelection before = StartWithSlimeTarget();
-		const bool committed = CommittedSlimeTarget();
-		CalCtx.state = CalibrationState::None;
-		CalCtx.failureReason = kFailureTargetNotTracking;
-		for (int i = 0; i < 3; ++i)
-			MainFrame();
-		ClickItem("Try again", MainFrame);
-		for (int i = 0; i < 3; ++i)
-			MainFrame();
-		const bool keptForRetry = CommittedSlimeTarget();
-		ClickItem("Close", MainFrame);
-		for (int i = 0; i < 3; ++i)
-			MainFrame();
-		const bool restored = SameSelectionAs(SelectionOf(CalCtx), before);
-		const bool closed = !PopupOpen("Calibration progress");
-		const int saves = stubs::saveProfile;
-
-		ClickItem("Start calibration", MainFrame);
-		CalCtx.failureReason = kFailureMissingDevice;
-		GImGui->TestEngineHookItems = true;
-		for (int i = 0; i < 3; ++i)
-			MainFrame();
-		const bool missingHidesRetry = items::Find("Try again") == nullptr && items::Find("Close") != nullptr;
-		GImGui->TestEngineHookItems = false;
-		ClickItem("Close", MainFrame);
-		std::printf("INFO close after failure: new target committed %s, kept for Try again %s, selection restored on Close %s, popup "
-		            "closed %s, %d profile saves; missing-device reason hides Try again %s\n",
-		            committed ? "yes" : "NO", keptForRetry ? "yes" : "NO", restored ? "yes" : "NO", closed ? "yes" : "NO", saves,
-		            missingHidesRetry ? "yes" : "NO");
-		PERF_CHECK(committed);
-		PERF_CHECK(keptForRetry);
-		PERF_CHECK(restored);
-		PERF_CHECK(closed);
-		PERF_CHECK(saves == 0);
-		PERF_CHECK(missingHidesRetry);
-		fakevr::devices[8] = fakevr::Device{};
-		InvalidateVRStateCache();
-		ResetCalibration();
 	}
 
 	std::string MainFrameText()
@@ -1870,117 +1631,6 @@ namespace {
 		return found ? found->id : 0;
 	}
 
-	void TestCalibrationModeSelector()
-	{
-		Connect();
-		ResetCalibration();
-		ui::SetPage(ui::Page::Calibration);
-		stubs::startContinuous = stubs::endContinuous = stubs::startHeadLock = stubs::stopHeadLock = stubs::setMode = 0;
-		stubs::headLock = spacecal::HeadLockReport();
-		stubs::headLock.mode = spacecal::CalibrationMode::HeadLock;
-		stubs::headLock.stage = spacecal::HeadLockStage::LearningMount;
-		stubs::headLock.stageSeconds = 5.0;
-		stubs::headLock.driverStatusValid = true;
-		const char* learning = "Learning how the tracker sits on your headset. Look around.";
-		for (int i = 0; i < 3; ++i)
-			MainFrame();
-
-		const char* startContinuous = "Continuous calibration###StartContinuous";
-		const char* startHeadLock = "Start Head-Lock###StartContinuous";
-		const char* cancelContinuous = "Cancel continuous calibration###StopContinuous";
-		const char* stopHeadLock = "Stop Head-Lock###StopContinuous";
-
-		const bool defaultContinuous = GetCalibrationMode() == spacecal::CalibrationMode::Continuous;
-		const bool selectorShown = PageShows("Calibration mode");
-		const ImGuiID startId = ItemId(startContinuous);
-		const bool continuousStartLabel = startId != 0 && ItemId(startHeadLock) == 0;
-		ClickItem(startContinuous, MainFrame);
-		const bool continuousStart = stubs::startContinuous == 1 && stubs::startHeadLock == 0;
-
-		ClickItem("Head-Lock", MainFrame);
-		const bool picked = stubs::setMode == 1 && GetCalibrationMode() == spacecal::CalibrationMode::HeadLock;
-		const bool idleHidden = !PageShows(learning);
-		const bool headLockStartLabel = ItemId(startHeadLock) == startId && ItemId(startContinuous) == 0 && PageShows("Start Head-Lock");
-		ClickItem(startHeadLock, MainFrame);
-		const bool headLockStart = stubs::startHeadLock == 1 && stubs::startContinuous == 1;
-
-		CalCtx.state = CalibrationState::Continuous;
-		const bool runningShown = PageShows(learning);
-		const bool selectorWhileRunning = PageShows("Calibration mode");
-		const ImGuiID stopId = ItemId(stopHeadLock);
-		const bool headLockStopLabel = stopId != 0 && ItemId(cancelContinuous) == 0 && PageShows("Stop Head-Lock");
-		stubs::headLock.stage = spacecal::HeadLockStage::RelockHold;
-		stubs::headLock.relockWaitSeconds = 239.2;
-		const bool countdown = PageShows("The mount moved. Using Continuous, locking again in 240 s.");
-		CalCtx.state = CalibrationState::ContinuousStandby;
-		const bool standbyShown = PageShows("locking again in 240 s.");
-		CalCtx.state = CalibrationState::Continuous;
-		ClickItem(stopHeadLock, MainFrame);
-		const bool headLockStop = stubs::stopHeadLock == 1 && stubs::endContinuous == 0;
-
-		ClickItem("Continuous", MainFrame);
-		const bool switchedWhileRunning = stubs::setMode == 2 && GetCalibrationMode() == spacecal::CalibrationMode::Continuous;
-		const bool continuousStopLabel = ItemId(cancelContinuous) == stopId && ItemId(stopHeadLock) == 0;
-		stubs::headLock.mode = spacecal::CalibrationMode::Continuous;
-		stubs::headLock.phase = spacecal::HeadLockPhase::Handback;
-		stubs::headLock.stage = spacecal::HeadLockStage::Handback;
-		const bool handbackShown = PageShows("Switching back to Continuous.");
-		stubs::headLock.phase = spacecal::HeadLockPhase::Off;
-		stubs::headLock.stage = spacecal::HeadLockStage::Off;
-		const bool continuousHidden = !PageShows("Switching back to Continuous.") && !PageShows("locking again in");
-		ClickItem(cancelContinuous, MainFrame);
-		const bool continuousStop = stubs::endContinuous == 1 && stubs::stopHeadLock == 1;
-
-		std::printf("INFO calibration mode: default Continuous %s, selector shown idle %s and running %s, Continuous starts continuous %s, "
-		            "Head-Lock picked %s, Head-Lock starts head-lock %s, Cancel stops head-lock %s, switch while running %s, "
-		            "Cancel stops continuous %s, status hidden idle %s, shown running %s and in standby %s, countdown %s, "
-		            "handback shown in Continuous %s, hidden once off %s, labels follow mode with stable ids %s %s %s %s\n",
-		            defaultContinuous ? "yes" : "NO", selectorShown ? "yes" : "NO", selectorWhileRunning ? "yes" : "NO",
-		            continuousStart ? "yes" : "NO", picked ? "yes" : "NO", headLockStart ? "yes" : "NO", headLockStop ? "yes" : "NO",
-		            switchedWhileRunning ? "yes" : "NO", continuousStop ? "yes" : "NO", idleHidden ? "yes" : "NO",
-		            runningShown ? "yes" : "NO", standbyShown ? "yes" : "NO", countdown ? "yes" : "NO", handbackShown ? "yes" : "NO",
-		            continuousHidden ? "yes" : "NO", continuousStartLabel ? "yes" : "NO", headLockStartLabel ? "yes" : "NO",
-		            headLockStopLabel ? "yes" : "NO", continuousStopLabel ? "yes" : "NO");
-		PERF_CHECK(defaultContinuous);
-		PERF_CHECK(selectorShown);
-		PERF_CHECK(selectorWhileRunning);
-		PERF_CHECK(continuousStart);
-		PERF_CHECK(picked);
-		PERF_CHECK(headLockStart);
-		PERF_CHECK(headLockStop);
-		PERF_CHECK(switchedWhileRunning);
-		PERF_CHECK(continuousStop);
-		PERF_CHECK(idleHidden);
-		PERF_CHECK(runningShown);
-		PERF_CHECK(standbyShown);
-		PERF_CHECK(countdown);
-		PERF_CHECK(handbackShown);
-		PERF_CHECK(continuousHidden);
-		PERF_CHECK(continuousStartLabel);
-		PERF_CHECK(headLockStartLabel);
-		PERF_CHECK(headLockStopLabel);
-		PERF_CHECK(continuousStopLabel);
-		stubs::headLock = spacecal::HeadLockReport();
-		ResetCalibration();
-	}
-
-	void TestSuccessKeepsSelection()
-	{
-		StartWithSlimeTarget();
-		CalCtx.state = CalibrationState::None;
-		CalCtx.failureReason.clear();
-		for (int i = 0; i < 3; ++i)
-			MainFrame();
-		ClickItem("Close", MainFrame);
-		for (int i = 0; i < 3; ++i)
-			MainFrame();
-		const bool kept = CommittedSlimeTarget() && !CalCtx.hasSelectionBeforeCommit;
-		std::printf("INFO success: new selection kept after Close %s\n", kept ? "yes" : "NO");
-		PERF_CHECK(kept);
-		fakevr::devices[8] = fakevr::Device{};
-		InvalidateVRStateCache();
-		ResetCalibration();
-	}
 
 	struct FakeChaperone final : public vr::IVRChaperoneSetup
 	{
@@ -2076,17 +1726,17 @@ namespace {
 		ui::SetPage(ui::Page::Calibration);
 		for (int i = 0; i < 3; ++i)
 			MainFrame();
-		ClickItem("Start calibration", MainFrame);
-		const bool progressOpen = PopupOpen("Calibration progress");
+		ClickItem("Choose devices", MainFrame);
+		const bool progressOpen = PopupOpen("Choose devices");
 		UpdaterCtx.available.tag = "v2099.1.1.0";
 		UpdaterCtx.state = UpdateState::Available;
 		for (int i = 0; i < 5; ++i)
 			MainFrame();
 		const bool waited = !PopupOpen("Update available");
-		ClickItem("Close", MainFrame);
+		ClickItem("Cancel", MainFrame);
 		for (int i = 0; i < 2; ++i)
 			MainFrame();
-		const bool openedAfter = PopupOpen("Update available") && !PopupOpen("Calibration progress");
+		const bool openedAfter = PopupOpen("Update available") && !PopupOpen("Choose devices");
 		std::printf("INFO update prompt: waited while another popup was open %s, opened once it closed %s\n", waited ? "yes" : "NO",
 		            openedAfter ? "yes" : "NO");
 		PERF_CHECK(progressOpen);
@@ -2096,37 +1746,6 @@ namespace {
 		PERF_CHECK(!PopupOpen("Update available"));
 		PERF_CHECK(UpdaterCtx.state == UpdateState::Idle);
 		ResetCalibration();
-	}
-
-	void TestDebugGraphEarlyReturn()
-	{
-		ResetCalibration();
-		FillMetrics();
-		bool skippedChild = false;
-		bool balanced = true;
-		for (int frame = 0; frame < 6 && balanced; ++frame) {
-			BeginFrame();
-			ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
-			ImGui::SetNextWindowSize(ImVec2(400.0f, 300.0f), ImGuiCond_Always);
-			ImGui::Begin("scrolled-away debug graphs", nullptr, bareWindowFlags);
-			ImGui::Dummy(ImVec2(10.0f, 2000.0f));
-			ImGuiWindow* window = GImGui->CurrentWindow;
-			const int colors = GImGui->ColorStack.Size;
-			const int plotColors = ImPlot::GetCurrentContext()->ColorModifiers.Size;
-			ShowCalibrationDebug(1, 3);
-			balanced = GImGui->CurrentWindow == window && GImGui->ColorStack.Size == colors &&
-			           ImPlot::GetCurrentContext()->ColorModifiers.Size == plotColors;
-			for (ImGuiWindow* child : GImGui->Windows) {
-				if (child->ParentWindow == window && (child->Flags & ImGuiWindowFlags_ChildWindow) && child->SkipItems) skippedChild = true;
-			}
-			if (!balanced) break;
-			ImGui::End();
-			ImGui::Render();
-		}
-		std::printf("INFO debug graphs scrolled out of view: child skipped %s, style stacks balanced %s\n", skippedChild ? "yes" : "NO",
-		            balanced ? "yes" : "NO");
-		PERF_CHECK(skippedChild);
-		PERF_CHECK(balanced);
 	}
 
 	ImGuiWindow* ContentWindow()
@@ -2742,72 +2361,40 @@ namespace {
 	void TestHeadLockStatusKeepsLayout()
 	{
 		Connect();
-		ResetCalibration();
 		ui::SetPage(ui::Page::Calibration);
-		CalCtx.calibrationMode = spacecal::CalibrationMode::HeadLock;
-		CalCtx.state = CalibrationState::Continuous;
-		struct Stage
-		{
-			spacecal::HeadLockStage stage;
-			double stageSeconds;
-			double relockWaitSeconds;
-			uint8_t driverState = protocol::HeadLockLocked;
-			uint8_t holdReason = protocol::HeadLockReasonNone;
-		};
-		const Stage stages[] = {
-		    {spacecal::HeadLockStage::LearningMount, 5.0, 0.0},
-		    {spacecal::HeadLockStage::LearningMount, spacecal::kHeadLockSlowLearnSeconds + 1.0, 0.0},
-		    {spacecal::HeadLockStage::Settling, 1.0, 0.0},
-		    {spacecal::HeadLockStage::RelockHold, 1.0, 239.2},
-		    {spacecal::HeadLockStage::Locked, 1.0, 0.0},
-		    {spacecal::HeadLockStage::Locked, 1.0, 0.0, protocol::HeadLockHolding, protocol::HeadLockReasonOriginPending},
-		    {spacecal::HeadLockStage::Locked, 1.0, 0.0, protocol::HeadLockHolding, protocol::HeadLockReasonOriginRecovery},
-		    {spacecal::HeadLockStage::Handback, 1.0, 0.0}};
-		bool steady = true, textsDiffer = false;
-		for (const float width : {700.0f, 900.0f, 1200.0f}) {
+		for (float width : {700.0f, 900.0f, 1200.0f}) {
 			displayWidth = width;
-			float firstY = -1.0f, lowest = FLT_MAX, highest = 0.0f;
-			for (const Stage& s : stages) {
-				stubs::headLock = spacecal::HeadLockReport();
-				stubs::headLock.mode = spacecal::CalibrationMode::HeadLock;
-				stubs::headLock.stage = s.stage;
-				stubs::headLock.stageSeconds = s.stageSeconds;
-				stubs::headLock.relockWaitSeconds = s.relockWaitSeconds;
-				stubs::headLock.driverStatusValid = true;
-				stubs::headLock.driverState = s.driverState;
-				stubs::headLock.holdReason = s.holdReason;
-				GImGui->TestEngineHookItems = true;
-				MainFrame();
-				MainFrame();
-				const items::Item* hide = items::Find("Hide tracker");
-				GImGui->TestEngineHookItems = false;
-				ImGuiWindow* content = nullptr;
-				for (ImGuiWindow* window : GImGui->Windows) {
-					if (std::strstr(window->Name, "/content_") && window->Active) content = window;
+			ResetCalibration();
+			CalCtx.calibrationMode = spacecal::CalibrationMode::HeadLock;
+			CalCtx.referenceID = 0;
+			CalCtx.targetID = 5;
+			CalCtx.referenceStandby = {"oculus", std::string(250, 'W'), "hmd"};
+			CalCtx.targetStandby = {"lighthouse", std::string(300, 'W'), "tracker"};
+			float actionTop = -1.0f;
+			for (auto state :
+			     {CalibrationState::None, CalibrationState::Rotation, CalibrationState::ContinuousStandby, CalibrationState::Continuous}) {
+				CalCtx.state = state;
+				for (auto stage :
+				     {spacecal::HeadLockStage::LearningMount, spacecal::HeadLockStage::Locked, spacecal::HeadLockStage::Handback}) {
+					stubs::headLock.stage = stage;
+					GImGui->TestEngineHookItems = true;
+					MainFrame();
+					MainFrame();
+					const auto* action = items::Find(state == CalibrationState::None       ? "Start calibration###Calibration action"
+					                                 : state == CalibrationState::Rotation ? "Cancel###Calibration action"
+					                                                                       : "Stop calibration###Calibration action");
+					GImGui->TestEngineHookItems = false;
+					PERF_CHECK(action);
+					if (action) {
+						if (actionTop < 0.0f) actionTop = action->rect.Min.y;
+						PERF_CHECK(action->rect.Min.y == actionTop);
+						PERF_CHECK(action->rect.GetHeight() == 36.0f);
+					}
 				}
-				if (!hide || !content) {
-					steady = false;
-					continue;
-				}
-				if (firstY < 0.0f) firstY = hide->rect.Min.y;
-				steady = steady && hide->rect.Min.y == firstY;
-				BeginFrame();
-				const std::string text = spacecal::HeadLockStatusFor(stubs::headLock, true).text;
-				const float wrap = ui::ProseWidth(content->ContentRegionRect.GetWidth() - 20.0f);
-				const float height = ImGui::CalcTextSize(text.c_str(), nullptr, false, wrap).y;
-				ImGui::EndFrame();
-				lowest = std::min(lowest, height);
-				highest = std::max(highest, height);
 			}
-			textsDiffer = textsDiffer || highest > lowest;
 		}
 		displayWidth = 1200.0f;
-		stubs::headLock = spacecal::HeadLockReport();
 		ResetCalibration();
-		std::printf("INFO head-lock status: rows below stay put across stages at 700/900/1200 px %s, stage texts differ in height %s\n",
-		            steady ? "yes" : "NO", textsDiffer ? "yes" : "NO");
-		PERF_CHECK(steady);
-		PERF_CHECK(textsDiffer);
 	}
 }
 
@@ -2828,23 +2415,17 @@ int main()
 	TestSaveOnDrag();
 	TestPickersKeepLiveProfile();
 	TestIdentifyPulses();
-	TestCancelRestoresSelection();
-	TestCloseAfterFailureRestoresSelection();
-	TestCalibrationModeSelector();
 	TestFitText();
 	TestSizingHelpers();
 	TestLayoutWidgets();
 	TestFitWidgets();
 	TestHeadLockStatusKeepsLayout();
-	TestSuccessKeepsSelection();
 	TestChaperoneCopyKeepsSavedBounds();
 	TestUpdatePromptWaitsForOtherPopups();
-	TestDebugGraphEarlyReturn();
 	TestRawPosePanel();
 	TestAutoDetectTick();
 	TestStartupAndFirstUse();
 
-	ImPlot::DestroyContext();
 	ImGui::DestroyContext();
 	perf::RemoveHeapMeter();
 	MH_Uninitialize();

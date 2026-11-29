@@ -109,6 +109,29 @@ namespace {
 		CHECK(ClassifySamplePose(outOfRange) == SampleVerdict::Skip);
 	}
 
+	void TestRuntimeOnlyTargetLoss()
+	{
+		PoseCallbacks reference, target;
+		MatchedPoses pair;
+		protocol::DriverPoseShmem::AugmentedPose sample{};
+		sample.pose = MakePose(true, true, vr::TrackingResult_Running_OK);
+		reference.Push(1.0, sample);
+		target.Push(1.0, sample);
+		CHECK(reference.Match(target, 1.0, pair) == PairAvailability::Fresh);
+		CHECK(pair.targetEpoch == 0 && pair.targetRuntimeEpoch == 0);
+
+		target.Push(1.01, sample);
+		target.NoteRuntimeTracking(false);
+		reference.Push(1.01, sample);
+		CHECK(reference.Match(target, 1.01, pair) == PairAvailability::Gap);
+		target.NoteRuntimeTracking(true);
+		CHECK(reference.Match(target, 1.01, pair) == PairAvailability::Gap);
+		reference.Push(1.02, sample);
+		target.Push(1.02, sample);
+		CHECK(reference.Match(target, 1.02, pair) == PairAvailability::Fresh);
+		CHECK(pair.targetEpoch == 0 && pair.targetRuntimeEpoch == 1 && pair.targetTime == 1.02);
+	}
+
 	void TestRecoveryAdmission()
 	{
 		PoseCallbacks reference, target;
@@ -132,7 +155,7 @@ namespace {
 
 		target.Push(1.06, sample);
 		sample.referenceBasisGeneration = 1;
-		sample.referenceEpoch = 1;
+		sample.continuityEpoch = 1;
 		reference.Push(1.06, sample);
 		CHECK(reference.Match(target, 1.06, pair) == PairAvailability::Gap);
 		CHECK(reference.Match(target, 1.07, pair) == PairAvailability::Fresh);
@@ -148,6 +171,15 @@ namespace {
 		target.Push(1.12, sample);
 		CHECK(reference.Match(target, 1.12, pair) == PairAvailability::Gap);
 		CHECK(reference.Match(target, 1.12, pair) == PairAvailability::Fresh);
+		sample.referenceBasisGeneration = 0;
+		sample.continuityEpoch = 3;
+		target.Push(1.14, sample);
+		CHECK(reference.Match(target, 1.14, pair) == PairAvailability::Gap);
+		CHECK(reference.Match(target, 1.14, pair) == PairAvailability::Skewed);
+		sample.referenceBasisGeneration = sample.continuityEpoch = 1;
+		reference.Push(1.14, sample);
+		CHECK(reference.Match(target, 1.14, pair) == PairAvailability::Fresh);
+		CHECK(pair.referenceEpoch == 1 && pair.targetEpoch == 3);
 	}
 
 }
@@ -159,6 +191,7 @@ int main()
 	TestStale();
 	TestNonFinitePoseIsSkipped();
 	TestRecoveryAdmission();
+	TestRuntimeOnlyTargetLoss();
 
 	if (failures == 0) {
 		std::printf("posehealth_tests: all tests passed\n");

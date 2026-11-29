@@ -6,7 +6,6 @@
 #include "CalibrationMetrics.h"
 #include "DashboardPointer.h"
 #include "KeyboardText.h"
-#include "LegacyInstall.h"
 #include "LoopPacing.h"
 #include "Updater.h"
 #include "UserInterface.h"
@@ -28,36 +27,6 @@
 
 static char textBuf[0x400] = {};
 static DashboardPointer dashboardPointer;
-
-static void DrawGithubConflictPopup()
-{
-	static bool githubPopupDismissed = false;
-
-	if (!IsGithubVersionInstalled() || githubPopupDismissed) return;
-
-	ImGui::OpenPopup("Conflicting Space Calibrator install");
-	if (ImGui::BeginPopupModal("Conflicting Space Calibrator install", 0, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize)) {
-		ImGui::Text("You have multiple versions of Space Calibrator installed!\n\nPlease uninstall the GitHub version to use "
-		            "the Steam version of Space Calibrator.\n\nDo you wish to open the settings app to uninstall the GitHub "
-		            "version of Space Calibrator? (SteamVR will have to be closed)");
-
-		ImGui::NewLine();
-
-		float windowWidth = ImGui::GetWindowWidth();
-		ImGui::SetCursorPosX(windowWidth / 11.0f);
-		if (ImGui::Button("Yes", ImVec2(windowWidth * 3.0f / 11.0f, 0))) {
-			UninstallGithubSpaceCalibrator();
-			githubPopupDismissed = true;
-		}
-		ImGui::SameLine();
-		ImGui::SetCursorPosX(windowWidth / 11.0f * 6.0f);
-		if (ImGui::Button("No", ImVec2(windowWidth * 3.0f / 11.0f, 0))) {
-			githubPopupDismissed = true;
-		}
-
-		ImGui::EndPopup();
-	}
-}
 
 void RunLoop()
 {
@@ -183,7 +152,6 @@ void RunLoop()
 			ImGui::NewFrame();
 
 			BuildMainWindow(dashboardVisible);
-			DrawGithubConflictPopup();
 
 			ImGui::Render();
 
