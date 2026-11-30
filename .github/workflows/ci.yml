@@ -99,7 +99,7 @@ jobs:
       - name: Build
         shell: pwsh
         run: |
-          cmake --build build --config Release
+          cmake --build build --config Release --parallel 4 -- -p:CL_MPCount=2
           if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
 
       - name: Test

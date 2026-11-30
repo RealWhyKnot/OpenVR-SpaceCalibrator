@@ -69,20 +69,13 @@ jobs:
         run: |
           ./.github/scripts/Test-AssertNoUpstreamReferences.ps1
 
-      - name: Install software OpenGL for tests
+      - name: Build
         shell: pwsh
         run: |
-          ./.github/scripts/Install-SoftwareOpenGL.ps1 -OutDir "$env:RUNNER_TEMP\mesa"
-
-      - name: Build and test
-        shell: pwsh
-        run: |
-          cmake -A x64 -B build -S . -Wno-dev "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" "-DSPACECAL_VERSION=${{ steps.tag.outputs.version }}" "-DSPACECAL_CHANNEL=${{ steps.tag.outputs.channel }}" "-DSPACECAL_TEST_OPENGL_DIR=$env:RUNNER_TEMP\mesa"
+          cmake -A x64 -B build -S . -Wno-dev "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" "-DSPACECAL_VERSION=${{ steps.tag.outputs.version }}" "-DSPACECAL_CHANNEL=${{ steps.tag.outputs.channel }}" -DSPACECAL_BUILD_TESTS=OFF
           if ($LASTEXITCODE -ne 0) { throw "configure failed ($LASTEXITCODE)" }
-          cmake --build build --config Release
+          cmake --build build --config Release --parallel 4 -- -p:CL_MPCount=2
           if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
-          ctest --test-dir build -C Release --output-on-failure
-          if ($LASTEXITCODE -ne 0) { throw "tests failed ($LASTEXITCODE)" }
 
       - name: Install NSIS
         uses: RealWhyKnot/workflows/setup-nsis@v1
