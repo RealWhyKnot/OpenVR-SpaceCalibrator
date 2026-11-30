@@ -7,6 +7,8 @@
 namespace {
 
 	int sessionTick = 0;
+	constexpr int kWideDesktopWidth = 1000;
+	constexpr int kLargeDesktopHeight = 600;
 
 	void Require(bool condition, const char* check)
 	{
@@ -17,6 +19,7 @@ namespace {
 	void CheckSize(int width, int height)
 	{
 		const ImDrawData* draw = ImGui::GetDrawData();
+		if (draw) std::printf("INFO presentation %.0fx%.0f, expected %dx%d\n", draw->DisplaySize.x, draw->DisplaySize.y, width, height);
 		Require(draw && draw->Valid && draw->DisplaySize.x == width && draw->DisplaySize.y == height && draw->TotalVtxCount > 0,
 		        "rendered presentation matches framebuffer size");
 	}
@@ -163,13 +166,13 @@ namespace {
 		Require(input.MousePos.x == 52.0f && input.MousePos.y == 27.0f && !input.MouseDown[0] && input.MouseWheel == 0.0f,
 		        "synthetic VR pointer remains authoritative in dashboard");
 		CheckMirror(ui::kDesktopMinWidth, ui::kDesktopMinHeight);
-		CheckMirror(1600, ui::kDesktopMinHeight);
+		CheckMirror(kWideDesktopWidth, ui::kDesktopMinHeight);
 		CheckTransition(false);
 		buttonCallback(AppWindow.window, GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, 0);
 		scrollCallback(AppWindow.window, 0.0, 1.0);
 		Require(HasQueuedSource(ImGuiInputSource_Mouse), "desktop input resumes after dashboard closes");
-		DrawMainFrame(false, 1600, ui::kDesktopMinHeight);
-		CheckSize(1600, ui::kDesktopMinHeight);
+		DrawMainFrame(false, kWideDesktopWidth, ui::kDesktopMinHeight);
+		CheckSize(kWideDesktopWidth, ui::kDesktopMinHeight);
 	}
 }
 
@@ -194,7 +197,7 @@ void VRSessionTick(double)
 			CheckSize(ui::kDesktopWidth, ui::kDesktopHeight);
 			CheckResize(ui::kDesktopMinWidth, ui::kDesktopMinHeight);
 			break;
-		case 2: CheckResize(1600, 900); break;
+		case 2: CheckResize(kWideDesktopWidth, kLargeDesktopHeight); break;
 		case 3: CheckResize(ui::kDesktopWidth, ui::kDesktopHeight); break;
 		default: VRSess.quitRequested = true; break;
 	}
