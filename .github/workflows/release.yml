@@ -74,7 +74,7 @@ jobs:
         run: |
           cmake -A x64 -B build -S . -Wno-dev "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" "-DSPACECAL_VERSION=${{ steps.tag.outputs.version }}" "-DSPACECAL_CHANNEL=${{ steps.tag.outputs.channel }}" -DSPACECAL_BUILD_TESTS=OFF
           if ($LASTEXITCODE -ne 0) { throw "configure failed ($LASTEXITCODE)" }
-          cmake --build build --config Release --parallel 4 -- -p:CL_MPCount=2
+          cmake --build build --config Release --parallel 4 -- '-p:CL_MPCount=2'
           if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
 
       - name: Install NSIS

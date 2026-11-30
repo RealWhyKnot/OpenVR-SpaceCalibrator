@@ -85,7 +85,15 @@ jobs:
         run: |
           ./.github/scripts/Test-AssertNoUpstreamReferences.ps1
 
+      - name: Restore software OpenGL
+        id: mesa-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\mesa
+          key: mesa-${{ runner.os }}-${{ hashFiles('.github/scripts/Install-SoftwareOpenGL.ps1') }}
+
       - name: Install software OpenGL for tests
+        if: steps.mesa-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           ./.github/scripts/Install-SoftwareOpenGL.ps1 -OutDir "$env:RUNNER_TEMP\mesa"
@@ -99,7 +107,7 @@ jobs:
       - name: Build
         shell: pwsh
         run: |
-          cmake --build build --config Release --parallel 4 -- -p:CL_MPCount=2
+          cmake --build build --config Release --parallel 4 -- '-p:CL_MPCount=2'
           if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
 
       - name: Test
