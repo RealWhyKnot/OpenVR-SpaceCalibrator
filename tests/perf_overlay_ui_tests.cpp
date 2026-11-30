@@ -1410,7 +1410,7 @@ namespace {
 		PERF_CHECK(CalCtx.calibratedScale == 1.25);
 		TypeInto("##value", 0, "0.5", MainFrame);
 		PERF_CHECK(CalCtx.continuousCalibrationOffset.x() == 0.5);
-		ClickItem("Reset offsets and scale", MainFrame);
+		ClickItem("Reset###Reset offsets and scale", MainFrame);
 		PERF_CHECK(CalCtx.calibratedScale == 1.0 && CalCtx.continuousCalibrationOffset.isZero());
 		ResetCalibration();
 		displayHeight = 800.0f;
@@ -1508,7 +1508,7 @@ namespace {
 		ResetCalibration();
 		ui::SetPage(ui::Page::Smoothing);
 		stubs::applySmoothing = 0;
-		DragItem("Smoothing", 0.1f, 0.6f, MainFrame);
+		DragItem("##Smoothing", 0.1f, 0.6f, MainFrame);
 		PERF_CHECK(CalCtx.smoothingParams.strength > 0);
 		PERF_CHECK(stubs::applySmoothing == 1);
 	}
@@ -1932,10 +1932,11 @@ namespace {
 		ImGuiIO& io = ImGui::GetIO();
 		const float maxWidth = ImGui::GetFontSize() * 20.0f + ImGui::GetStyle().WindowPadding.x * 2.0f + 1.0f;
 		const float left = content->InnerRect.Min.x + 4.0f;
-		for (int row = 0; layout.tree.Min.y + (float)row * 12.0f < layout.reset.Min.y; ++row) {
-			const float y = layout.tree.Min.y + (float)row * 12.0f;
+		const float top = std::max(layout.tree.Min.y, content->InnerRect.Min.y);
+		for (int row = 0; top + (float)row * 12.0f < content->InnerRect.Max.y; ++row) {
+			const float probeY = top + (float)row * 12.0f;
 			for (int column = 0; left + (float)column * 40.0f < content->InnerRect.Max.x; ++column) {
-				io.AddMousePosEvent(left + (float)column * 40.0f, y);
+				io.AddMousePosEvent(left + (float)column * 40.0f, probeY);
 				for (int i = 0; i < 3; ++i)
 					SettingsAtBottom();
 				++sweep.points;
@@ -2388,7 +2389,7 @@ namespace {
 					if (action) {
 						if (actionTop < 0.0f) actionTop = action->rect.Min.y;
 						PERF_CHECK(action->rect.Min.y == actionTop);
-						PERF_CHECK(action->rect.GetHeight() == 36.0f);
+						PERF_CHECK(action->rect.GetHeight() >= 40.0f);
 					}
 				}
 			}

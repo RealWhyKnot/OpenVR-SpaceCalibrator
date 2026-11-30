@@ -244,12 +244,6 @@ static void BuildDeviceSelection(const VRState& state, int& initialSelected, con
 		ImGui::PopStyleColor();
 		return;
 	}
-	char header[256];
-	snprintf(header, sizeof header, "Devices from: %s", GetPrettyTrackingSystemName(system));
-	ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.5f, 0.5f, 0.5f, 1));
-	ui::TextFit(header, ImGui::GetContentRegionAvail().x);
-	ImGui::PopStyleColor();
-
 	if (selected != -1) {
 		bool matched = false;
 		for (auto& device : state.devices) {
@@ -344,8 +338,8 @@ void BuildDeviceSelections(const VRState& state)
 	DeviceSelection& selection = PendingSelection();
 
 	ImGuiStyle& style = ImGui::GetStyle();
-	ImVec2 paneSize((ImGui::GetWindowContentRegionWidth() - style.ItemSpacing.x) * 0.5f,
-	                ImGui::GetTextLineHeightWithSpacing() * 5 + style.ItemSpacing.y * 4);
+	const ImVec2 paneSize((ImGui::GetWindowContentRegionWidth() - style.ItemSpacing.x) * 0.5f,
+	                      2.0f * style.WindowPadding.y + 5.0f * ImGui::GetTextLineHeightWithSpacing() - style.ItemSpacing.y);
 
 	const ImVec2 panePadding(style.FramePadding.x, style.WindowPadding.y);
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, panePadding);
@@ -362,8 +356,9 @@ void BuildDeviceSelections(const VRState& state)
 	BuildDeviceSelection(state, selection.targetID, selection.targetTrackingSystem, selection.targetStandby);
 	ImGui::EndChild();
 
+	ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
 	ui::BeginDisabledLook(VRSess.state != VRConnectionState::Connected || selection.referenceID < 0 || selection.targetID < 0);
-	if (ImGui::Button("Identify devices", ImVec2(ImGui::GetWindowContentRegionWidth(), ImGui::GetTextLineHeightWithSpacing() + 4.0f))) {
+	if (ImGui::Button("Identify devices")) {
 		const double now = ImGui::GetTime();
 		identify.active = true;
 		identify.startedAt = now;
@@ -373,6 +368,7 @@ void BuildDeviceSelections(const VRState& state)
 		RequestImmediateRedraw();
 	}
 	ui::EndDisabledLook();
+	ImGui::PopStyleColor();
 }
 
 void TickIdentifyPulses()

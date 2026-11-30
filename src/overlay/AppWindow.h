@@ -7,8 +7,7 @@ struct AppWindowState
 	GLFWwindow* window = nullptr;
 	unsigned int fbo = 0;
 	unsigned int fboTexture = 0;
-	int fboWidth = 0;
-	int fboHeight = 0;
+	bool dashboardActive = false;
 };
 
 extern AppWindowState AppWindow;

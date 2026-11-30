@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "ui/UiCommon.h"
+#include "ui/Presentation.h"
 #include "ui/Widgets.h"
 #include "Calibration.h"
 #include "PoseFilter.h"
@@ -9,22 +10,24 @@
 #include <imgui/imgui.h>
 #include "imgui_extensions.h"
 
+#include <algorithm>
+#include <cstdio>
 #include <string>
-#include <vector>
 
 static void SmoothingTooltip(const char* text, const char* why = "")
 {
 	if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-		ImGui::SetTooltip("%s%s", text, why);
+		ui::Tooltip((std::string(text) + why).c_str(), ImGuiHoveredFlags_AllowWhenDisabled);
 	}
 }
 
-void DrawSmoothingPanel(ImVec2 panel_size)
+static void DrawTrackerSmoothing()
 {
-	ImGui::BeginGroupPanel("Tracker smoothing", panel_size);
+	ImGui::BeginGroupPanel("Tracker smoothing", ImVec2(-1.0f, 0.0f));
 
 	int strength = CalCtx.smoothingParams.strength;
-	ImGui::SliderInt("Smoothing", &strength, 0, 100, strength > 0 ? "%d%%" : "off", ImGuiSliderFlags_AlwaysClamp);
+	ImGui::SetNextItemWidth(std::min(272.0f, ImGui::GetContentRegionAvail().x));
+	ImGui::SliderInt("##Smoothing", &strength, 0, 100, strength > 0 ? "%d%%" : "Off", ImGuiSliderFlags_AlwaysClamp);
 	bool changed = ImGui::IsItemDeactivatedAfterEdit();
 	ui::Tooltip("Steadies trackers in the calibrated space. 0 is off. Higher is calmer at rest; fast movement stays responsive. "
 	            "Applies now and saves with the profile.",
@@ -45,16 +48,19 @@ static bool StickStrengthSlider(uint16_t& pushMs, bool locked, const char* why)
 {
 	using namespace spacecal::stick_settings;
 	int percent = StrengthForPushMs(pushMs);
-	ImGui::SetNextItemWidth(-FLT_MIN);
+	ImGui::SetNextItemWidth(std::min(240.0f, ImGui::GetContentRegionAvail().x));
 	if (ImGui::SliderInt("##strength", &percent, kPercentStep, 100, pushMs > 0 ? "%d%%" : "no build-up", ImGuiSliderFlags_AlwaysClamp)) {
 		pushMs = PushMsForStrength(SnapPercent(percent));
 	}
 	const bool changed = ImGui::IsItemDeactivatedAfterEdit();
 	if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
 		const double fullSeconds = spacecal::stick::kMaxPushSeconds;
-		ImGui::SetTooltip("How gently speed builds up when you push the stick.\n"
-		                  "Higher takes longer to reach %s: 50%% takes %.0f s, 100%% takes %.0f s.%s",
-		                  locked ? "the locked speed" : "full speed", fullSeconds * 0.5, fullSeconds, why);
+		char tooltip[256];
+		std::snprintf(tooltip, sizeof tooltip,
+		              "How gently speed builds up when you push the stick.\n"
+		              "Higher takes longer to reach %s: 50%% takes %.0f s, 100%% takes %.0f s.",
+		              locked ? "the locked speed" : "full speed", fullSeconds * 0.5, fullSeconds);
+		SmoothingTooltip(tooltip, why);
 	}
 	return changed;
 }
@@ -63,7 +69,7 @@ static bool StickLockedSlider(uint8_t& lockedPct, bool turning, const char* why)
 {
 	using namespace spacecal::stick_settings;
 	int percent = ClampLockedPercent(lockedPct);
-	ImGui::SetNextItemWidth(-FLT_MIN);
+	ImGui::SetNextItemWidth(std::min(240.0f, ImGui::GetContentRegionAvail().x));
 	if (ImGui::SliderInt("##locked", &percent, kMinLockedPercent, 100, "%d%% speed", ImGuiSliderFlags_AlwaysClamp)) {
 		lockedPct = ClampLockedPercent(SnapPercent(percent));
 	}
@@ -83,14 +89,14 @@ static bool StickModePicker(bool& locked, const char* why)
 	static const char* kModeNote = "Build up: speed rises the longer you hold the stick.\n"
 	                               "Locked: speed builds up the same way, then levels off at the speed you set.";
 	int mode = locked ? 1 : 0;
-	ImGui::SetNextItemWidth(-FLT_MIN);
+	ImGui::SetNextItemWidth(std::min(240.0f, ImGui::GetContentRegionAvail().x));
 	const bool changed = ImGui::Combo("##mode", &mode, "Build up\0Locked\0");
 	if (changed) locked = mode == 1;
 	SmoothingTooltip(kModeNote, why);
 	return changed;
 }
 
-void DrawStickSmoothingPanel(ImVec2 panel_size)
+static void DrawStickSmoothing()
 {
 	static const char* kStickLabels[2] = {"Left stick", "Right stick"};
 	static const char* kStickNotes[2] = {
@@ -99,7 +105,7 @@ void DrawStickSmoothingPanel(ImVec2 panel_size)
 	    "With snap turning, the build-up makes each snap fire later, and a low Locked speed can stop snaps firing."};
 	static const char* kTurnOnFirst = "\nTurn this stick on first.";
 
-	ImGui::BeginGroupPanel("Joystick acceleration", panel_size);
+	ImGui::BeginGroupPanel("Joystick acceleration", ImVec2(-1.0f, 0.0f));
 
 	bool dirty = false;
 	if (ImGui::BeginTable("stick_grid", 2, ImGuiTableFlags_SizingStretchSame)) {
@@ -135,14 +141,44 @@ void DrawStickSmoothingPanel(ImVec2 panel_size)
 	ImGui::EndGroupPanel();
 }
 
-void DrawFingerSmoothingPanel(ImVec2 panel_size)
+static void DrawFingerSmoothing()
 {
-	ImGui::BeginGroupPanel("Index finger smoothing", panel_size);
+	ImGui::BeginGroupPanel("Index finger smoothing", ImVec2(-1.0f, 0.0f));
 	int strength = CalCtx.fingerSmoothing.strength;
-	ImGui::SliderInt("Strength##fingers", &strength, 0, 100, strength > 0 ? "%d%%" : "Off", ImGuiSliderFlags_AlwaysClamp);
+	ImGui::SetNextItemWidth(std::min(272.0f, ImGui::GetContentRegionAvail().x));
+	ImGui::SliderInt("##fingers", &strength, 0, 100, strength > 0 ? "%d%%" : "Off", ImGuiSliderFlags_AlwaysClamp);
 	const bool changed = ImGui::IsItemDeactivatedAfterEdit();
 	SmoothingTooltip("Higher strength steadies finger movement on Valve Index controllers.");
 	CalCtx.fingerSmoothing.strength = static_cast<uint8_t>(strength);
 	if (changed) ApplySmoothingSettings();
 	ImGui::EndGroupPanel();
+}
+
+void DrawSmoothingPage()
+{
+	ui::TextHeading("Smoothing");
+	const float width = ImGui::GetContentRegionAvail().x;
+	const bool sideBySide = width >= 648.0f;
+	ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(ui::kSectionGap * 0.5f, 0.0f));
+	if (ImGui::BeginTable("Smoothing sections", 2, ImGuiTableFlags_NoPadOuterX)) {
+		if (sideBySide)
+			ImGui::TableSetupColumn("Tracking", ImGuiTableColumnFlags_WidthFixed, std::clamp(width * 0.4f, 276.0f, 360.0f));
+		else
+			ImGui::TableSetupColumn("Tracking", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableSetupColumn("Other smoothing", ImGuiTableColumnFlags_WidthStretch);
+		ImGui::TableNextColumn();
+		DrawTrackerSmoothing();
+		if (sideBySide) {
+			ImGui::Spacing();
+			DrawFingerSmoothing();
+		}
+		ImGui::TableNextColumn();
+		if (sideBySide)
+			DrawStickSmoothing();
+		else
+			DrawFingerSmoothing();
+		ImGui::EndTable();
+	}
+	ImGui::PopStyleVar();
+	if (!sideBySide) DrawStickSmoothing();
 }
