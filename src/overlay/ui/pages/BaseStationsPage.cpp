@@ -1,15 +1,14 @@
 #include "stdafx.h"
 #include "ui/UiCommon.h"
-#include "ui/IconGlyphs.h"
 #include "ui/Style.h"
 #include "ui/Widgets.h"
 #include "basestations/BaseStationsController.h"
 
 #include <imgui/imgui.h>
-#include "imgui_extensions.h"
 
 #include <openvr.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <map>
 #include <string>
@@ -41,23 +40,17 @@ namespace {
 
 	std::string ChannelMoveText(const Station& station, uint8_t channel)
 	{
-		char text[160];
-		if (station.channel >= 1 && station.channel <= 16) {
-			snprintf(text, sizeof text, "%s moves from channel %u to channel %u.", StationName(station).c_str(), (unsigned)station.channel,
-			         (unsigned)channel);
-		}
-		else {
-			snprintf(text, sizeof text, "%s moves to channel %u.", StationName(station).c_str(), (unsigned)channel);
-		}
-		return text;
+		std::string text = StationName(station) + " moves";
+		if (station.channel >= 1 && station.channel <= 16) text += " from channel " + std::to_string(station.channel);
+		return text + " to channel " + std::to_string(channel) + ".";
 	}
 
 	ImVec4 ToneColor(StatusTone tone)
 	{
 		switch (tone) {
-			case StatusTone::Ok: return ImVec4(0.35f, 0.85f, 0.45f, 1.0f);
-			case StatusTone::Pending: return ImVec4(1.0f, 0.75f, 0.3f, 1.0f);
-			case StatusTone::Error: return ImVec4(0.9f, 0.4f, 0.4f, 1.0f);
+			case StatusTone::Ok: return ui::StatusColor(ui::NoteTone::Ok);
+			case StatusTone::Pending: return ui::StatusColor(ui::NoteTone::Pending);
+			case StatusTone::Error: return ui::StatusColor(ui::NoteTone::Error);
 			case StatusTone::Info: return ImVec4(0.55f, 0.75f, 1.0f, 1.0f);
 			default: return ImVec4(0.72f, 0.72f, 0.72f, 1.0f);
 		}
@@ -97,11 +90,8 @@ namespace {
 		return active;
 	}
 
-	void DrawChannelGrid(BaseStationsController& ctl, const Station& station, const std::map<uint8_t, std::string>& occupancy)
+	void DrawChannelGrid(const Station& station, const std::map<uint8_t, std::string>& occupancy)
 	{
-		ui::GroupGap();
-		ImGui::TextUnformatted("Channel");
-		Tooltip("Every 2.0 station in the room needs its own channel.");
 		ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, kChannelButtonSize * 0.5f);
 		for (uint8_t ch = 1; ch <= 16; ++ch) {
 			if (((ch - 1) % 8) != 0) ImGui::SameLine();
@@ -129,11 +119,12 @@ namespace {
 					break;
 				}
 				case ChannelSlot::Free:
-					if (ImGui::Button(label, size)) {
+					if (ui::ActionButton(label, ui::ActionKind::Secondary, size)) {
 						pendingChannel.open = true;
 						pendingChannel.serial = station.serial;
 						pendingChannel.channel = ch;
 						pendingChannel.text = ChannelMoveText(station, ch);
+						ImGui::CloseCurrentPopup();
 					}
 					break;
 			}
@@ -141,92 +132,104 @@ namespace {
 		ImGui::PopStyleVar();
 	}
 
-	void DrawNicknameRow(BaseStationsController& ctl, const Station& station)
+	void DrawNicknameEditor(BaseStationsController& ctl, const Station& station, bool focus)
 	{
-		ui::GroupGap();
-		if (nickEditSerial != station.serial) {
-			if (ImGui::Button(ICON_MI_EDIT " Edit name")) {
-				nickEditSerial = station.serial;
-				snprintf(nickBuffer, sizeof nickBuffer, "%s", station.nickname.c_str());
-			}
-			Tooltip("Set a nickname for this station.");
-			return;
-		}
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextUnformatted("Station name");
+		ImGui::SameLine();
+		if (focus) ImGui::SetKeyboardFocusHere();
 		ImGui::SetNextItemWidth(240.0f);
 		const bool entered = ImGui::InputTextWithHint("##nickname", station.serial.c_str(), nickBuffer, sizeof nickBuffer,
 		                                              ImGuiInputTextFlags_EnterReturnsTrue);
 		ImGui::SameLine();
-		const bool saved = ImGui::Button(ICON_MI_SAVE " Save");
-		if (entered || saved) {
-			ctl.SetNickname(station.serial, nickBuffer);
-			nickEditSerial.clear();
-		}
+		const bool saved = ui::ActionButton("Save name", ui::ActionKind::Primary);
+		ImGui::SameLine();
+		const bool canceled = ui::ActionButton("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape);
+		if (entered || saved) ctl.SetNickname(station.serial, nickBuffer);
+		if (entered || saved || canceled) nickEditSerial.clear();
 	}
 
-	void DrawStationCard(BaseStationsController& ctl, const Station& station, const std::map<uint8_t, std::string>& occupancy)
+	void DrawStationPanel(BaseStationsController& ctl, const Station& station, const std::map<uint8_t, std::string>& occupancy,
+	                      bool bluetoothFailed)
 	{
 		ImGui::PushID(station.serial.c_str());
-		if (ui::BeginCard("station")) {
-			const std::string title = station.nickname.empty() ? station.serial : station.nickname;
-			ImGui::PushFont(ui::fontHeading);
-			ui::TextFit(title.c_str(), ImGui::GetContentRegionAvail().x);
-			ImGui::PopFont();
-
-			ui::PillText(station.kind == StationKind::V1   ? "1.0"
-			             : station.kind == StationKind::V2 ? "2.0"
-			                                               : "?",
-			             ToneColor(StatusTone::Info));
-			if (station.isFaulty) {
-				ImGui::SameLine();
-				ui::PillText("Faulty", ToneColor(StatusTone::Error));
-				Tooltip("The station is advertising a fault (red status light).");
-			}
-			if (station.seenBySteamVr) {
-				ImGui::SameLine();
-				ui::PillText("Used by SteamVR", ToneColor(StatusTone::Ok));
-			}
-			ImGui::SameLine();
-			const StatusLabel power = PowerStateBadge(station);
-			ui::PillText(power.label, ToneColor(power.tone));
-
-			const bool unseen = !station.seenByBle;
+		if (ui::BeginPanel("station")) {
+			const bool unseen = bluetoothFailed || !station.seenByBle;
 			const bool notV2 = station.kind != StationKind::V2;
+			const StatusLabel power = station.isFaulty     ? StatusLabel{"Fault reported", StatusTone::Error}
+			                          : bluetoothFailed    ? StatusLabel{"Bluetooth unavailable", StatusTone::Idle}
+			                          : !station.seenByBle ? StatusLabel{"Not seen over Bluetooth", StatusTone::Idle}
+			                                               : PowerStateBadge(station);
+			const char* model = station.kind == StationKind::V1 ? "1.0" : notV2 ? "" : "2.0";
+			std::string details = model;
+			if (station.seenBySteamVr) {
+				if (!details.empty()) details += "  ·  ";
+				details += "Used by SteamVR";
+			}
+			const float statusWidth = ImGui::CalcTextSize(power.label).x;
+			const float detailsWidth = details.empty() ? 0.0f : ImGui::CalcTextSize(details.c_str()).x + 16.0f;
+			const float statusLeft = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x - statusWidth;
+			const std::string title = StationName(station);
+			ImGui::PushFont(ui::fontSection);
+			ui::TextFit(title.c_str(), ImGui::GetContentRegionAvail().x - statusWidth - detailsWidth - 16.0f);
+			ImGui::PopFont();
+			if (!details.empty()) {
+				ImGui::SameLine(0.0f, 16.0f);
+				ImGui::TextDisabled("%s", details.c_str());
+			}
+			ui::SameLineAt(statusLeft);
+			ImGui::TextColored(ToneColor(power.tone), "%s", power.label);
+			if (station.isFaulty) Tooltip("The station is reporting a fault.");
 
 			ui::BeginDisabledLook(unseen);
-			if (ImGui::Button(ICON_MI_POWER " Wake")) ctl.RequestPower(station, PowerCommand::Wake);
+			if (ui::ActionButton("Wake")) ctl.RequestPower(station, PowerCommand::Wake);
 			ui::EndDisabledLook();
-			if (unseen) Tooltip("Not seen over Bluetooth yet.");
-
+			if (unseen) Tooltip("Station unavailable over Bluetooth.");
 			ImGui::SameLine();
 			ui::BeginDisabledLook(unseen || notV2 || !station.standbySupported);
-			if (ImGui::Button(ICON_MI_HISTORY " Standby")) ctl.RequestPower(station, PowerCommand::Standby);
+			if (ui::ActionButton("Standby")) ctl.RequestPower(station, PowerCommand::Standby);
 			ui::EndDisabledLook();
-			Tooltip(unseen ? "Not seen over Bluetooth yet." : "Standby needs a 2.0 station on current firmware.");
-
+			Tooltip(unseen ? "Station unavailable over Bluetooth." : "Standby requires a 2.0 station on current firmware.");
 			ImGui::SameLine();
 			ui::BeginDisabledLook(unseen);
-			if (ImGui::Button(ICON_MI_BEDTIME " Sleep")) ctl.RequestPower(station, PowerCommand::Sleep);
+			if (ui::ActionButton("Sleep")) ctl.RequestPower(station, PowerCommand::Sleep);
 			ui::EndDisabledLook();
-			if (unseen) Tooltip("Not seen over Bluetooth yet.");
-
+			if (unseen) Tooltip("Station unavailable over Bluetooth.");
 			ImGui::SameLine();
 			ui::BeginDisabledLook(unseen || notV2);
-			if (ImGui::Button(ICON_MI_LIGHTBULB " Identify")) ctl.RequestIdentify(station);
+			if (ui::ActionButton("Identify")) ctl.RequestIdentify(station);
 			ui::EndDisabledLook();
-			Tooltip(unseen ? "Not seen over Bluetooth yet." : "Identify needs a 2.0 station.");
-
-			if (station.kind == StationKind::V2) DrawChannelGrid(ctl, station, occupancy);
-			DrawNicknameRow(ctl, station);
+			Tooltip(unseen ? "Station unavailable over Bluetooth." : "Flash the status light on a 2.0 station.");
+			if (!notV2) {
+				ImGui::SameLine();
+				const std::string channel = station.channel ? "Channel " + std::to_string(station.channel) : "Set channel";
+				ui::BeginDisabledLook(unseen);
+				if (ui::ActionButton((channel + "###Station channel").c_str())) ImGui::OpenPopup("Station channel");
+				ui::EndDisabledLook();
+				Tooltip(unseen ? "Station unavailable over Bluetooth." : "Assign a unique tracking channel.");
+				if (ImGui::BeginPopup("Station channel")) {
+					ui::SectionHeading("Choose a channel");
+					ImGui::BeginDisabled(unseen);
+					DrawChannelGrid(station, occupancy);
+					ImGui::EndDisabled();
+					ImGui::EndPopup();
+				}
+			}
+			ImGui::SameLine();
+			const bool rename = ui::ActionButton("Rename");
+			if (rename) {
+				nickEditSerial = station.serial;
+				snprintf(nickBuffer, sizeof nickBuffer, "%s", station.nickname.c_str());
+			}
+			if (nickEditSerial == station.serial) DrawNicknameEditor(ctl, station, rename);
 		}
-		ui::EndCard();
+		ui::EndPanel();
 		ImGui::PopID();
-		ImGui::Spacing();
 	}
 
 	void DrawAutomationSettings(BaseStationsController& ctl)
 	{
 		auto& automation = ctl.Settings().automation;
-		ui::TextHeading("Power automation");
 		bool changed = false;
 		changed |= ImGui::Checkbox("Enable power automation", &automation.powerManagement);
 		Tooltip("Turns on the options below. Not recommended if other SteamVR PCs share these stations.");
@@ -237,16 +240,13 @@ namespace {
 			changed |= ImGui::Checkbox("Power down on SteamVR exit", &automation.sleepOnExit);
 			Tooltip("Powers stations down when SteamVR closes. Only runs in sessions where Wake on SteamVR start fired.");
 			changed |= ImGui::Checkbox("Use standby instead of sleep", &automation.useStandby);
-			Tooltip("Power down and Sleep all use standby. Standby wakes faster but needs 2.0 stations on current firmware; others "
-			        "fall back to sleep.");
+			Tooltip("Use standby for automatic and manual power-down. Stations that lack standby still use sleep.");
 			ImGui::Unindent(ui::CheckboxLabelIndent());
 		}
 		if (changed) ctl.SaveSettings();
 
 		if (automation.powerManagement && SteamVrNativePowerManagementLooksActive()) {
-			ui::Note("power_conflict", ui::NoteTone::Pending,
-			         "SteamVR also manages station power. Turn off Enable power automation here, or base station power management in "
-			         "SteamVR.");
+			ui::Note("power_conflict", ui::NoteTone::Pending, "SteamVR also manages power. Turn off power automation here or in SteamVR.");
 		}
 	}
 
@@ -257,40 +257,56 @@ void DrawBaseStationsPage()
 	auto& ctl = BaseStationsController::Get();
 	ctl.EnsureStarted();
 
-	ui::TextHeading("Base stations");
-
+	const auto& stations = ctl.Stations();
 	const bool bluetoothFailed = ctl.BluetoothFailed();
+	const bool canControl = !bluetoothFailed && std::ranges::any_of(stations, &Station::seenByBle);
+	const bool standby = ctl.Settings().automation.useStandby;
+	const char* powerDown = standby ? "Standby all###Sleep all" : "Sleep all###Sleep all";
+	const auto& style = ImGui::GetStyle();
+	const float actionsWidth = ImGui::CalcTextSize("Wake all").x + ImGui::CalcTextSize(powerDown, nullptr, true).x +
+	                           ImGui::CalcTextSize("Power automation").x + 6.0f * style.FramePadding.x + 2.0f * style.ItemSpacing.x;
+	const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+	ImGui::BeginGroup();
+	ui::TextHeading("Base stations");
+	ImGui::EndGroup();
+	ui::SameLineAt(right - actionsWidth);
+	ui::BeginDisabledLook(!canControl);
+	if (ui::ActionButton("Wake all", ui::ActionKind::Primary)) ctl.RequestPowerAll(PowerCommand::Wake);
+	if (!canControl) Tooltip("Waiting for stations over Bluetooth.");
+	ImGui::SameLine();
+	if (ui::ActionButton(powerDown)) ctl.RequestPowerAll(standby ? PowerCommand::Standby : PowerCommand::Sleep);
+	if (!canControl) Tooltip("Waiting for stations over Bluetooth.");
+	ui::EndDisabledLook();
+	ImGui::SameLine();
+	if (ui::ActionButton("Power automation")) ImGui::OpenPopup("Power automation");
+	const ImVec2 screen = ImGui::GetIO().DisplaySize;
+	ImGui::SetNextWindowPos(ImVec2(screen.x * 0.5f, screen.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+	ImGui::SetNextWindowSize(ImVec2(480.0f, 0.0f), ImGuiCond_Always);
+	if (ImGui::BeginPopupModal("Power automation", nullptr,
+	                           ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove)) {
+		DrawAutomationSettings(ctl);
+		if (ui::ActionButton("Close") || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+		ImGui::EndPopup();
+	}
+
 	if (bluetoothFailed) {
 		ui::Note("bluetooth_failed", ui::NoteTone::Error,
-		         "Bluetooth LE is off or missing. Turn it on in Windows or plug in an adapter, then restart Space Calibrator.");
-		ImGui::Spacing();
+		         "Bluetooth is unavailable. Turn it on or connect an adapter, then restart Space Calibrator.");
 	}
-
-	ui::BeginDisabledLook(bluetoothFailed);
-	if (ImGui::Button(ICON_MI_POWER " Wake all")) ctl.RequestPowerAll(PowerCommand::Wake);
-	ui::EndDisabledLook();
-	Tooltip(bluetoothFailed ? "Needs Bluetooth LE." : "Wake every station in range.");
-	ImGui::SameLine();
-	ui::BeginDisabledLook(bluetoothFailed);
-	if (ImGui::Button(ICON_MI_BEDTIME " Sleep all")) {
-		ctl.RequestPowerAll(ctl.Settings().automation.useStandby ? PowerCommand::Standby : PowerCommand::Sleep);
-	}
-	ui::EndDisabledLook();
-	Tooltip(bluetoothFailed ? "Needs Bluetooth LE." : "Power down every station in range.");
-	ImGui::Spacing();
-
-	const auto& stations = ctl.Stations();
-	if (stations.empty() && !bluetoothFailed) {
-		ImGui::TextDisabled("Listening for base stations over Bluetooth...");
-		ImGui::Spacing();
+	else if (stations.empty()) {
+		ImGui::TextDisabled("Looking for base stations over Bluetooth...");
 	}
 
 	const auto conflicts = ConflictingChannels(stations);
 	if (!conflicts.empty()) {
 		bool fixClicked = false;
 		if (ui::BeginNote("channel_conflict", ui::NoteTone::Error)) {
-			ui::TextWrapped("Some 2.0 stations share a channel and can't both track. Fix channels moves them to free ones.");
-			fixClicked = ImGui::Button("Fix channels");
+			const float buttonWidth = ImGui::CalcTextSize("Fix channels").x + 2.0f * style.FramePadding.x;
+			const float buttonLeft = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x - buttonWidth;
+			ImGui::AlignTextToFramePadding();
+			ImGui::TextUnformatted("Some 2.0 stations share a tracking channel.");
+			ui::SameLineAt(buttonLeft);
+			fixClicked = ui::ActionButton("Fix channels", ui::ActionKind::Primary);
 			ui::EndNote();
 		}
 		if (fixClicked) {
@@ -326,7 +342,7 @@ void DrawBaseStationsPage()
 
 	const auto occupancy = ChannelOccupancy(stations);
 	for (const Station& station : stations) {
-		DrawStationCard(ctl, station, occupancy);
+		DrawStationPanel(ctl, station, occupancy, bluetoothFailed);
 	}
 
 	if (pendingChannel.open) {
@@ -336,7 +352,4 @@ void DrawBaseStationsPage()
 	if (ui::ConfirmPopup("Change channel?", pendingChannel.text.c_str(), "Change channel")) {
 		ctl.RequestChannel(pendingChannel.serial, pendingChannel.channel);
 	}
-
-	ImGui::Spacing();
-	DrawAutomationSettings(ctl);
 }

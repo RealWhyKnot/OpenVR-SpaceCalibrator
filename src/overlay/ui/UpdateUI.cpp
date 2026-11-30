@@ -6,7 +6,6 @@
 #include "Version.h"
 
 #include <imgui/imgui.h>
-#include "imgui_extensions.h"
 
 #include <cstdio>
 #include <string>
@@ -59,17 +58,17 @@ void DrawUpdatePrompt()
 	ImGui::Separator();
 	ImGui::Spacing();
 	const ImVec2 button((ImGui::GetContentRegionAvail().x - style.ItemSpacing.x * 2.0f) / 3.0f, 0.0f);
-	if (ImGui::Button("Later", button)) {
+	if (ui::ActionButton("Later", ui::ActionKind::Secondary, button) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
 		UpdaterCtx.Later();
 		ImGui::CloseCurrentPopup();
 	}
 	ImGui::SameLine();
-	if (ImGui::Button("Skip this version", button)) {
+	if (ui::ActionButton("Skip this version", ui::ActionKind::Secondary, button)) {
 		UpdaterCtx.Skip();
 		ImGui::CloseCurrentPopup();
 	}
 	ImGui::SameLine();
-	if (ImGui::Button("Update", button)) {
+	if (ui::ActionButton("Update", ui::ActionKind::Primary, button)) {
 		UpdaterCtx.Update();
 		ImGui::CloseCurrentPopup();
 	}
@@ -77,32 +76,31 @@ void DrawUpdatePrompt()
 	ImGui::EndPopup();
 }
 
-void DrawUpdatesPanel(ImVec2 panel_size)
+void DrawUpdatesPanel()
 {
-	ImGui::BeginGroupPanel("Updates", panel_size);
-	bool dev = UpdaterCtx.Channel() == spacecal::UpdateChannel::Dev;
+	const bool dev = UpdaterCtx.Channel() == spacecal::UpdateChannel::Dev;
 	if (dev) {
-		ImGui::TextDisabled("dev build: update checks are off");
+		ui::SectionHeading("Updates");
+		ImGui::TextDisabled("Update checks are off in development builds.");
 	}
 	else {
-		if (ImGui::Checkbox("Check at startup", &UpdaterCtx.settings.checkOnStartup)) {
-			SaveUpdateSettings(UpdaterCtx.settings);
-		}
-		if (ImGui::Checkbox("Install automatically", &UpdaterCtx.settings.autoInstall)) {
-			SaveUpdateSettings(UpdaterCtx.settings);
-		}
-		ui::Tooltip("Updates install after SteamVR closes.");
+		ImGui::AlignTextToFramePadding();
+		ui::SectionHeading("Updates");
+		ImGui::SameLine();
 		ui::BeginDisabledLook(UpdaterCtx.state == UpdateState::Checking);
-		if (ImGui::Button("Check now")) {
+		if (ui::ActionButton("Check now")) {
 			UpdaterCtx.StartCheck(true);
 		}
 		ui::EndDisabledLook();
 		if (UpdaterCtx.state == UpdateState::Available) {
 			ImGui::SameLine();
-			if (ImGui::Button("Update")) {
+			if (ui::ActionButton("Update", ui::ActionKind::Primary)) {
 				UpdaterCtx.Update();
 			}
 		}
+		if (ImGui::Checkbox("Check at startup", &UpdaterCtx.settings.checkOnStartup)) SaveUpdateSettings(UpdaterCtx.settings);
+		if (ImGui::Checkbox("Install automatically", &UpdaterCtx.settings.autoInstall)) SaveUpdateSettings(UpdaterCtx.settings);
+		ui::Tooltip("Updates install after SteamVR closes.");
 		if (UpdaterCtx.state == UpdateState::Failed) {
 			ui::Note("update_failed", ui::NoteTone::Error, UpdateFailureNote(UpdaterCtx.error).c_str());
 		}
@@ -118,5 +116,4 @@ void DrawUpdatesPanel(ImVec2 panel_size)
 			ui::Note("update_last_run", ui::NoteTone::Pending, UpdaterCtx.lastRunNote.c_str());
 		}
 	}
-	ImGui::EndGroupPanel();
 }

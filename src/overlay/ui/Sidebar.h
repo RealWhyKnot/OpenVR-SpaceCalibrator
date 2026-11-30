@@ -15,7 +15,6 @@ namespace ui {
 	Page CurrentPage();
 	void SetPage(Page page);
 	void DrawNavigationBar(float width);
-	float ConnectionStatusWidth();
 	void DrawConnectionStatus();
 
 }

@@ -10,12 +10,8 @@
 #include <string>
 
 #include <imgui/imgui.h>
-#include "imgui_extensions.h"
 
 namespace {
-
-	const ImVec4 blockingColor(0.95f, 0.45f, 0.45f, 1.0f);
-	const ImVec4 warningColor(1.0f, 0.75f, 0.3f, 1.0f);
 
 	void OpenInExplorer(const std::string& path)
 	{
@@ -53,7 +49,7 @@ namespace {
 				ui::TextWrapped("SteamVR loads this one from its folder, so it can't be unregistered. Remove or rename the folder, or "
 				                "delete it from Settings.");
 				ImGui::PushID(static_cast<int>(i));
-				if (ImGui::Button("Open folder")) {
+				if (ui::ActionButton("Open folder")) {
 					OpenInExplorer(rival.path);
 				}
 				ImGui::PopID();
@@ -96,10 +92,9 @@ void DrawDriverConflictPanel()
 	if (ctx.report.tier == spacecal::ConflictTier::None) return;
 	if (!blocking && ctx.dismissed) return;
 
-	ImVec2 panel_size{ImGui::GetWindowContentRegionMax().x - ImGui::GetWindowContentRegionMin().x, 0};
-
-	ImGui::PushStyleColor(ImGuiCol_Text, blocking ? blockingColor : warningColor);
-	ImGui::BeginGroupPanel(blocking ? "Wrong Space Calibrator driver" : "Another Space Calibrator driver is installed", panel_size);
+	const auto tone = blocking ? ui::NoteTone::Error : ui::NoteTone::Pending;
+	ImGui::PushStyleColor(ImGuiCol_Text, ui::StatusColor(tone));
+	ui::SectionHeading(blocking ? "Wrong Space Calibrator driver" : "Another Space Calibrator driver is installed");
 	ImGui::PopStyleColor();
 
 	if (blocking && ctx.report.ownDriverStale) {
@@ -136,7 +131,7 @@ void DrawDriverConflictPanel()
 		ui::TextWrapped("Queued. The other driver is unregistered once SteamVR closes.");
 	}
 	else if (ctx.report.CanUnregister()) {
-		if (ImGui::Button("Unregister the other driver")) {
+		if (ui::ActionButton("Unregister the other driver", ui::ActionKind::Primary)) {
 			ctx.QueueUnregister();
 		}
 		if (ImGui::IsItemHovered(0)) {
@@ -145,17 +140,17 @@ void DrawDriverConflictPanel()
 		}
 		if (!blocking) {
 			ImGui::SameLine();
-			if (ImGui::Button("Not now")) {
+			if (ui::ActionButton("Not now")) {
 				ctx.dismissed = true;
 			}
 		}
 	}
 
 	if (!ctx.fixError.empty()) {
-		ImGui::PushStyleColor(ImGuiCol_Text, blockingColor);
+		ImGui::PushStyleColor(ImGuiCol_Text, ui::StatusColor(ui::NoteTone::Error));
 		ui::TextWrapped("%s", ctx.fixError.c_str());
 		ImGui::PopStyleColor();
 	}
 
-	ImGui::EndGroupPanel();
+	ImGui::Spacing();
 }

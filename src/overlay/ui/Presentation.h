@@ -10,5 +10,6 @@ namespace ui {
 	inline constexpr int kDashboardHeight = 480;
 	inline constexpr float kWorkAreaWidth = 1040.0f;
 	inline constexpr float kSectionGap = 16.0f;
+	inline constexpr float kPanelPaddingY = 12.0f;
 
 }

@@ -3,12 +3,13 @@
 #include "ui/Presentation.h"
 #include "ui/Widgets.h"
 #include "Calibration.h"
+#include "DriverConflictState.h"
+#include "ui/Sidebar.h"
 #include "PoseFilter.h"
 #include "StickSettings.h"
 #include "StickSmoothingMath.h"
 
 #include <imgui/imgui.h>
-#include "imgui_extensions.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -23,7 +24,7 @@ static void SmoothingTooltip(const char* text, const char* why = "")
 
 static void DrawTrackerSmoothing()
 {
-	ImGui::BeginGroupPanel("Tracker smoothing", ImVec2(-1.0f, 0.0f));
+	ui::SectionHeading("Tracker smoothing");
 
 	int strength = CalCtx.smoothingParams.strength;
 	ImGui::SetNextItemWidth(std::min(272.0f, ImGui::GetContentRegionAvail().x));
@@ -40,8 +41,6 @@ static void DrawTrackerSmoothing()
 	if (changed) {
 		ApplySmoothingSettings();
 	}
-
-	ImGui::EndGroupPanel();
 }
 
 static bool StickStrengthSlider(uint16_t& pushMs, bool locked, const char* why)
@@ -105,15 +104,15 @@ static void DrawStickSmoothing()
 	    "With snap turning, the build-up makes each snap fire later, and a low Locked speed can stop snaps firing."};
 	static const char* kTurnOnFirst = "\nTurn this stick on first.";
 
-	ImGui::BeginGroupPanel("Joystick acceleration", ImVec2(-1.0f, 0.0f));
+	ui::SectionHeading("Joystick acceleration");
 
 	bool dirty = false;
-	if (ImGui::BeginTable("stick_grid", 2, ImGuiTableFlags_SizingStretchSame)) {
+	if (ImGui::BeginTable("stick_grid", 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX)) {
 		ImGui::TableNextRow();
 		for (int hand = 0; hand < 2; ++hand) {
 			protocol::StickRampConfig& stick = CalCtx.stickSmoothing.sticks[hand];
 			ImGui::PushID(hand);
-			ImGui::TableSetColumnIndex(hand);
+			ui::NextSectionColumn();
 			if (ImGui::Checkbox(kStickLabels[hand], &CalCtx.stickOn[hand])) {
 				if (CalCtx.stickOn[hand]) spacecal::stick_settings::PrepareToTurnOn(stick, CalCtx.stickLocked[hand]);
 				dirty = true;
@@ -122,7 +121,7 @@ static void DrawStickSmoothing()
 			const char* offWhy = CalCtx.stickOn[hand] ? "" : kTurnOnFirst;
 			ImGui::BeginDisabled(!CalCtx.stickOn[hand]);
 			dirty |= StickModePicker(CalCtx.stickLocked[hand], offWhy);
-			ImGui::TextUnformatted("Strength");
+			ImGui::TextUnformatted("Build-up strength");
 			dirty |= StickStrengthSlider(stick.pushMs, CalCtx.stickLocked[hand], offWhy);
 			if (CalCtx.stickLocked[hand]) {
 				ImGui::TextUnformatted("Speed cap");
@@ -137,13 +136,11 @@ static void DrawStickSmoothing()
 	if (dirty) {
 		ApplySmoothingSettings();
 	}
-
-	ImGui::EndGroupPanel();
 }
 
 static void DrawFingerSmoothing()
 {
-	ImGui::BeginGroupPanel("Index finger smoothing", ImVec2(-1.0f, 0.0f));
+	ui::SectionHeading("Index finger smoothing");
 	int strength = CalCtx.fingerSmoothing.strength;
 	ImGui::SetNextItemWidth(std::min(272.0f, ImGui::GetContentRegionAvail().x));
 	ImGui::SliderInt("##fingers", &strength, 0, 100, strength > 0 ? "%d%%" : "Off", ImGuiSliderFlags_AlwaysClamp);
@@ -151,34 +148,36 @@ static void DrawFingerSmoothing()
 	SmoothingTooltip("Higher strength steadies finger movement on Valve Index controllers.");
 	CalCtx.fingerSmoothing.strength = static_cast<uint8_t>(strength);
 	if (changed) ApplySmoothingSettings();
-	ImGui::EndGroupPanel();
 }
 
 void DrawSmoothingPage()
 {
 	ui::TextHeading("Smoothing");
+	const bool blocked = DriverConflictCtx.report.tier == spacecal::ConflictTier::Blocking;
+	if (blocked && ui::BeginNote("Smoothing unavailable", ui::NoteTone::Error)) {
+		ui::TextWrapped("Smoothing needs the Space Calibrator driver.");
+		if (ui::ActionButton("Driver settings", ui::ActionKind::Primary)) ui::SetPage(ui::Page::Settings);
+		ui::EndNote();
+		ImGui::Spacing();
+	}
+	ImGui::BeginDisabled(blocked);
 	const float width = ImGui::GetContentRegionAvail().x;
 	const bool sideBySide = width >= 648.0f;
 	ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(ui::kSectionGap * 0.5f, 0.0f));
-	if (ImGui::BeginTable("Smoothing sections", 2, ImGuiTableFlags_NoPadOuterX)) {
-		if (sideBySide)
-			ImGui::TableSetupColumn("Tracking", ImGuiTableColumnFlags_WidthFixed, std::clamp(width * 0.4f, 276.0f, 360.0f));
-		else
-			ImGui::TableSetupColumn("Tracking", ImGuiTableColumnFlags_WidthStretch);
-		ImGui::TableSetupColumn("Other smoothing", ImGuiTableColumnFlags_WidthStretch);
-		ImGui::TableNextColumn();
+	if (ImGui::BeginTable("Smoothing sections", sideBySide ? 2 : 1, ImGuiTableFlags_NoPadOuterX)) {
+		if (sideBySide) ImGui::TableSetupColumn("Tracking", ImGuiTableColumnFlags_WidthFixed, std::clamp(width * 0.4f, 276.0f, 360.0f));
+		if (sideBySide) ImGui::TableSetupColumn("Joystick", ImGuiTableColumnFlags_WidthStretch);
+		ui::NextSectionColumn();
 		DrawTrackerSmoothing();
-		if (sideBySide) {
-			ImGui::Spacing();
-			DrawFingerSmoothing();
-		}
-		ImGui::TableNextColumn();
+		ImGui::Spacing();
+		DrawFingerSmoothing();
 		if (sideBySide)
-			DrawStickSmoothing();
+			ui::NextSectionColumn();
 		else
-			DrawFingerSmoothing();
+			ImGui::Spacing();
+		DrawStickSmoothing();
 		ImGui::EndTable();
 	}
 	ImGui::PopStyleVar();
-	if (!sideBySide) DrawStickSmoothing();
+	ImGui::EndDisabled();
 }

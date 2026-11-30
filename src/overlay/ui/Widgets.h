@@ -9,14 +9,23 @@
 
 namespace ui {
 
-	bool BeginCard(const char* id);
-	void EndCard();
+	bool BeginPanel(const char* id, float width = 0.0f);
+	void EndPanel();
 	void TextHeading(const char* text);
-	void PillText(const char* text, const ImVec4& color);
-	bool IconButton(const char* icon, const char* label, const ImVec2& size = ImVec2(0, 0));
+	void SectionHeading(const char* text);
+	void NextSectionColumn();
+
+	enum class ActionKind
+	{
+		Primary,
+		Secondary,
+		Destructive,
+	};
+
+	bool ActionButton(const char* label, ActionKind kind = ActionKind::Secondary, const ImVec2& size = {});
 	float CheckboxLabelIndent();
 	bool CheckboxWithDescription(const char* label, const char* description, bool* value);
-	bool ConfirmPopup(const char* title, const char* text, const char* action);
+	bool ConfirmPopup(const char* title, const char* text, const char* action, ActionKind kind = ActionKind::Primary);
 	void Tooltip(const char* text, ImGuiHoveredFlags flags = 0);
 	float ProseWidth(float availWidth);
 	void TextWrapped(const char* fmt, ...) IM_FMTARGS(1);
@@ -29,6 +38,7 @@ namespace ui {
 		Error,
 	};
 
+	ImVec4 StatusColor(NoteTone tone);
 	ImVec4 NoteTint(NoteTone tone);
 	bool BeginNote(const char* id, NoteTone tone, float minTextHeight = 0.0f);
 	void EndNote();

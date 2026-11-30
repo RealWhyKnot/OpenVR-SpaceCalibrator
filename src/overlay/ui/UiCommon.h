@@ -19,7 +19,7 @@ inline void TextWithWidth(const char* label, const char* text, float width)
 }
 
 void DrawUpdatePrompt();
-void DrawUpdatesPanel(ImVec2 panel_size);
+void DrawUpdatesPanel();
 void DrawRawPoseTable();
 void DrawSmoothingPage();
 void DrawCalibrationPage();

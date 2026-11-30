@@ -3,6 +3,7 @@
 #include "ui/IconGlyphs.h"
 #include "ui/Presentation.h"
 #include "ui/Sidebar.h"
+#include "ui/Style.h"
 #include "ui/Widgets.h"
 #include "AutoDetectController.h"
 #include "Calibration.h"
@@ -16,6 +17,8 @@
 #include <cmath>
 
 namespace {
+
+	constexpr float kProgressHeight = 6.0f;
 
 	enum class Mode
 	{
@@ -34,22 +37,22 @@ namespace {
 	{
 		const bool connected = VRSess.state == VRConnectionState::Connected;
 		const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
-		ImGui::TextDisabled("%s  %s", icon, title);
+		ImGui::Text("%s  %s", icon, title);
 		const bool tracking = connected && IsTracking(id);
 		const char* status = tracking                ? ICON_MI_CHECK " Tracking"
 		                     : !connected            ? "Offline"
 		                     : id >= 0               ? "Not tracking"
-		                     : device.serial.empty() ? "Unselected"
+		                     : device.serial.empty() ? ""
 		                                             : "Missing";
-		ui::SameLineAt(right - ImGui::CalcTextSize(status).x);
-		if (tracking)
-			ImGui::TextColored(ImVec4(0.35f, 0.85f, 0.45f, 1.0f), "%s", status);
-		else
-			ImGui::TextDisabled("%s", status);
+		if (*status) {
+			ui::SameLineAt(right - ImGui::CalcTextSize(status).x);
+			if (tracking)
+				ImGui::TextColored(ui::StatusColor(ui::NoteTone::Ok), "%s", status);
+			else
+				ImGui::TextDisabled("%s", status);
+		}
 
-		const char* name = !device.model.empty()    ? device.model.c_str()
-		                   : !device.serial.empty() ? device.serial.c_str()
-		                                            : "No device selected";
+		const char* name = !device.model.empty() ? device.model.c_str() : !device.serial.empty() ? device.serial.c_str() : "No device";
 		ui::TextFit(name, ImGui::GetContentRegionAvail().x);
 	}
 
@@ -59,74 +62,62 @@ namespace {
 		if (!ImGui::BeginPopupModal("Choose devices", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoResize)) return;
 		BuildSystemSelection(state);
 		BuildDeviceSelections(state);
-		if (ImGui::Button("Use devices")) {
+		if (ui::ActionButton("Use devices", ui::ActionKind::Primary)) {
 			UseChosenDevices();
 			ImGui::CloseCurrentPopup();
 		}
 		ImGui::SameLine();
-		if (ImGui::Button("Use automatic")) {
+		if (ui::ActionButton("Use automatic")) {
 			ResetChosenDevices();
 			ImGui::CloseCurrentPopup();
 		}
 		if (AutoDetectController::Get().HasResult()) {
 			ImGui::SameLine();
-			if (ImGui::Button("Undo detection")) {
+			if (ui::ActionButton("Undo detection")) {
 				AutoDetectController::Get().Undo();
 				ImGui::CloseCurrentPopup();
 			}
 		}
 		ImGui::SameLine();
-		if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+		if (ui::ActionButton("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
 		ImGui::EndPopup();
 	}
 
-	bool ChooseDevicesButton(bool disabled)
+	void DrawCalibrationDevices(const DeviceSelection& selection, bool sideBySide, float width, bool headset)
 	{
-		ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
-		ui::BeginDisabledLook(disabled);
-		const bool pressed = ImGui::Button("Choose devices");
-		ui::EndDisabledLook();
-		ImGui::PopStyleColor();
-		return pressed;
-	}
-
-	bool DrawCalibrationDevices(const DeviceSelection& selection, bool sideBySide, float width, bool chooseDisabled)
-	{
-		bool choose = false;
-		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 12.0f));
-		ImGui::BeginChild("Calibration devices", ImVec2(width, 0.0f),
-		                  ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize,
-		                  ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-		ImGui::PopStyleVar();
+		const char* referenceRole = headset ? "Headset" : "Reference";
+		const char* referenceIcon = headset ? ICON_MI_VISIBILITY : ICON_MI_MY_LOCATION;
+		ui::BeginPanel("Calibration devices", width);
 		if (sideBySide) {
-			DrawDeviceDetails("Headset", ICON_MI_VISIBILITY, selection.referenceStandby, selection.referenceID);
+			ui::SectionHeading("Devices");
+			DrawDeviceDetails(referenceRole, referenceIcon, selection.referenceStandby, selection.referenceID);
 			ImGui::Separator();
 			DrawDeviceDetails("Tracker", ICON_MI_SENSORS, selection.targetStandby, selection.targetID);
-			ui::GroupGap();
-			choose = ChooseDevicesButton(chooseDisabled);
 		}
 		else {
 			ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(ui::kSectionGap * 0.5f, 0.0f));
 			if (ImGui::BeginTable("Device pair", 2,
 			                      ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_BordersInnerV)) {
-				ImGui::TableNextColumn();
-				DrawDeviceDetails("Headset", ICON_MI_VISIBILITY, selection.referenceStandby, selection.referenceID);
-				ImGui::TableNextColumn();
+				ui::NextSectionColumn();
+				DrawDeviceDetails(referenceRole, referenceIcon, selection.referenceStandby, selection.referenceID);
+				ui::NextSectionColumn();
 				DrawDeviceDetails("Tracker", ICON_MI_SENSORS, selection.targetStandby, selection.targetID);
 				ImGui::EndTable();
 			}
 			ImGui::PopStyleVar();
 		}
-		ImGui::EndChild();
-		return choose;
+		ui::EndPanel();
 	}
 
 	std::string Status(const DeviceSelection& selection, bool running, bool continuous, bool headLock)
 	{
 		if (DriverConflictCtx.fixQueued) return "Restart SteamVR to finish driver repair.";
-		if (DriverConflictCtx.report.tier == spacecal::ConflictTier::Blocking) return "SteamVR loaded a different driver.";
+		if (DriverConflictCtx.report.tier == spacecal::ConflictTier::Blocking) return "SteamVR loaded a different Space Calibrator driver.";
+		if (!running && DriverConflictCtx.report.tier == spacecal::ConflictTier::Warning && !DriverConflictCtx.dismissed)
+			return "SteamVR has another Space Calibrator driver.";
 		if (VRSess.driverNotLoaded) return "Enable the Space Calibrator add-on in SteamVR.";
-		if (VRSess.state != VRConnectionState::Connected) return "Waiting for SteamVR.";
+		if (VRSess.state == VRConnectionState::Disconnected) return "Start SteamVR to calibrate.";
+		if (VRSess.state != VRConnectionState::Connected) return "Connecting to SteamVR...";
 		if (!CalCtx.failureReason.empty()) return CalCtx.failureReason;
 		if (selection.referenceID < 0) return "Connect or choose a headset.";
 		if (selection.targetID < 0) {
@@ -146,16 +137,19 @@ namespace {
 		return "Ready to calibrate.";
 	}
 
+	float CalibrationStatusHeight(float width)
+	{
+		return std::max(ImGui::GetTextLineHeight() * 2.0f, ImGui::CalcTextSize(kFailureReferenceNotTracking, nullptr, false, width).y);
+	}
+
 	void DrawCalibrationStatus(const DeviceSelection& selection, bool oneShot, bool continuous, bool headLock)
 	{
 		const std::string status = Status(selection, oneShot || continuous, continuous, headLock);
 		const bool showError = !CalCtx.failureReason.empty() && status == CalCtx.failureReason;
-		const float wrap = ImGui::GetContentRegionAvail().x;
-		const float height =
-		    std::max(ImGui::GetTextLineHeight() * 2.0f, ImGui::CalcTextSize(kFailureReferenceNotTracking, nullptr, false, wrap).y);
+		const float height = CalibrationStatusHeight(ImGui::GetContentRegionAvail().x);
 		ImGui::BeginChild("Calibration status", ImVec2(0.0f, height), ImGuiChildFlags_None,
 		                  ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-		if (showError) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.62f, 0.62f, 1.0f));
+		if (showError) ImGui::PushStyleColor(ImGuiCol_Text, ui::StatusColor(ui::NoteTone::Error));
 		if (status == kFailureSamplesMismatch)
 			ImGui::TextWrapped("Samples didn't line up.\nHold the devices together. Turn and tilt.");
 		else
@@ -165,11 +159,10 @@ namespace {
 
 		const bool detecting = selection.targetID < 0 && selection.targetStandby.serial.empty() && AutoDetectController::Get().Active();
 		const bool working = oneShot || (continuous && !CalCtx.hasAppliedCalibrationResult && selection.targetID >= 0);
-		constexpr float progressHeight = 6.0f;
 		if (detecting || working)
-			ImGui::ProgressBar(-static_cast<float>(ImGui::GetTime()), ImVec2(-FLT_MIN, progressHeight), "");
+			ImGui::ProgressBar(-static_cast<float>(ImGui::GetTime()), ImVec2(-FLT_MIN, kProgressHeight), "");
 		else
-			ImGui::Dummy(ImVec2(1.0f, progressHeight));
+			ImGui::Dummy(ImVec2(1.0f, kProgressHeight));
 	}
 
 }
@@ -197,38 +190,34 @@ void DrawCalibrationPage()
 	const bool sideBySide = width >= 768.0f;
 	const float gap = ui::kSectionGap;
 	const float devicesWidth = sideBySide ? std::floor(width * 0.37f) : width;
-	const bool chooseDisabled = busy || !connected;
-	bool choose = false;
-	if (sideBySide) {
-		ui::TextHeading("Calibration");
-	}
-	else {
-		const float right = ImGui::GetCursorScreenPos().x + width;
-		ImGui::BeginGroup();
-		ui::TextHeading("Calibration");
-		ImGui::EndGroup();
-		const float buttonWidth = ImGui::CalcTextSize("Choose devices").x + ImGui::GetStyle().FramePadding.x * 2.0f;
-		ui::SameLineAt(right - std::ceil(buttonWidth));
-		choose = ChooseDevicesButton(chooseDisabled);
-	}
-
-	choose |= DrawCalibrationDevices(selection, sideBySide, devicesWidth, chooseDisabled);
+	ImGui::BeginGroup();
+	ui::TextHeading("Calibration");
+	ImGui::EndGroup();
+	const float buttonWidth = ImGui::CalcTextSize("Choose devices").x + ImGui::GetStyle().FramePadding.x * 2.0f;
+	ui::SameLineAt(ImGui::GetItemRectMin().x + width - std::ceil(buttonWidth));
+	ui::BeginDisabledLook(busy || !connected);
+	const bool choose = ui::ActionButton("Choose devices");
+	ui::EndDisabledLook();
 	if (choose) {
 		BeginChooseDevices(selection);
 		ImGui::OpenPopup("Choose devices");
 	}
+	const bool headset = selection.referenceID == vr::k_unTrackedDeviceIndex_Hmd || (selection.referenceID < 0 && mode != Mode::OneShot);
+	if (sideBySide) {
+		const float controlsWidth = width - devicesWidth - gap - 2.0f * ui::kSectionGap;
+		const float height = 2.0f * ui::kPanelPaddingY + ui::fontSection->FontSize + 4.0f * ImGui::GetStyle().ItemSpacing.y +
+		                     2.0f * ImGui::GetFrameHeight() + CalibrationStatusHeight(controlsWidth) + kProgressHeight;
+		ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, height), ImVec2(FLT_MAX, FLT_MAX));
+	}
+	DrawCalibrationDevices(selection, sideBySide, devicesWidth, headset);
 	ChooseDevicesDialog(state);
 	if (sideBySide)
 		ImGui::SameLine(0.0f, gap);
 	else
 		ImGui::Spacing();
 
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 12.0f));
-	ImGui::BeginChild("Calibration controls", ImVec2(0.0f, 0.0f),
-	                  ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize,
-	                  ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-	ImGui::PopStyleVar();
-	ImGui::TextDisabled("Mode");
+	ui::BeginPanel("Calibration controls");
+	ui::SectionHeading("Calibration mode");
 
 	const char* modes[] = {"One-Shot", "Continuous", "Head-Lock"};
 	const char* tips[] = {"Line up two devices once.", "Keep two tracking spaces aligned.", "Use a tracker mounted on the headset."};
@@ -238,9 +227,8 @@ void DrawCalibrationPage()
 	for (int index = 0; index < 3; ++index) {
 		if (index) ImGui::SameLine(0.0f, modeGap);
 		const bool active = mode == static_cast<Mode>(index);
-		ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(active ? ImGuiCol_Button : ImGuiCol_FrameBg));
-		if (ImGui::Button(modes[index], ImVec2(modeWidth, 0.0f))) mode = static_cast<Mode>(index);
-		ImGui::PopStyleColor();
+		if (ui::ActionButton(modes[index], active ? ui::ActionKind::Primary : ui::ActionKind::Secondary, ImVec2(modeWidth, 0.0f)))
+			mode = static_cast<Mode>(index);
 		ui::Tooltip(tips[index]);
 	}
 	ImGui::EndDisabled();
@@ -249,14 +237,14 @@ void DrawCalibrationPage()
 
 	const bool headsetRequired = mode == Mode::HeadLock && selection.referenceID != vr::k_unTrackedDeviceIndex_Hmd;
 	const bool repair = blocked || advisory;
-	const char* action = repair && !running             ? "Repair driver###Calibration action"
+	const char* action = repair && !running             ? "Driver settings###Calibration action"
 	                     : continuous                   ? "Stop calibration###Calibration action"
 	                     : oneShot                      ? "Cancel###Calibration action"
 	                     : CalCtx.failureReason.empty() ? "Start calibration###Calibration action"
 	                                                    : "Try again###Calibration action";
 	ui::BeginDisabledLook(!repair && !running &&
 	                      (!connected || busy || selection.referenceID < 0 || selection.targetID < 0 || headsetRequired));
-	if (ImGui::Button(action, ImVec2(208.0f, 0.0f))) {
+	if (ui::ActionButton(action, running ? ui::ActionKind::Secondary : ui::ActionKind::Primary, ImVec2(208.0f, 0.0f))) {
 		if (continuous)
 			EndContinuousCalibration();
 		else if (oneShot)
@@ -278,9 +266,7 @@ void DrawCalibrationPage()
 
 	if (continuous && mode == Mode::HeadLock) {
 		ImGui::SameLine();
-		ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
-		if (ImGui::Button("Head-Lock options")) ImGui::OpenPopup("Head-Lock options");
-		ImGui::PopStyleColor();
+		if (ui::ActionButton("Head-Lock options")) ImGui::OpenPopup("Head-Lock options");
 		if (ImGui::BeginPopup("Head-Lock options")) {
 			if (ImGui::MenuItem("Re-lock now")) RelockHeadset(false);
 			if (ImGui::MenuItem("Relearn mount")) RelockHeadset(true);
@@ -288,5 +274,5 @@ void DrawCalibrationPage()
 			ImGui::EndPopup();
 		}
 	}
-	ImGui::EndChild();
+	ui::EndPanel();
 }

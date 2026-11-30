@@ -9,7 +9,6 @@
 #include "LegacyInstall.h"
 
 #include <imgui/imgui.h>
-#include "imgui_extensions.h"
 
 #include <shellapi.h>
 
@@ -60,14 +59,15 @@ static bool DrawCleanupActions(bool hasLegacy, bool dismissible)
 	if (hasLegacy && state != LegacyCleanupState::Removed) {
 		ImGui::BeginDisabled(state == LegacyCleanupState::Queued);
 		const char* button = state == LegacyCleanupState::Failed || !error.empty() ? "Retry cleanup" : "Remove old version";
-		if (ImGui::Button(button)) {
+		if (ui::ActionButton(button, ui::ActionKind::Destructive)) {
 			error.clear();
 			QueueLegacyUninstall(DetectLegacyInstalls(), error);
 		}
 		ImGui::EndDisabled();
 		if (dismissible) ImGui::SameLine();
 	}
-	return dismissible && (ImGui::Button(state == LegacyCleanupState::Removed ? "Done" : "Close") || ImGui::IsKeyPressed(ImGuiKey_Escape));
+	return dismissible &&
+	       (ui::ActionButton(state == LegacyCleanupState::Removed ? "Done" : "Close") || ImGui::IsKeyPressed(ImGuiKey_Escape));
 }
 
 void DrawLegacyCleanupPopup()
@@ -87,89 +87,96 @@ void DrawLegacyCleanupPopup()
 	}
 }
 
-static void DrawLegacyInstallPanel(ImVec2 panelSize)
+static void DrawLegacyInstallPanel()
 {
 	static const LegacyInstallInfo info = DetectLegacyInstalls();
 	if (!info.AnyRemovable() && !info.steamAppInstalled && PollLegacyCleanup() == LegacyCleanupState::Idle) return;
-	ImGui::BeginGroupPanel("Old Space Calibrator versions", panelSize);
+	ui::SectionHeading("Old installations");
 	if (info.AnyRemovable() || PollLegacyCleanup() != LegacyCleanupState::Idle) DrawCleanupActions(info.AnyRemovable(), false);
 	if (info.steamAppInstalled) {
-		if (ImGui::Button("Open Steam to uninstall")) {
+		if (ui::ActionButton("Open Steam to uninstall")) {
 			ShellExecuteW(nullptr, L"open", L"steam://uninstall/3368750", nullptr, nullptr, SW_SHOWNORMAL);
 		}
 	}
-	ImGui::EndGroupPanel();
 }
 
-static void DrawSavedCalibration(ImVec2 panelSize)
+static void DrawSavedCalibration()
 {
 	static Eigen::Vector3d rotation, translation;
 	static double scale;
-	const bool editing = CalCtx.state == CalibrationState::Editing;
 	const bool idle = CalCtx.state == CalibrationState::None;
-	ImGui::BeginGroupPanel("Saved calibration", panelSize);
-	if (editing) {
-		const auto& style = ImGui::GetStyle();
-		constexpr float saveWidth = 128.0f;
-		constexpr float cancelWidth = 120.0f;
-		const float buttonsWidth = saveWidth + style.ItemSpacing.x + cancelWidth;
-		const float remaining = ImGui::GetContentRegionAvail().x - buttonsWidth;
-		BuildProfileEditor();
-		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, remaining));
-		if (ImGui::Button("Save profile", ImVec2(saveWidth, 0.0f))) {
-			SaveProfile(CalCtx);
-			CalCtx.state = CalibrationState::None;
+	ui::SectionHeading("Saved calibration");
+	if (!CalCtx.validProfile) {
+		ImGui::TextDisabled("No calibration saved.");
+	}
+	else {
+		ui::BeginDisabledLook(!idle);
+		if (ui::ActionButton("Edit calibration")) {
+			rotation = CalCtx.calibratedRotation;
+			translation = CalCtx.calibratedTranslation;
+			scale = CalCtx.calibratedScale;
+			CalCtx.state = CalibrationState::Editing;
+			ImGui::OpenPopup("Edit saved calibration");
 		}
 		ImGui::SameLine();
-		if (ImGui::Button("Cancel", ImVec2(cancelWidth, 0.0f))) {
+		if (ui::ActionButton("Clear calibration")) ImGui::OpenPopup("Clear calibration?");
+		ui::EndDisabledLook();
+	}
+	if (ui::ConfirmPopup("Clear calibration?", "Delete the saved calibration and its boundary?", "Clear calibration",
+	                     ui::ActionKind::Destructive)) {
+		CalCtx.Clear();
+		SaveProfile(CalCtx);
+	}
+
+	ImGui::SetNextWindowSize(ImVec2(std::min(760.0f, ImGui::GetIO().DisplaySize.x - 32.0f), 0.0f), ImGuiCond_Always);
+	if (ImGui::BeginPopupModal("Edit saved calibration", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoResize)) {
+		BuildProfileEditor();
+		if (ui::ActionButton("Save profile", ui::ActionKind::Primary)) {
+			SaveProfile(CalCtx);
+			CalCtx.state = CalibrationState::None;
+			ImGui::CloseCurrentPopup();
+		}
+		ImGui::SameLine();
+		if (ui::ActionButton("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
 			CalCtx.calibratedRotation = rotation;
 			CalCtx.calibratedTranslation = translation;
 			CalCtx.calibratedScale = scale;
 			CalCtx.state = CalibrationState::None;
 			SaveProfile(CalCtx);
+			ImGui::CloseCurrentPopup();
 		}
+		ImGui::EndPopup();
 	}
-	else {
-		ImGui::BeginDisabled(!idle || !CalCtx.validProfile);
-		if (ImGui::Button("Edit calibration")) {
-			rotation = CalCtx.calibratedRotation;
-			translation = CalCtx.calibratedTranslation;
-			scale = CalCtx.calibratedScale;
-			CalCtx.state = CalibrationState::Editing;
-		}
-		ImGui::SameLine();
-		if (ImGui::Button("Clear")) ImGui::OpenPopup("Clear calibration?");
-		ImGui::EndDisabled();
-	}
-	if (ui::ConfirmPopup("Clear calibration?", "Delete the saved calibration and its boundary?", "Clear calibration")) {
-		CalCtx.Clear();
-		SaveProfile(CalCtx);
-	}
-	ImGui::EndGroupPanel();
 }
 
-static void DrawBoundsControls(ImVec2 panelSize)
+static void DrawBoundsControls()
 {
 	const bool live = VRSess.state == VRConnectionState::Connected;
-	ImGui::BeginGroupPanel("Chaperone bounds", panelSize);
-	ImGui::BeginDisabled(!live);
-	if (ImGui::Button("Copy bounds")) {
+	ui::SectionHeading("Play area bounds");
+	ui::BeginDisabledLook(!live);
+	if (ui::ActionButton("Copy bounds")) {
 		LoadChaperoneBounds();
 		SaveProfile(CalCtx);
 	}
 	ImGui::SameLine();
-	ImGui::BeginDisabled(!CalCtx.chaperone.valid);
-	if (ImGui::Button("Paste bounds")) ImGui::OpenPopup("Paste chaperone bounds?");
-	ImGui::EndDisabled();
-	ImGui::EndDisabled();
-	if (CalCtx.chaperone.valid && ImGui::Checkbox("Restore bounds after reset", &CalCtx.chaperone.autoApply)) SaveProfile(CalCtx);
-	if (ui::ConfirmPopup("Paste chaperone bounds?", "Replace the current SteamVR boundary?", "Paste bounds")) ApplyChaperoneBounds();
-	ImGui::EndGroupPanel();
+	ui::BeginDisabledLook(!CalCtx.chaperone.valid);
+	if (ui::ActionButton("Paste bounds")) ImGui::OpenPopup("Paste chaperone bounds?");
+	ui::EndDisabledLook();
+	ui::EndDisabledLook();
+	if (CalCtx.chaperone.valid) {
+		if (ImGui::Checkbox("Restore bounds after reset", &CalCtx.chaperone.autoApply)) SaveProfile(CalCtx);
+	}
+	else {
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextDisabled("%s", live ? "No bounds copied." : "Start SteamVR to copy bounds.");
+	}
+	if (ui::ConfirmPopup("Paste chaperone bounds?", "Replace the current SteamVR boundary?", "Paste bounds", ui::ActionKind::Destructive))
+		ApplyChaperoneBounds();
 }
 
-static bool DrawTrackingSettings(ImVec2 panelSize)
+static bool DrawTrackingSettings()
 {
-	ImGui::BeginGroupPanel("Tracking", panelSize);
+	ui::SectionHeading("Tracking");
 	bool save = ImGui::Checkbox("Hide tracker during calibration", &CalCtx.quashTargetInContinuous);
 	ui::Tooltip("Keeps the selected tracker out of games during Continuous or Head-Lock.");
 	const char* axes[] = {"X offset, m", "Y offset, m", "Z offset, m"};
@@ -189,8 +196,8 @@ static bool DrawTrackingSettings(ImVec2 panelSize)
 	}
 	ImGui::PopStyleVar();
 
-	constexpr char scaleLabel[] = "Playspace scale";
-	constexpr char resetLabel[] = "Reset###Reset offsets and scale";
+	constexpr char scaleLabel[] = "Scale";
+	constexpr char resetLabel[] = "Reset tracking###Reset offsets and scale";
 	constexpr float scaleWidth = 96.0f;
 	constexpr float fieldGap = 4.0f;
 	const float resetWidth = ImGui::CalcTextSize(resetLabel, nullptr, true).x + style.FramePadding.x * 2.0f;
@@ -199,75 +206,75 @@ static bool DrawTrackingSettings(ImVec2 panelSize)
 	ImGui::TextUnformatted(scaleLabel);
 	ImGui::SameLine(0.0f, fieldGap);
 	save |= DrawNumberField(scaleLabel, scaleWidth, CalCtx.calibratedScale, true);
+	ui::Tooltip("Playspace scale. 1.0 keeps the original size.");
 	if (resetLeft >= ImGui::GetItemRectMax().x + fieldGap) ui::SameLineAt(resetLeft);
-	ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
-	if (ImGui::Button(resetLabel)) {
+	if (ui::ActionButton(resetLabel)) {
 		CalCtx.continuousCalibrationOffset.setZero();
 		CalCtx.calibratedScale = 1.0;
 		save = true;
 	}
-	ImGui::PopStyleColor();
 	ui::Tooltip("Reset the tracker offsets and playspace scale.");
-	ImGui::EndGroupPanel();
 	return save;
 }
 
 static bool DrawMaintenance()
 {
-	const char* resetLabel = "Reset settings";
-	const float resetLeft = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(resetLabel).x -
-	                        ImGui::GetStyle().FramePadding.x * 2.0f;
+	const char* resetLabel = "Reset offsets & smoothing###Reset settings";
+	const float resetLeft = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x -
+	                        ImGui::CalcTextSize(resetLabel, nullptr, true).x - ImGui::GetStyle().FramePadding.x * 2.0f;
 	ImGui::Separator();
 	ImGui::BeginDisabled(Metrics::LogsForcedOn());
-	ImGui::Checkbox("Enable debug logs", &Metrics::enableLogs);
+	ImGui::Checkbox("Debug logs", &Metrics::enableLogs);
 	ImGui::EndDisabled();
-	ImGui::SameLine(0.0f, ui::kSectionGap);
+	ImGui::SameLine(0.0f, ui::kSectionGap + 8.0f);
 	const bool showPoses = ui::TreeNode("Show raw poses", ImGuiTreeNodeFlags_FramePadding | ImGuiTreeNodeFlags_NoTreePushOnOpen);
 	const float afterPoses = ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemInnerSpacing.x;
 	ui::Tooltip("What each device's driver reports before smoothing or calibration offsets.");
 	float next = afterPoses;
 	if (Metrics::enableLogs) {
 		ui::SameLineAt(afterPoses);
-		if (ImGui::Button("Mark logs")) Metrics::WriteLogAnnotation("MARK LOGS");
+		if (ui::ActionButton("Mark logs")) Metrics::WriteLogAnnotation("MARK LOGS");
 		next = ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemInnerSpacing.x;
 	}
 
 	bool save = false;
 	if (resetLeft >= next) ui::SameLineAt(resetLeft);
-	if (ImGui::Button(resetLabel)) ImGui::OpenPopup("Reset settings?");
-	if (ui::ConfirmPopup("Reset settings?", "Reset tracker offsets and smoothing?", "Reset settings")) {
+	if (ui::ActionButton(resetLabel)) ImGui::OpenPopup("Reset settings?");
+	if (ui::ConfirmPopup("Reset settings?", "Reset tracker offsets and smoothing?", "Reset offsets & smoothing",
+	                     ui::ActionKind::Destructive)) {
 		CalCtx.continuousCalibrationOffset.setZero();
 		CalCtx.ResetSmoothingConfig();
 		save = true;
 		ApplySmoothingSettings();
 	}
-	if (Metrics::LogsForcedOn() && ImGui::Button("Force break calibration")) DebugApplyRandomOffset();
+	if (Metrics::LogsForcedOn() && ui::ActionButton("Force break calibration")) DebugApplyRandomOffset();
 	if (showPoses) DrawRawPoseTable();
 	return save;
 }
 
 void CCal_DrawSettings()
 {
-	const ImVec2 panelSize(-1.0f, 0.0f);
-	const bool editing = CalCtx.state == CalibrationState::Editing;
+	ui::TextHeading("Settings");
 	const int columns = ImGui::GetContentRegionAvail().x >= 648.0f ? 2 : 1;
 	bool save = false;
 	DrawDriverConflictPanel();
-	if (editing) DrawSavedCalibration(panelSize);
 
 	ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(ui::kSectionGap * 0.5f, 0.0f));
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 4.0f));
 	if (ImGui::BeginTable("Settings sections", columns, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX)) {
-		ImGui::TableNextColumn();
-		save |= DrawTrackingSettings(panelSize);
-		if (!editing) DrawSavedCalibration(panelSize);
-		if (columns == 2) ImGui::TableNextColumn();
-		DrawBoundsControls(panelSize);
-		DrawUpdatesPanel(panelSize);
+		ui::NextSectionColumn();
+		save |= DrawTrackingSettings();
+		ImGui::Spacing();
+		DrawSavedCalibration();
+		if (columns == 2) ui::NextSectionColumn();
+		DrawBoundsControls();
+		ImGui::Spacing();
+		DrawUpdatesPanel();
 		ImGui::EndTable();
 	}
-	ImGui::PopStyleVar();
+	ImGui::PopStyleVar(2);
 	save |= DrawMaintenance();
-	DrawLegacyInstallPanel(panelSize);
+	DrawLegacyInstallPanel();
 	if (save) SaveProfile(CalCtx);
 }
 
