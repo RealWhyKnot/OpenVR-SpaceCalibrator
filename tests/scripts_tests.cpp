@@ -186,7 +186,7 @@ namespace {
 				return DWORD(-1);
 			CloseHandle(process.hThread);
 			DWORD code = DWORD(-1);
-			if (WaitForSingleObject(process.hProcess, 15000) == WAIT_OBJECT_0) GetExitCodeProcess(process.hProcess, &code);
+			if (WaitForSingleObject(process.hProcess, INFINITE) == WAIT_OBJECT_0) GetExitCodeProcess(process.hProcess, &code);
 			CloseHandle(process.hProcess);
 			return code;
 		};

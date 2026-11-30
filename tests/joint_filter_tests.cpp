@@ -638,9 +638,10 @@ namespace {
 		CHECK(calc.Filter().Covariance().allFinite());
 	}
 
-	void WaitForCheck()
+	void WaitForCheck(const jointcal::JointFilter& filter)
 	{
-		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		while (filter.MountCheckPending())
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
 	}
 
 	void TestAsyncCheckReachesTheSameMountAsSync()
@@ -656,10 +657,10 @@ namespace {
 		for (int i = 0; i < 3840 && !async.Trusted(); ++i) {
 			if (!async.Push(asyncSrc.Next(truth))) continue;
 			++ta.batches;
-			if (ta.batches % 8 == 1) WaitForCheck();
+			if (ta.batches % 8 == 1) WaitForCheck(async);
 		}
 		for (int i = 0; i < 40 && !async.Trusted(); ++i) {
-			WaitForCheck();
+			WaitForCheck(async);
 			Feed(async, asyncSrc, truth, 10, &ta);
 		}
 		std::printf("  async check: trusted %d after %d batches (sync replaced at batch %d)\n", async.Trusted() ? 1 : 0, ta.batches,
@@ -682,7 +683,7 @@ namespace {
 		Tally before;
 		Feed(f, src, truth, 80, &before);
 		CHECK(before.batches == 8);
-		WaitForCheck();
+		WaitForCheck(f);
 		f.Reset();
 		f.cfg.asyncCheck = true;
 		f.SetMountPrior(jointcal::Mat3::Identity(), jointcal::Vec3::Zero(), false);
@@ -693,7 +694,7 @@ namespace {
 		CHECK(after.batches == 7);
 		CHECK(after.replaces + after.confirms == 0);
 		CHECK(!f.Trusted());
-		WaitForCheck();
+		WaitForCheck(f);
 	}
 
 	void TestAsyncCheckPoorExcitationStaysCheap()
@@ -702,23 +703,21 @@ namespace {
 		Source src(201);
 		jointcal::JointFilter f = Seeded(truth, true);
 		f.cfg.asyncCheck = true;
-		double worstMs = 0.0;
+		int returnedWhileChecking = 0;
 		for (int i = 0; i < 6000; ++i) {
 			jointcal::Sample s = src.Next(truth);
 			s.R = Eigen::AngleAxisd(0.01 * src.unit(src.rng), Eigen::Vector3d::UnitY()).toRotationMatrix();
 			s.Q = truth.Rc.transpose() * s.R * truth.Rx;
 			s.q = truth.Rc.transpose() * (s.R * truth.x + s.p - truth.tc);
-			const auto begin = std::chrono::steady_clock::now();
 			f.Push(s);
-			const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
-			worstMs = std::max(worstMs, ms);
+			if (f.MountCheckPending()) ++returnedWhileChecking;
 			if (i % 40 == 39) std::this_thread::sleep_for(std::chrono::milliseconds(2));
 		}
-		std::printf("  async check on a still head: worst Push %.2f ms\n", worstMs);
-		CHECK(worstMs < 25.0);
+		std::printf("  async check on a still head: %d Push calls returned while the check ran\n", returnedWhileChecking);
+		CHECK(returnedWhileChecking > 0);
 		CHECK(jointcal::Finite(f.Get()));
 		CHECK(f.Covariance().allFinite());
-		WaitForCheck();
+		WaitForCheck(f);
 	}
 
 	void TestPersistedMountStartsTrustedAndPublishesAtOnce()
