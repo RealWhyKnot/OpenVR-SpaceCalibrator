@@ -785,6 +785,7 @@ namespace current {
 		ImFontConfig headingConfig;
 		headingConfig.OversampleH = oversampleH;
 		io.Fonts->AddFontFromMemoryCompressedTTF(InterFont_compressed_data, InterFont_compressed_size, 30.0f, &headingConfig);
+		io.Fonts->AddFontFromMemoryCompressedTTF(InterFont_compressed_data, InterFont_compressed_size, 24.0f, &headingConfig);
 	}
 
 }
@@ -1410,8 +1411,27 @@ namespace {
 		PERF_CHECK(CalCtx.calibratedScale == 1.25);
 		TypeInto("##value", 0, "0.5", MainFrame);
 		PERF_CHECK(CalCtx.continuousCalibrationOffset.x() == 0.5);
-		ClickItem("Reset###Reset offsets and scale", MainFrame);
+		ClickItem("Reset tracking", MainFrame);
 		PERF_CHECK(CalCtx.calibratedScale == 1.0 && CalCtx.continuousCalibrationOffset.isZero());
+
+		CalCtx.validProfile = true;
+		CalCtx.calibratedRotation.y() = 10.0;
+		ClickItem("Edit calibration", MainFrame);
+		PERF_CHECK(PopupOpen("Edit saved calibration") && CalCtx.state == CalibrationState::Editing);
+		TypeInto("##Yaw", 0, "30", MainFrame);
+		PERF_CHECK(CalCtx.calibratedRotation.y() == 30.0);
+		ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, true);
+		MainFrame();
+		ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, false);
+		MainFrame();
+		PERF_CHECK(!PopupOpen("Edit saved calibration") && CalCtx.state == CalibrationState::None);
+		PERF_CHECK(CalCtx.calibratedRotation.y() == 10.0);
+
+		ClickItem("Edit calibration", MainFrame);
+		TypeInto("##Yaw", 0, "30", MainFrame);
+		ClickItem("Save profile", MainFrame);
+		PERF_CHECK(!PopupOpen("Edit saved calibration") && CalCtx.state == CalibrationState::None);
+		PERF_CHECK(CalCtx.calibratedRotation.y() == 30.0);
 		ResetCalibration();
 		displayHeight = 800.0f;
 	}
@@ -1823,7 +1843,7 @@ namespace {
 		GImGui->TestEngineHookItems = false;
 		PosePanelLayout layout;
 		if (const items::Item* tree = items::Find("Show raw poses")) layout.tree = tree->rect;
-		if (const items::Item* reset = items::Find("Reset settings")) layout.reset = reset->rect;
+		if (const items::Item* reset = items::Find("Reset offsets & smoothing")) layout.reset = reset->rect;
 		if (ImGuiWindow* content = ContentWindow()) {
 			layout.content = content->ContentSize;
 			layout.glyphs = CountClippedGlyphs(content->Name, layout.tree.Min.y);

@@ -3,8 +3,6 @@
 #include "UiCommon.h"
 #include "Presentation.h"
 #include "Sidebar.h"
-#include "Widgets.h"
-#include "DriverConflictState.h"
 #include "Updater.h"
 #include "Version.h"
 
@@ -22,18 +20,13 @@ static void DrawFooter(float left, float width, float height, bool runningInOver
 	                  ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 	ImGui::PopStyleVar();
 
-	ImGui::TextDisabled("v" SPACECAL_VERSION_STRING " (" SPACECAL_CHANNEL ")");
+	if (!runningInOverlay && UpdaterCtx.state == UpdateState::Staged)
+		ImGui::TextDisabled("Update installs when SteamVR closes");
+	else
+		ImGui::TextDisabled("v" SPACECAL_VERSION_STRING " (" SPACECAL_CHANNEL ")");
 	if (runningInOverlay) {
 		ImGui::SameLine(0.0f, ui::kSectionGap);
-		ImGui::TextDisabled("Close dashboard to use desktop mouse");
-	}
-	const std::string updateStatus = UpdaterCtx.StatusText();
-	if (!updateStatus.empty()) {
-		ImGui::SameLine(0.0f, ui::kSectionGap);
-		const float room = ImGui::GetContentRegionAvail().x - ui::ConnectionStatusWidth() - ui::kSectionGap;
-		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-		ui::TextFit(updateStatus.c_str(), room);
-		ImGui::PopStyleColor();
+		ImGui::TextDisabled("Close dashboard to use the desktop mouse");
 	}
 	ui::DrawConnectionStatus();
 	ImGui::EndChild();
@@ -67,23 +60,20 @@ void BuildMainWindow(bool runningInOverlay)
 
 	ImGui::SetCursorPosX(left);
 	ImGui::SetCursorPosY(ImGui::GetCursorPosY() - style.ItemSpacing.y);
+	const auto page = ui::CurrentPage();
+	static auto previousPage = page;
+	if (page != previousPage) ImGui::SetNextWindowScroll(ImVec2(0.0f, 0.0f));
+	previousPage = page;
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ui::kSectionGap, 8.0f));
 	ImGui::BeginChild("content", ImVec2(width, -footerHeight), ImGuiChildFlags_AlwaysUseWindowPadding);
 	ImGui::PopStyleVar();
 
 	TickIdentifyPulses();
 
-	const bool driverBlocked = DriverConflictCtx.report.tier == spacecal::ConflictTier::Blocking;
-	if (ui::CurrentPage() != ui::Page::Settings && ui::CurrentPage() != ui::Page::Calibration) {
-		DrawDriverConflictPanel();
-	}
-
-	switch (ui::CurrentPage()) {
+	switch (page) {
 		case ui::Page::Calibration: DrawCalibrationPage(); break;
 		case ui::Page::BaseStations: DrawBaseStationsPage(); break;
-		case ui::Page::Smoothing:
-			if (!driverBlocked) DrawSmoothingPage();
-			break;
+		case ui::Page::Smoothing: DrawSmoothingPage(); break;
 		case ui::Page::Settings: CCal_DrawSettings(); break;
 		case ui::Page::Learn: DrawLearnPage(); break;
 		case ui::Page::About: DrawAboutPage(); break;

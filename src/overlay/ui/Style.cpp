@@ -9,6 +9,7 @@ namespace ui {
 
 	ImFont* fontBody = nullptr;
 	ImFont* fontHeading = nullptr;
+	ImFont* fontSection = nullptr;
 
 	void LoadFonts()
 	{
@@ -23,6 +24,7 @@ namespace ui {
 		io.Fonts->AddFontFromMemoryCompressedTTF(IconFont_compressed_data, IconFont_compressed_size, 22.0f, &iconConfig, kIconGlyphRanges);
 
 		fontHeading = io.Fonts->AddFontFromMemoryCompressedTTF(InterFont_compressed_data, InterFont_compressed_size, 30.0f);
+		fontSection = io.Fonts->AddFontFromMemoryCompressedTTF(InterFont_compressed_data, InterFont_compressed_size, 24.0f);
 	}
 
 	void ApplyStyle()

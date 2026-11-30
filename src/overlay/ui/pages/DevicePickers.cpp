@@ -311,7 +311,7 @@ static void BuildDeviceSelection(const VRState& state, int& initialSelected, con
 		ImGui::PushID(device.id);
 		if (!DeviceIsSelectable(device)) {
 			ImGui::PushStyleColor(ImGuiCol_Text, VRSess.state == VRConnectionState::Connected
-			                                         ? ImVec4(0.9f, 0.35f, 0.35f, 1.0f)
+			                                         ? ui::StatusColor(ui::NoteTone::Error)
 													 : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
 			ui::SelectableFit(DeviceLabel(device, true), device.id >= 0 && selected == device.id, ImGuiSelectableFlags_Disabled);
 			ImGui::PopStyleColor();

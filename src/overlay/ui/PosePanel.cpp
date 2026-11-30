@@ -218,7 +218,7 @@ void DrawRawPoseTable()
 		if (device.id >= 0 && device.id < (int)vr::k_unMaxTrackedDeviceCount) ++rows;
 	}
 	if (rows == 0) {
-		ImGui::TextDisabled("No devices yet.");
+		ImGui::TextDisabled("No device poses received.");
 	}
 	else {
 		const float rowHeight = ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y * 2.0f;

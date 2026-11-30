@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "Widgets.h"
+#include "Presentation.h"
 #include "Style.h"
 
 #include <imgui/imgui_internal.h>
@@ -12,7 +13,7 @@
 namespace ui {
 
 	namespace {
-		constexpr ImVec2 kNotePadding(10.0f, 6.0f);
+		constexpr ImVec2 kNotePadding(kSectionGap, 6.0f);
 		constexpr float kProseEms = 34.0f;
 		constexpr std::string_view kEllipsis = "...";
 		std::string fitStorage;
@@ -25,22 +26,19 @@ namespace ui {
 	    "Collects 500 samples, which takes at least 25 seconds. Continuous calibration works from the latest 500.",
 	};
 
-	bool BeginCard(const char* id)
+	bool BeginPanel(const char* id, float width)
 	{
-		ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.12f, 0.14f, 0.16f, 1.0f));
-		ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.0f);
-		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ImGui::GetStyle().FramePadding.x, 10.0f));
-		bool open = ImGui::BeginChild(id, ImVec2(0, 0),
-		                              ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(kSectionGap, kPanelPaddingY));
+		const bool open = ImGui::BeginChild(id, ImVec2(width, 0.0f),
+		                                    ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize,
+		                                    ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 		ImGui::PopStyleVar();
 		return open;
 	}
 
-	void EndCard()
+	void EndPanel()
 	{
 		ImGui::EndChild();
-		ImGui::PopStyleVar();
-		ImGui::PopStyleColor();
 	}
 
 	void TextHeading(const char* text)
@@ -51,24 +49,30 @@ namespace ui {
 		ImGui::Spacing();
 	}
 
-	void PillText(const char* text, const ImVec4& color)
+	void SectionHeading(const char* text)
 	{
-		ImVec2 textSize = ImGui::CalcTextSize(text);
-		ImVec2 pos = ImGui::GetCursorScreenPos();
-		const float padX = 10.0f, padY = 3.0f;
-		ImVec2 size(textSize.x + padX * 2, textSize.y + padY * 2);
-		ImDrawList* drawList = ImGui::GetWindowDrawList();
-		drawList->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), ImGui::GetColorU32(ImVec4(color.x, color.y, color.z, 0.25f)),
-		                        size.y * 0.5f);
-		const ImVec4 label(ImLerp(color.x, 1.0f, 0.3f), ImLerp(color.y, 1.0f, 0.3f), ImLerp(color.z, 1.0f, 0.3f), color.w);
-		drawList->AddText(ImVec2(pos.x + padX, pos.y + padY), ImGui::GetColorU32(label), text);
-		ImGui::Dummy(size);
+		ImGui::PushFont(fontSection);
+		ImGui::TextUnformatted(text);
+		ImGui::PopFont();
 	}
 
-	bool IconButton(const char* icon, const char* label, const ImVec2& size)
+	void NextSectionColumn()
 	{
-		std::string text = std::string(icon) + "  " + label;
-		return ImGui::Button(text.c_str(), size);
+		ImGui::TableNextColumn();
+		ImGui::GetCurrentWindow()->DC.CurrLineTextBaseOffset = 0.0f;
+	}
+
+	bool ActionButton(const char* label, ActionKind kind, const ImVec2& size)
+	{
+		if (kind == ActionKind::Primary || (GImGui->CurrentItemFlags & ImGuiItemFlags_Disabled) != 0) return ImGui::Button(label, size);
+		const auto& colors = ImGui::GetStyle().Colors;
+		const bool destructive = kind == ActionKind::Destructive;
+		ImGui::PushStyleColor(ImGuiCol_Button, destructive ? ImVec4(0.43f, 0.20f, 0.22f, 1.0f) : colors[ImGuiCol_FrameBg]);
+		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, destructive ? ImVec4(0.51f, 0.24f, 0.26f, 1.0f) : colors[ImGuiCol_FrameBgHovered]);
+		ImGui::PushStyleColor(ImGuiCol_ButtonActive, destructive ? ImVec4(0.56f, 0.27f, 0.29f, 1.0f) : colors[ImGuiCol_FrameBgActive]);
+		const bool pressed = ImGui::Button(label, size);
+		ImGui::PopStyleColor(3);
+		return pressed;
 	}
 
 	float CheckboxLabelIndent()
@@ -90,7 +94,7 @@ namespace ui {
 		return changed;
 	}
 
-	bool ConfirmPopup(const char* title, const char* text, const char* action)
+	bool ConfirmPopup(const char* title, const char* text, const char* action, ActionKind kind)
 	{
 		const ImGuiIO& io = ImGui::GetIO();
 		const float width = std::min(448.0f, io.DisplaySize.x - 80.0f);
@@ -103,12 +107,13 @@ namespace ui {
 			ImGui::Spacing();
 			ImGui::TextWrapped("%s", text);
 			ImGui::Spacing();
-			if (ImGui::Button(action)) {
+			if (ActionButton(action, kind)) {
 				confirmed = true;
 				ImGui::CloseCurrentPopup();
 			}
 			ImGui::SameLine();
-			if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+			if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+			if (ActionButton("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
 				ImGui::CloseCurrentPopup();
 			}
 			ImGui::EndPopup();
@@ -146,19 +151,27 @@ namespace ui {
 		va_end(args);
 	}
 
-	ImVec4 NoteTint(NoteTone tone)
+	ImVec4 StatusColor(NoteTone tone)
 	{
 		switch (tone) {
-			case NoteTone::Ok: return ImVec4(0.35f, 0.85f, 0.45f, 0.16f);
-			case NoteTone::Pending: return ImVec4(1.0f, 0.75f, 0.3f, 0.22f);
-			default: return ImVec4(0.9f, 0.4f, 0.4f, 0.24f);
+			case NoteTone::Ok: return ImVec4(0.44f, 0.86f, 0.53f, 1.0f);
+			case NoteTone::Pending: return ImVec4(1.0f, 0.76f, 0.40f, 1.0f);
+			case NoteTone::Error: return ImVec4(1.0f, 0.62f, 0.62f, 1.0f);
 		}
+		return ImGui::GetStyleColorVec4(ImGuiCol_Text);
+	}
+
+	ImVec4 NoteTint(NoteTone tone)
+	{
+		ImVec4 tint = StatusColor(tone);
+		tint.w = 0.16f;
+		return tint;
 	}
 
 	bool BeginNote(const char* id, NoteTone tone, float minTextHeight)
 	{
 		ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, kNotePadding);
-		if (!ImGui::BeginTable(id, 1, ImGuiTableFlags_None)) {
+		if (!ImGui::BeginTable(id, 1, ImGuiTableFlags_PadOuterX)) {
 			ImGui::PopStyleVar();
 			return false;
 		}
