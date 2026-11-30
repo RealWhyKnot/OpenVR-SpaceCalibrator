@@ -85,10 +85,15 @@ jobs:
         run: |
           ./.github/scripts/Test-AssertNoUpstreamReferences.ps1
 
+      - name: Install software OpenGL for tests
+        shell: pwsh
+        run: |
+          ./.github/scripts/Install-SoftwareOpenGL.ps1 -OutDir "$env:RUNNER_TEMP\mesa"
+
       - name: Configure
         shell: pwsh
         run: |
-          cmake -A x64 -B build -S . -Wno-dev "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" "-DSPACECAL_VERSION=0.0.0.0-CI" "-DSPACECAL_CHANNEL=${{ matrix.channel }}"
+          cmake -A x64 -B build -S . -Wno-dev "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" "-DSPACECAL_VERSION=0.0.0.0-CI" "-DSPACECAL_CHANNEL=${{ matrix.channel }}" "-DSPACECAL_TEST_OPENGL_DIR=$env:RUNNER_TEMP\mesa"
           if ($LASTEXITCODE -ne 0) { throw "configure failed ($LASTEXITCODE)" }
 
       - name: Build

@@ -53,6 +53,20 @@ target_link_libraries(presentation_runtime_tests PRIVATE imgui glfw gl3w opengl3
 set_target_properties(presentation_runtime_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
 add_test(NAME presentation_runtime COMMAND presentation_runtime_tests)
 set_tests_properties(presentation_runtime PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+set(SPACECAL_TEST_OPENGL_DIR "" CACHE PATH "Folder with a Mesa opengl32.dll and libgallium_wgl.dll for GPU-less test runs")
+if(SPACECAL_TEST_OPENGL_DIR)
+	set(SPACECAL_TEST_OPENGL_FILES ${SPACECAL_TEST_OPENGL_DIR}/opengl32.dll ${SPACECAL_TEST_OPENGL_DIR}/libgallium_wgl.dll)
+	foreach(opengl_file ${SPACECAL_TEST_OPENGL_FILES})
+		if(NOT EXISTS ${opengl_file})
+			message(FATAL_ERROR "SPACECAL_TEST_OPENGL_DIR has no ${opengl_file}")
+		endif()
+	endforeach()
+	set_target_properties(presentation_runtime_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/software_opengl)
+	add_custom_command(TARGET presentation_runtime_tests POST_BUILD
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SPACECAL_TEST_OPENGL_FILES} $<TARGET_FILE_DIR:presentation_runtime_tests>
+		VERBATIM)
+	set_tests_properties(presentation_runtime PROPERTIES ENVIRONMENT "GALLIUM_DRIVER=llvmpipe;SPACECAL_EXPECT_RENDERER=llvmpipe")
+endif()
 
 add_executable(posehealth_tests posehealth_tests.cpp)
 target_include_directories(posehealth_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/src/overlay ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
