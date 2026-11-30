@@ -156,6 +156,7 @@ namespace jointcal {
 		const Mat12& Covariance() const { return P_; }
 		FilterEvent LastEvent() const { return ev_; }
 		MountConsumption LastMountConsumption() const { return mountConsumption_; }
+		bool MountCheckPending() const { return job_ && !replayMountTiming_ && !job_->done.load(std::memory_order_acquire); }
 		void ReplayMountTiming(bool enabled) { replayMountTiming_ = enabled; }
 		void ScheduleMountConsumption(MountConsumption consumption) { replayMountConsumption_ = consumption; }
 

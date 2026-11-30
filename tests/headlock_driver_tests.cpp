@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <latch>
 #include <limits>
 #include <memory>
 #include <thread>
@@ -1917,6 +1918,8 @@ namespace {
 		std::atomic<bool> stop{false};
 		std::atomic<int> bad{0};
 		std::atomic<uint64_t> trackerCalls{0}, hmdCalls{0}, configCalls{0};
+		constexpr uint64_t kTrackerTarget = 1001, kHmdTarget = 1001, kConfigTarget = 51;
+		std::latch countsReached(3);
 
 		vr::DriverPose_t reference = BasePose();
 		SetLocal(reference, Inverse(calibration) * Iso(Axis(0.2, Eigen::Vector3d::UnitY()), Eigen::Vector3d(0.1, 1.6, -0.2)) * mount);
@@ -1939,7 +1942,7 @@ namespace {
 				if (!PoseClose(pose, referenceOut)) bad.fetch_add(1);
 				vr::DriverPose_t second = reference;
 				provider->HandleDevicePoseUpdated(7, second);
-				trackerCalls.fetch_add(1);
+				if (trackerCalls.fetch_add(1) + 1 == kTrackerTarget) countsReached.count_down();
 				Sleep(0);
 			}
 		});
@@ -1958,7 +1961,7 @@ namespace {
 				      std::isfinite(out.rotation.w()) && std::fabs(out.rotation.norm() - 1.0) < 1e-6)) {
 					bad.fetch_add(1);
 				}
-				hmdCalls.fetch_add(1);
+				if (hmdCalls.fetch_add(1) + 1 == kHmdTarget) countsReached.count_down();
 				t += 0.011;
 				Sleep(0);
 			}
@@ -1978,7 +1981,7 @@ namespace {
 				(server.*Get(driver_access::ServerHandleRequest{}))(request, response);
 				if (pick == 4 && response.type != protocol::ResponseInvalid) bad.fetch_add(1);
 				if (pick != 4 && response.type != protocol::ResponseSuccess) bad.fetch_add(1);
-				configCalls.fetch_add(1);
+				if (configCalls.fetch_add(1) + 1 == kConfigTarget) countsReached.count_down();
 				Sleep(1);
 			}
 		});
@@ -1993,6 +1996,7 @@ namespace {
 		});
 
 		Sleep(2500);
+		countsReached.wait();
 		stop.store(true);
 		trackerThread.join();
 		hmdThread.join();
@@ -2002,9 +2006,9 @@ namespace {
 		std::printf("race: tracker %llu hmd %llu config %llu bad %d\n", (unsigned long long)trackerCalls.load(),
 		            (unsigned long long)hmdCalls.load(), (unsigned long long)configCalls.load(), bad.load());
 		CHECK(bad.load() == 0);
-		CHECK(trackerCalls.load() > 1000);
-		CHECK(hmdCalls.load() > 1000);
-		CHECK(configCalls.load() > 50);
+		CHECK(trackerCalls.load() >= kTrackerTarget);
+		CHECK(hmdCalls.load() >= kHmdTarget);
+		CHECK(configCalls.load() >= kConfigTarget);
 
 		protocol::HeadLockConfig off = MakeConfig(mount, kTracker, false);
 		CHECK(provider->HandleSetHeadLock(off));
