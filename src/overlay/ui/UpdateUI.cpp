@@ -54,7 +54,7 @@ void DrawUpdatePrompt()
 	ImGui::Text("Space Calibrator %s", UpdaterCtx.available.tag.c_str());
 	ImGui::TextDisabled("Installed: v" SPACECAL_VERSION_STRING " (" SPACECAL_CHANNEL ")");
 	ImGui::Spacing();
-	ui::TextWrapped("The update downloads now and installs itself the next time SteamVR closes.");
+	ui::TextWrapped("Downloads now. Installs after SteamVR closes.");
 	ImGui::Spacing();
 	ImGui::Separator();
 	ImGui::Spacing();
@@ -85,13 +85,13 @@ void DrawUpdatesPanel(ImVec2 panel_size)
 		ImGui::TextDisabled("dev build: update checks are off");
 	}
 	else {
-		ImGui::TextDisabled("Installed: v" SPACECAL_VERSION_STRING " (" SPACECAL_CHANNEL ")");
-		if (ImGui::Checkbox("Check for updates when the overlay starts", &UpdaterCtx.settings.checkOnStartup)) {
+		if (ImGui::Checkbox("Check at startup", &UpdaterCtx.settings.checkOnStartup)) {
 			SaveUpdateSettings(UpdaterCtx.settings);
 		}
-		if (ImGui::Checkbox("Install updates automatically when SteamVR closes", &UpdaterCtx.settings.autoInstall)) {
+		if (ImGui::Checkbox("Install automatically", &UpdaterCtx.settings.autoInstall)) {
 			SaveUpdateSettings(UpdaterCtx.settings);
 		}
+		ui::Tooltip("Updates install after SteamVR closes.");
 		ui::BeginDisabledLook(UpdaterCtx.state == UpdateState::Checking);
 		if (ImGui::Button("Check now")) {
 			UpdaterCtx.StartCheck(true);
@@ -109,7 +109,9 @@ void DrawUpdatesPanel(ImVec2 panel_size)
 		else {
 			std::string status = UpdaterCtx.StatusText();
 			if (!status.empty()) {
-				ImGui::TextDisabled("%s", status.c_str());
+				ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+				ui::TextWrapped("%s", status.c_str());
+				ImGui::PopStyleColor();
 			}
 		}
 		if (!UpdaterCtx.lastRunNote.empty()) {

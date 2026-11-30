@@ -18,13 +18,10 @@ inline void TextWithWidth(const char* label, const char* text, float width)
 	ImGui::EndChild();
 }
 
-void ShowVersionLine();
 void DrawUpdatePrompt();
 void DrawUpdatesPanel(ImVec2 panel_size);
-void DrawRawPosePanel(ImVec2 panel_size);
-void DrawSmoothingPanel(ImVec2 panel_size);
-void DrawFingerSmoothingPanel(ImVec2 panel_size);
-void DrawStickSmoothingPanel(ImVec2 panel_size);
+void DrawRawPoseTable();
+void DrawSmoothingPage();
 void DrawCalibrationPage();
 void DrawLegacyCleanupPopup();
 void DrawDriverConflictPanel();

@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "AppWindow.h"
 #include "Constants.h"
+#include "ui/Presentation.h"
 #include "ui/Style.h"
 
 #include <imgui/imgui.h>
@@ -72,17 +73,15 @@ void CreateGLFWWindow(bool startMinimized)
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 2);
 	glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-	glfwWindowHint(GLFW_RESIZABLE, false);
+	glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
 
 #ifdef DEBUG_LOGS
 	glfwWindowHint(GLFW_OPENGL_DEBUG_CONTEXT, GL_TRUE);
 #endif
 
-	AppWindow.fboWidth = 1200;
-	AppWindow.fboHeight = 800;
-
-	AppWindow.window = glfwCreateWindow(AppWindow.fboWidth, AppWindow.fboHeight, "Space Calibrator", nullptr, nullptr);
+	AppWindow.window = glfwCreateWindow(ui::kDesktopWidth, ui::kDesktopHeight, "Space Calibrator", nullptr, nullptr);
 	if (!AppWindow.window) throw std::runtime_error("Failed to create window");
+	glfwSetWindowSizeLimits(AppWindow.window, ui::kDesktopMinWidth, ui::kDesktopMinHeight, GLFW_DONT_CARE, GLFW_DONT_CARE);
 
 	glfwMakeContextCurrent(AppWindow.window);
 	glfwSwapInterval(1);
@@ -111,13 +110,19 @@ void CreateGLFWWindow(bool startMinimized)
 	ui::LoadFonts();
 
 	ImGui_ImplGlfw_InitForOpenGL(AppWindow.window, true);
+	glfwSetMouseButtonCallback(AppWindow.window, [](GLFWwindow* window, int button, int action, int mods) {
+		if (!AppWindow.dashboardActive) ImGui_ImplGlfw_MouseButtonCallback(window, button, action, mods);
+	});
+	glfwSetScrollCallback(AppWindow.window, [](GLFWwindow* window, double scrollX, double scrollY) {
+		if (!AppWindow.dashboardActive) ImGui_ImplGlfw_ScrollCallback(window, scrollX, scrollY);
+	});
 	ImGui_ImplOpenGL3_Init("#version 330");
 
 	ui::ApplyStyle();
 
 	glGenTextures(1, &AppWindow.fboTexture);
 	glBindTexture(GL_TEXTURE_2D, AppWindow.fboTexture);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, AppWindow.fboWidth, AppWindow.fboHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ui::kDashboardWidth, ui::kDashboardHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 
@@ -135,6 +140,7 @@ void CreateGLFWWindow(bool startMinimized)
 
 void DestroyGLFWResources()
 {
+	glfwSetFramebufferSizeCallback(AppWindow.window, nullptr);
 	if (AppWindow.fbo) glDeleteFramebuffers(1, &AppWindow.fbo);
 	if (AppWindow.fboTexture) glDeleteTextures(1, &AppWindow.fboTexture);
 

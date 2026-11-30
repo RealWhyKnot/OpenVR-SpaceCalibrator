@@ -93,7 +93,7 @@ namespace ui {
 	bool ConfirmPopup(const char* title, const char* text, const char* action)
 	{
 		const ImGuiIO& io = ImGui::GetIO();
-		const float width = io.DisplaySize.x - 80.0f < 520.0f ? io.DisplaySize.x - 80.0f : 520.0f;
+		const float width = std::min(448.0f, io.DisplaySize.x - 80.0f);
 		ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
 		ImGui::SetNextWindowSize(ImVec2(width, 0.0f), ImGuiCond_Always);
 		const ImGuiWindowFlags flags =
@@ -103,13 +103,12 @@ namespace ui {
 			ImGui::Spacing();
 			ImGui::TextWrapped("%s", text);
 			ImGui::Spacing();
-			const float button = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-			if (ImGui::Button(action, ImVec2(button, 0.0f))) {
+			if (ImGui::Button(action)) {
 				confirmed = true;
 				ImGui::CloseCurrentPopup();
 			}
 			ImGui::SameLine();
-			if (ImGui::Button("Cancel", ImVec2(button, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+			if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
 				ImGui::CloseCurrentPopup();
 			}
 			ImGui::EndPopup();

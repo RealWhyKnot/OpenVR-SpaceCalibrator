@@ -6,7 +6,6 @@
 
 #include <imgui/imgui.h>
 #include <imgui/imgui_internal.h>
-#include "imgui_extensions.h"
 
 #include <algorithm>
 #include <cmath>
@@ -211,48 +210,40 @@ namespace {
 
 }
 
-void DrawRawPosePanel(ImVec2 panel_size)
+void DrawRawPoseTable()
 {
-	ImGui::BeginGroupPanel("Device poses", panel_size);
-	const bool open = ui::TreeNode("Show raw poses", ImGuiTreeNodeFlags_SpanAvailWidth);
-	ui::Tooltip("What each device's driver reports, before smoothing and before this app's offset. Use it to see why calibration "
-	            "skips a tracker.");
-	if (open) {
-		const VRState& state = LoadVRState();
-		int rows = 0;
-		for (const VRDevice& device : state.devices) {
-			if (device.id >= 0 && device.id < (int)vr::k_unMaxTrackedDeviceCount) ++rows;
-		}
-		if (rows == 0) {
-			ImGui::TextDisabled("No devices yet.");
-		}
-		else {
-			const float rowHeight = ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y * 2.0f;
-			ImGuiTableFlags flags = ImGuiTableFlags_SizingStretchProp;
-			ImVec2 outer(0.0f, 0.0f);
-			if (rows > kVisibleRows) {
-				flags |= ImGuiTableFlags_ScrollY;
-				outer.y = rowHeight * (kVisibleRows + 1);
-			}
-			if (ImGui::BeginTable("RawPoses", kColumnCount, flags, outer)) {
-				ImGui::TableSetupScrollFreeze(0, 1);
-				ImGui::TableSetupColumn(kColumns[0].name, ImGuiTableColumnFlags_WidthStretch, 1.0f);
-				for (int column = 1; column < kColumnCount; ++column)
-					ImGui::TableSetupColumn(kColumns[column].name, ImGuiTableColumnFlags_WidthFixed, ColumnWidth(kColumns[column]));
-				ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
-				for (int column = 0; column < kColumnCount; ++column) {
-					ImGui::TableSetColumnIndex(column);
-					ImGui::TableHeader(kColumns[column].name);
-					if (kColumns[column].tip) ui::Tooltip(kColumns[column].tip);
-				}
-				for (const VRDevice& device : state.devices) {
-					if (device.id < 0 || device.id >= (int)vr::k_unMaxTrackedDeviceCount) continue;
-					DrawDeviceRow(device, CalCtx.devicePoses[device.id]);
-				}
-				ImGui::EndTable();
-			}
-		}
-		ImGui::TreePop();
+	const VRState& state = LoadVRState();
+	int rows = 0;
+	for (const VRDevice& device : state.devices) {
+		if (device.id >= 0 && device.id < (int)vr::k_unMaxTrackedDeviceCount) ++rows;
 	}
-	ImGui::EndGroupPanel();
+	if (rows == 0) {
+		ImGui::TextDisabled("No devices yet.");
+	}
+	else {
+		const float rowHeight = ImGui::GetTextLineHeight() + ImGui::GetStyle().CellPadding.y * 2.0f;
+		ImGuiTableFlags flags = ImGuiTableFlags_SizingStretchProp;
+		ImVec2 outer(0.0f, 0.0f);
+		if (rows > kVisibleRows) {
+			flags |= ImGuiTableFlags_ScrollY;
+			outer.y = rowHeight * (kVisibleRows + 1);
+		}
+		if (ImGui::BeginTable("RawPoses", kColumnCount, flags, outer)) {
+			ImGui::TableSetupScrollFreeze(0, 1);
+			ImGui::TableSetupColumn(kColumns[0].name, ImGuiTableColumnFlags_WidthStretch, 1.0f);
+			for (int column = 1; column < kColumnCount; ++column)
+				ImGui::TableSetupColumn(kColumns[column].name, ImGuiTableColumnFlags_WidthFixed, ColumnWidth(kColumns[column]));
+			ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
+			for (int column = 0; column < kColumnCount; ++column) {
+				ImGui::TableSetColumnIndex(column);
+				ImGui::TableHeader(kColumns[column].name);
+				if (kColumns[column].tip) ui::Tooltip(kColumns[column].tip);
+			}
+			for (const VRDevice& device : state.devices) {
+				if (device.id < 0 || device.id >= (int)vr::k_unMaxTrackedDeviceCount) continue;
+				DrawDeviceRow(device, CalCtx.devicePoses[device.id]);
+			}
+			ImGui::EndTable();
+		}
+	}
 }

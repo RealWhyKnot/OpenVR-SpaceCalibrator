@@ -1,34 +1,47 @@
 #include "stdafx.h"
 #include "UserInterface.h"
 #include "UiCommon.h"
+#include "Presentation.h"
 #include "Sidebar.h"
-#include "Style.h"
 #include "Widgets.h"
-#include "Calibration.h"
 #include "DriverConflictState.h"
-#include "CalibrationMetrics.h"
 #include "Updater.h"
 #include "Version.h"
-#include "VRSession.h"
 
 #include <imgui/imgui.h>
-#include "imgui_extensions.h"
 
-static bool runningInOverlay;
+#include <algorithm>
+#include <cmath>
 
-static void DrawSmoothingPage()
+static void DrawFooter(float left, float width, float height, bool runningInOverlay)
 {
-	ui::TextHeading("Smoothing");
-	ImVec2 panel_size{ImGui::GetWindowContentRegionMax().x - ImGui::GetWindowContentRegionMin().x, 0};
-	DrawSmoothingPanel(panel_size);
-	DrawFingerSmoothingPanel(panel_size);
-	DrawStickSmoothingPanel(panel_size);
+	ImGui::SetCursorPos(ImVec2(left, ImGui::GetWindowHeight() - height));
+	ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_MenuBarBg));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ui::kSectionGap, 8.0f));
+	ImGui::BeginChild("bottom line", ImVec2(width, height), ImGuiChildFlags_AlwaysUseWindowPadding,
+	                  ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+	ImGui::PopStyleVar();
+
+	ImGui::TextDisabled("v" SPACECAL_VERSION_STRING " (" SPACECAL_CHANNEL ")");
+	if (runningInOverlay) {
+		ImGui::SameLine(0.0f, ui::kSectionGap);
+		ImGui::TextDisabled("Close dashboard to use desktop mouse");
+	}
+	const std::string updateStatus = UpdaterCtx.StatusText();
+	if (!updateStatus.empty()) {
+		ImGui::SameLine(0.0f, ui::kSectionGap);
+		const float room = ImGui::GetContentRegionAvail().x - ui::ConnectionStatusWidth() - ui::kSectionGap;
+		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+		ui::TextFit(updateStatus.c_str(), room);
+		ImGui::PopStyleColor();
+	}
+	ui::DrawConnectionStatus();
+	ImGui::EndChild();
+	ImGui::PopStyleColor();
 }
 
-void BuildMainWindow(bool runningInOverlay_)
+void BuildMainWindow(bool runningInOverlay)
 {
-	runningInOverlay = runningInOverlay_;
-
 	auto& io = ImGui::GetIO();
 
 	ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
@@ -42,13 +55,20 @@ void BuildMainWindow(bool runningInOverlay_)
 		return;
 	}
 
-	ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImGui::GetStyleColorVec4(ImGuiCol_Button));
+	const auto& style = ImGui::GetStyle();
+	const float width = std::min(io.DisplaySize.x, ui::kWorkAreaWidth);
+	const float left = std::floor((io.DisplaySize.x - width) * 0.5f);
+	const float footerHeight = ImGui::GetTextLineHeight() + 16.0f;
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.x, runningInOverlay ? 10.0f : 9.0f));
+	ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImGui::GetStyleColorVec4(ImGuiCol_SliderGrab));
 
-	ui::DrawSidebar();
-	ImGui::SameLine(0.0f, 0.0f);
+	ImGui::SetCursorPosX(left);
+	ui::DrawNavigationBar(width);
 
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 14.0f));
-	ImGui::BeginChild("content", ImVec2(0.0f, -ImGui::GetFrameHeightWithSpacing()), ImGuiChildFlags_AlwaysUseWindowPadding);
+	ImGui::SetCursorPosX(left);
+	ImGui::SetCursorPosY(ImGui::GetCursorPosY() - style.ItemSpacing.y);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ui::kSectionGap, 8.0f));
+	ImGui::BeginChild("content", ImVec2(width, -footerHeight), ImGuiChildFlags_AlwaysUseWindowPadding);
 	ImGui::PopStyleVar();
 
 	TickIdentifyPulses();
@@ -74,29 +94,9 @@ void BuildMainWindow(bool runningInOverlay_)
 
 	ImGui::EndChild();
 
-	ShowVersionLine();
+	DrawFooter(left, width, footerHeight, runningInOverlay);
 
 	ImGui::PopStyleColor();
+	ImGui::PopStyleVar();
 	ImGui::End();
-}
-
-void ShowVersionLine()
-{
-	ImGui::SetNextWindowPos(ImVec2(10.0f, ImGui::GetWindowHeight() - ImGui::GetFrameHeightWithSpacing()));
-	if (!ImGui::BeginChild("bottom line", ImVec2(ImGui::GetWindowWidth() - 20.0f, ImGui::GetFrameHeightWithSpacing() * 2),
-	                       ImGuiChildFlags_None)) {
-		ImGui::EndChild();
-		return;
-	}
-	ImGui::Text("Space Calibrator v" SPACECAL_VERSION_STRING " (" SPACECAL_CHANNEL ")");
-	if (runningInOverlay) {
-		ImGui::SameLine();
-		ImGui::Text("- close VR overlay to use mouse");
-	}
-	std::string updateStatus = UpdaterCtx.StatusText();
-	if (!updateStatus.empty()) {
-		ImGui::SameLine();
-		ImGui::TextDisabled("- %s", updateStatus.c_str());
-	}
-	ImGui::EndChild();
 }

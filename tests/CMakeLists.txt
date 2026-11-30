@@ -42,6 +42,18 @@ target_link_libraries(dashboard_pointer_tests PRIVATE imgui)
 set_target_properties(dashboard_pointer_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
 add_test(NAME dashboard_pointer COMMAND dashboard_pointer_tests)
 
+add_executable(presentation_runtime_tests presentation_runtime_tests.cpp
+	${CMAKE_SOURCE_DIR}/src/overlay/AppWindow.cpp
+	${CMAKE_SOURCE_DIR}/src/overlay/stb_image_impl.cpp
+	${CMAKE_SOURCE_DIR}/lib/imgui/backends/imgui_impl_glfw.cpp
+	${CMAKE_SOURCE_DIR}/lib/imgui/backends/imgui_impl_opengl3.cpp)
+target_include_directories(presentation_runtime_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/overlay ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/lib ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
+target_compile_definitions(presentation_runtime_tests PRIVATE NOMINMAX UNICODE VR_API_EXPORT SPACECAL_TEST_ASSET_DIR="${CMAKE_SOURCE_DIR}/src/overlay")
+target_link_libraries(presentation_runtime_tests PRIVATE imgui glfw gl3w opengl32 dwmapi)
+set_target_properties(presentation_runtime_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
+add_test(NAME presentation_runtime COMMAND presentation_runtime_tests)
+set_tests_properties(presentation_runtime PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+
 add_executable(posehealth_tests posehealth_tests.cpp)
 target_include_directories(posehealth_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/common ${CMAKE_SOURCE_DIR}/src/overlay ${CMAKE_SOURCE_DIR}/lib/openvr/headers)
 set_target_properties(posehealth_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
