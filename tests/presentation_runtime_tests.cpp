@@ -263,8 +263,15 @@ int main()
 		const std::string renderer = reinterpret_cast<const char*>(rendererName);
 		std::printf("INFO OpenGL renderer: %s\n", renderer.c_str());
 		std::array<char, 64> expectedRenderer{};
-		if (GetEnvironmentVariableA("SPACECAL_EXPECT_RENDERER", expectedRenderer.data(), static_cast<DWORD>(expectedRenderer.size())) > 0)
+		SetLastError(ERROR_SUCCESS);
+		const DWORD expectedLength =
+		    GetEnvironmentVariableA("SPACECAL_EXPECT_RENDERER", expectedRenderer.data(), static_cast<DWORD>(expectedRenderer.size()));
+		if (expectedLength == 0)
+			Require(GetLastError() == ERROR_ENVVAR_NOT_FOUND, "SPACECAL_EXPECT_RENDERER is readable and not empty");
+		else {
+			Require(expectedLength < expectedRenderer.size(), "SPACECAL_EXPECT_RENDERER fits the renderer name buffer");
 			Require(renderer.find(expectedRenderer.data()) != std::string::npos, "OpenGL context uses the expected renderer");
+		}
 		Require(glfwGetWindowAttrib(AppWindow.window, GLFW_VISIBLE) == GLFW_FALSE, "production window remains hidden");
 		Require(glfwGetWindowAttrib(AppWindow.window, GLFW_RESIZABLE) == GLFW_TRUE, "desktop window is resizable");
 		RunLoop();
