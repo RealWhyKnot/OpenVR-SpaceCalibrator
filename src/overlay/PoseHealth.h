@@ -22,6 +22,46 @@ namespace spacecal {
 		       std::fabs(referenceTime - targetTime) <= headlock::kPairSkewSeconds;
 	}
 
+	enum class PairRejection
+	{
+		None,
+		NoReference,
+		ReferenceStale,
+		TargetStale,
+		PairDelta,
+		Count
+	};
+
+	inline PairRejection ClassifyPairTiming(double now, bool referenceCandidate, double referenceTime, double targetTime)
+	{
+		if (!referenceCandidate) return PairRejection::NoReference;
+		if (!std::isfinite(referenceTime) || std::fabs(now - referenceTime) > headlock::kPairAgeSeconds)
+			return PairRejection::ReferenceStale;
+		if (!std::isfinite(targetTime) || std::fabs(now - targetTime) > headlock::kPairAgeSeconds) return PairRejection::TargetStale;
+		if (std::fabs(referenceTime - targetTime) > headlock::kPairSkewSeconds) return PairRejection::PairDelta;
+		return PairRejection::None;
+	}
+
+	inline const char* PairRejectionName(PairRejection rejection)
+	{
+		switch (rejection) {
+			case PairRejection::None: return "paired";
+			case PairRejection::NoReference: return "no reference candidate";
+			case PairRejection::ReferenceStale: return "reference stale";
+			case PairRejection::TargetStale: return "target stale";
+			case PairRejection::PairDelta: return "pair delta over limit";
+			case PairRejection::Count: break;
+		}
+		return "unknown";
+	}
+
+	struct PairTiming
+	{
+		PairRejection rejection = PairRejection::None;
+		bool referenceCandidate = false;
+		double now = NAN, referenceTime = NAN, targetTime = NAN, referenceOffset = NAN, targetOffset = NAN;
+	};
+
 	enum class SampleVerdict
 	{
 		Use,
@@ -116,8 +156,11 @@ namespace spacecal {
 			return true;
 		}
 
+		const PairTiming& LastTiming() const { return timing_; }
+
 		PairAvailability Match(PoseCallbacks& target, double now, MatchedPoses& pair)
 		{
+			timing_ = {};
 			if (gap_ || target.gap_ || !target.runtimeTracking_) {
 				gap_ = target.gap_ = false;
 				return PairAvailability::Gap;
@@ -127,7 +170,14 @@ namespace spacecal {
 			const auto* tracking = target.history_.Nearest(target.latestTime_, target.consumedTime_ + headlock::kMinStep);
 			if (!tracking) return PairAvailability::Waiting;
 			const auto* reference = history_.Nearest(tracking->time, consumedTime_ + headlock::kMinStep);
-			if (!reference || !FreshPosePair(now, reference->time, tracking->time)) return PairAvailability::Skewed;
+			if (!reference || !FreshPosePair(now, reference->time, tracking->time)) {
+				const auto* candidate =
+				    reference ? reference : history_.Nearest(tracking->time, consumedTime_ + headlock::kMinStep, INFINITY);
+				const auto* shown = candidate ? candidate : history_.Nearest(tracking->time, -INFINITY, INFINITY);
+				timing_ = Timing(now, candidate != nullptr, shown, *tracking);
+				return PairAvailability::Skewed;
+			}
+			timing_ = Timing(now, true, reference, *tracking);
 			consumedTime_ = reference->time;
 			target.consumedTime_ = tracking->time;
 			pair = {reference->pose,  tracking->pose,   reference->time,         tracking->time,
@@ -136,6 +186,23 @@ namespace spacecal {
 		}
 
 	private:
+		using Entry = headlock::PoseHistory<vr::DriverPose_t>::Entry;
+
+		static PairTiming Timing(double now, bool referenceCandidate, const Entry* reference, const Entry& target)
+		{
+			PairTiming timing;
+			timing.referenceCandidate = referenceCandidate;
+			timing.now = now;
+			timing.targetTime = target.time;
+			timing.targetOffset = target.pose.poseTimeOffset;
+			if (reference) {
+				timing.referenceTime = reference->time;
+				timing.referenceOffset = reference->pose.poseTimeOffset;
+			}
+			timing.rejection = ClassifyPairTiming(now, referenceCandidate, timing.referenceTime, timing.targetTime);
+			return timing;
+		}
+
 		void DiscardHistory()
 		{
 			gap_ = true;
@@ -144,6 +211,7 @@ namespace spacecal {
 		}
 
 		headlock::PoseHistory<vr::DriverPose_t> history_;
+		PairTiming timing_;
 		double latestTime_ = -INFINITY, consumedTime_ = -INFINITY;
 		uint32_t basisGeneration_ = 0, continuityEpoch_ = 0, runtimeEpoch_ = 0;
 		protocol::PoseAdmission admission_ = protocol::PoseAdmission::Unavailable;

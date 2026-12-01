@@ -19,6 +19,8 @@ namespace Metrics {
 		HeadLock,
 		HeadLockDriver,
 		Settings,
+		Pairing,
+		PairingSummary,
 		Count
 	};
 

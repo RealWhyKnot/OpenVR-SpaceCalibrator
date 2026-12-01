@@ -139,7 +139,11 @@ namespace {
 
 	float CalibrationStatusHeight(float width)
 	{
-		return std::max(ImGui::GetTextLineHeight() * 2.0f, ImGui::CalcTextSize(kFailureReferenceNotTracking, nullptr, false, width).y);
+		float height = ImGui::GetTextLineHeight() * 2.0f;
+		for (const char* text :
+		     {kFailureReferenceNotTracking, kFailureReferenceNoPairs, kFailureReferenceLate, kFailureTargetLate, kFailurePairTiming})
+			height = std::max(height, ImGui::CalcTextSize(text, nullptr, false, width).y);
+		return height;
 	}
 
 	void DrawCalibrationStatus(const DeviceSelection& selection, bool oneShot, bool continuous, bool headLock)

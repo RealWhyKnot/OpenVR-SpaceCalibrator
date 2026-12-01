@@ -52,6 +52,12 @@ inline constexpr const char* kFailureTargetNotTracking =
 inline constexpr const char* kFailureReferenceNotTracking =
     "Reference device is not tracking. Check that both devices are on and tracking, then try again.";
 inline constexpr const char* kFailureMissingDevice = "Pick a reference and a target device, then start again.";
+inline constexpr const char* kFailureReferenceNoPairs =
+    "No new poses came from the reference device. Check that it's tracking, then try again.";
+inline constexpr const char* kFailureReferenceLate =
+    "Reference device poses arrived over 100 ms late. Check its connection, then try again.";
+inline constexpr const char* kFailureTargetLate = "Target device poses arrived over 100 ms late. Check its connection, then try again.";
+inline constexpr const char* kFailurePairTiming = "Reference and target poses were over 25 ms apart in time, so they couldn't be paired.";
 
 struct CalibrationContext
 {

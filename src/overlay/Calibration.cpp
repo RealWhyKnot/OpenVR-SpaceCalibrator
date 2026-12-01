@@ -8,6 +8,7 @@
 #include "CalibrationRecording.h"
 #include "DriverRequestCache.h"
 #include "HeadLockObserve.h"
+#include "PairingDiagnostics.h"
 #include "PoseHealth.h"
 #include "TrackingSystemFixups.h"
 #include "VRSession.h"
@@ -32,6 +33,7 @@ static constexpr size_t kMaximumCalibrationSamples = 500;
 static constexpr double kOneShotDeadline = 28.0;
 static constexpr double kHeadLockPollSeconds = 0.25;
 static spacecal::PoseCallbacks poseCallbacks[vr::k_unMaxTrackedDeviceCount];
+static spacecal::PairingDiagnostics pairing;
 static bool originWaitLogged = false;
 static uint64_t appliedCalibrationGeneration = 0;
 static void PollHeadLockStatus(double time);
@@ -110,6 +112,42 @@ namespace {
 		return ticks / frequency;
 	}
 
+	const char* PairRejectionBlocker(spacecal::PairRejection rejection)
+	{
+		using spacecal::PairRejection;
+		switch (rejection) {
+			case PairRejection::NoReference: return "No new reference pose arrived within 25 ms of the target pose.";
+			case PairRejection::ReferenceStale: return "Reference pose is more than 100 ms old.";
+			case PairRejection::TargetStale: return "Target pose is more than 100 ms old.";
+			case PairRejection::PairDelta: return "Reference and target pose timestamps are more than 25 ms apart.";
+			case PairRejection::None:
+			case PairRejection::Count: break;
+		}
+		return "Reference and target pose timestamps are too far apart.";
+	}
+
+	const char* PairRejectionFailure(spacecal::PairRejection rejection)
+	{
+		using spacecal::PairRejection;
+		switch (rejection) {
+			case PairRejection::NoReference: return kFailureReferenceNoPairs;
+			case PairRejection::ReferenceStale: return kFailureReferenceLate;
+			case PairRejection::TargetStale: return kFailureTargetLate;
+			case PairRejection::PairDelta: return kFailurePairTiming;
+			case PairRejection::None:
+			case PairRejection::Count: break;
+		}
+		return kFailureSamplesMismatch;
+	}
+
+	void NotePairing(const CalibrationContext& ctx, double now, spacecal::PairAvailability availability, const spacecal::PairTiming& timing)
+	{
+		if (ctx.state == CalibrationState::Continuous && ctx.hasAppliedCalibrationResult) return;
+		pairing.Note(now, availability, timing, ctx.referenceStandby.serial, ctx.targetStandby.serial,
+		             [](std::string_view line) { return Metrics::WriteDiagnosticEvent(DiagnosticKind::Pairing, line); });
+		pairing.Summarize(now, [](std::string_view line) { return Metrics::WriteDiagnosticEvent(DiagnosticKind::PairingSummary, line); });
+	}
+
 	bool CollectSample(const CalibrationContext& ctx, spacecal::PairAvailability& availability)
 	{
 		vr::DriverPose_t reference = ctx.devicePoses[ctx.referenceID];
@@ -164,11 +202,12 @@ namespace {
 
 		spacecal::MatchedPoses pair;
 		availability = poseCallbacks[referenceId].Match(poseCallbacks[targetId], time, pair);
+		NotePairing(ctx, time, availability, poseCallbacks[referenceId].LastTiming());
 		if (availability != spacecal::PairAvailability::Fresh) {
 			using spacecal::PairAvailability;
 			switch (availability) {
 				case PairAvailability::Gap: SetBlocker("Waiting for a fresh pair of poses after a tracking gap."); break;
-				case PairAvailability::Skewed: SetBlocker("Reference and target pose timestamps are too far apart."); break;
+				case PairAvailability::Skewed: SetBlocker(PairRejectionBlocker(poseCallbacks[referenceId].LastTiming().rejection)); break;
 				default: SetBlocker("Waiting for a new pose pair."); break;
 			}
 			return false;
@@ -590,6 +629,7 @@ static void PrepareCalibration()
 	CalCtx.hasAppliedCalibrationResult = false;
 	CalCtx.calibrationSaved = false;
 	CalCtx.attemptStarted = glfwGetTime();
+	pairing.Begin();
 	suspectMountPairs.clear();
 	AssignTargets();
 	CalCtx.state = CalibrationState::Begin;
@@ -824,9 +864,10 @@ void CalibrationTick(double time)
 	if (missing || timedOut) {
 		HeadLockStep(ctx, time, false);
 		if (!continuous) {
+			if (timedOut) Metrics::WriteDiagnosticEvent(DiagnosticKind::Lifecycle, pairing.AttemptLine());
 			failOneShot(ctx, missing ? kFailureMissingDevice
 			                         : (ctx.ReferencePoseIsValidSimple() && ctx.TargetPoseIsValidSimple()
-			                                ? kFailureSamplesMismatch
+			                                ? PairRejectionFailure(pairing.DominantRejection())
 											: "Check that both devices are tracking."));
 		}
 		return;
