@@ -1,7 +1,12 @@
+#include "PairingDiagnostics.h"
 #include "PoseHealth.h"
 
+#include <cmath>
 #include <cstdio>
 #include <limits>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace {
 
@@ -182,6 +187,171 @@ namespace {
 		CHECK(pair.referenceEpoch == 1 && pair.targetEpoch == 3);
 	}
 
+	void TestPairTimingClassification()
+	{
+		CHECK(ClassifyPairTiming(1.0, false, 1.0, 1.0) == PairRejection::NoReference);
+		CHECK(ClassifyPairTiming(1.0, true, 0.88, 0.9) == PairRejection::ReferenceStale);
+		CHECK(ClassifyPairTiming(1.0, true, NAN, 1.0) == PairRejection::ReferenceStale);
+		CHECK(ClassifyPairTiming(1.0, true, 0.95, 0.89) == PairRejection::TargetStale);
+		CHECK(ClassifyPairTiming(1.0, true, 1.0, NAN) == PairRejection::TargetStale);
+		CHECK(ClassifyPairTiming(1.0, true, 0.96, 1.0) == PairRejection::PairDelta);
+		CHECK(ClassifyPairTiming(1.0, true, 1.0, 0.96) == PairRejection::PairDelta);
+		CHECK(ClassifyPairTiming(1.0, true, 0.98, 1.0) == PairRejection::None);
+		CHECK(ClassifyPairTiming(1.0, true, 0.88, 0.85) == PairRejection::ReferenceStale);
+
+		for (int referenceStep = 0; referenceStep <= 40; ++referenceStep) {
+			for (int targetStep = 0; targetStep <= 40; ++targetStep) {
+				const double referenceTime = 0.8 + referenceStep * 0.00625;
+				const double targetTime = 0.8 + targetStep * 0.00625;
+				const bool fresh = FreshPosePair(1.0, referenceTime, targetTime);
+				CHECK(fresh == (ClassifyPairTiming(1.0, true, referenceTime, targetTime) == PairRejection::None));
+			}
+		}
+	}
+
+	void TestMatchReportsRejection()
+	{
+		protocol::DriverPoseShmem::AugmentedPose sample{};
+		sample.pose = MakePose(true, true, vr::TrackingResult_Running_OK);
+		MatchedPoses pair;
+
+		{
+			PoseCallbacks reference, target;
+			reference.Push(1.0, sample);
+			target.Push(1.0, sample);
+			CHECK(reference.Match(target, 1.0, pair) == PairAvailability::Fresh);
+			CHECK(reference.LastTiming().rejection == PairRejection::None);
+			CHECK(reference.LastTiming().referenceTime == 1.0 && reference.LastTiming().targetTime == 1.0);
+			target.Push(1.01, sample);
+			CHECK(reference.Match(target, 1.01, pair) == PairAvailability::Skewed);
+			CHECK(reference.LastTiming().rejection == PairRejection::NoReference);
+			CHECK(!reference.LastTiming().referenceCandidate);
+			CHECK(reference.LastTiming().referenceTime == 1.0 && reference.LastTiming().targetTime == 1.01);
+		}
+
+		{
+			PoseCallbacks reference, target;
+			auto offset = sample;
+			offset.pose.poseTimeOffset = -0.04;
+			reference.Push(1.0, offset);
+			target.Push(1.0, sample);
+			CHECK(reference.Match(target, 1.0, pair) == PairAvailability::Skewed);
+			const PairTiming& timing = reference.LastTiming();
+			CHECK(timing.rejection == PairRejection::PairDelta);
+			CHECK(timing.referenceCandidate);
+			CHECK(std::fabs(timing.referenceTime - 0.96) < 1e-9 && timing.targetTime == 1.0);
+			CHECK(timing.referenceOffset == -0.04 && timing.targetOffset == 0.0);
+			CHECK(std::fabs(PoseCallbackTime(timing.referenceTime, timing.referenceOffset) - 1.0) < 1e-9);
+		}
+
+		{
+			PoseCallbacks reference, target;
+			reference.Push(1.09, sample);
+			reference.Push(1.15, sample);
+			target.Push(1.10, sample);
+			CHECK(reference.Match(target, 1.195, pair) == PairAvailability::Skewed);
+			CHECK(reference.LastTiming().rejection == PairRejection::ReferenceStale);
+			CHECK(reference.LastTiming().referenceTime == 1.09);
+		}
+
+		{
+			PoseCallbacks reference, target;
+			CHECK(reference.Match(target, 1.0, pair) == PairAvailability::Gap);
+			CHECK(reference.LastTiming().rejection == PairRejection::None);
+			CHECK(std::isnan(reference.LastTiming().targetTime));
+		}
+	}
+
+	PairTiming MakeTiming(PairRejection rejection, double now, double referenceTime, double targetTime)
+	{
+		PairTiming timing;
+		timing.rejection = rejection;
+		timing.referenceCandidate = rejection != PairRejection::NoReference;
+		timing.now = now;
+		timing.referenceTime = referenceTime;
+		timing.targetTime = targetTime;
+		timing.referenceOffset = -0.04;
+		timing.targetOffset = 0.0;
+		return timing;
+	}
+
+	void TestPairingDiagnosticsLogsTransitionsOnly()
+	{
+		PairingDiagnostics diagnostics;
+		std::vector<std::string> lines;
+		bool accept = true;
+		const auto write = [&](std::string_view line) {
+			if (accept) lines.emplace_back(line);
+			return accept;
+		};
+		const PairTiming skewed = MakeTiming(PairRejection::PairDelta, 1.0, 0.96, 1.0);
+		const PairTiming fresh = MakeTiming(PairRejection::None, 1.1, 1.09, 1.1);
+
+		diagnostics.Note(1.0, PairAvailability::Fresh, fresh, "QUEST", "LHR-10268F5C", write);
+		CHECK(lines.empty());
+		diagnostics.Note(1.0, PairAvailability::Skewed, skewed, "QUEST", "LHR-10268F5C", write);
+		diagnostics.Note(1.05, PairAvailability::Skewed, skewed, "QUEST", "LHR-10268F5C", write);
+		diagnostics.Note(1.06, PairAvailability::Waiting, {}, "QUEST", "LHR-10268F5C", write);
+		CHECK(lines.size() == 1);
+		CHECK(lines.size() == 1 && lines[0].find("pair delta over limit") != std::string::npos);
+		CHECK(lines.size() == 1 && lines[0].find("LHR-10268F5C") != std::string::npos);
+		CHECK(lines.size() == 1 && lines[0].find("delta -40.0 ms") != std::string::npos);
+		CHECK(lines.size() == 1 && lines[0].find("offset -40.0 ms") != std::string::npos);
+		CHECK(lines.size() == 1 && lines[0].find("age 40.0 ms") != std::string::npos);
+
+		accept = false;
+		diagnostics.Note(1.1, PairAvailability::Fresh, fresh, "QUEST", "LHR-10268F5C", write);
+		accept = true;
+		diagnostics.Note(1.15, PairAvailability::Fresh, fresh, "QUEST", "LHR-10268F5C", write);
+		diagnostics.Note(1.2, PairAvailability::Fresh, fresh, "QUEST", "LHR-10268F5C", write);
+		CHECK(lines.size() == 2 && lines[1].find("Pair gate: paired") == 0);
+
+		PairTiming missing = MakeTiming(PairRejection::NoReference, 1.3, NAN, 1.3);
+		diagnostics.Note(1.3, PairAvailability::Skewed, missing, "QUEST", "LHR-10268F5C", write);
+		CHECK(lines.size() == 3 && lines[2].find("no reference candidate") != std::string::npos);
+		CHECK(lines.size() == 3 && lines[2].find("reference QUEST no pose") != std::string::npos);
+	}
+
+	void TestPairingDiagnosticsSummary()
+	{
+		PairingDiagnostics diagnostics;
+		std::vector<std::string> summaries;
+		const auto ignore = [](std::string_view) {
+			return true;
+		};
+		const auto write = [&](std::string_view line) {
+			summaries.emplace_back(line);
+			return true;
+		};
+
+		diagnostics.Note(10.0, PairAvailability::Skewed, MakeTiming(PairRejection::PairDelta, 10.0, 9.96, 10.0), "A", "B", ignore);
+		diagnostics.Summarize(10.0, write);
+		diagnostics.Note(10.2, PairAvailability::Skewed, MakeTiming(PairRejection::PairDelta, 10.2, 10.15, 10.2), "A", "B", ignore);
+		diagnostics.Note(10.4, PairAvailability::Fresh, MakeTiming(PairRejection::None, 10.4, 10.39, 10.4), "A", "B", ignore);
+		diagnostics.Note(10.5, PairAvailability::Gap, {}, "A", "B", ignore);
+		diagnostics.Summarize(10.5, write);
+		CHECK(summaries.empty());
+		diagnostics.Summarize(11.0, write);
+		CHECK(summaries.size() == 1);
+		const std::string expected =
+		    "Pair summary over 1.0 s: accepted 1, no reference candidate 0, reference stale 0, target stale 0, pair "
+		    "delta over limit 2, gap 1, waiting 0; delta ms min -50.0 median -40.0 max -10.0 (n 3); offset ms "
+		    "reference -40.0 target 0.0";
+		CHECK(summaries.size() == 1 && summaries[0] == expected);
+		if (summaries.size() == 1 && summaries[0] != expected) std::printf("  got: %s\n", summaries[0].c_str());
+
+		diagnostics.Summarize(12.5, write);
+		CHECK(summaries.size() == 1);
+		CHECK(diagnostics.DominantRejection() == PairRejection::PairDelta);
+		CHECK(diagnostics.AttemptLine().find("pair delta over limit 2") != std::string::npos);
+
+		diagnostics.Note(13.0, PairAvailability::Fresh, MakeTiming(PairRejection::None, 13.0, 13.0, 13.0), "A", "B", ignore);
+		CHECK(diagnostics.DominantRejection() == PairRejection::None);
+		diagnostics.Begin();
+		CHECK(diagnostics.Attempt().Empty());
+		CHECK(diagnostics.DominantRejection() == PairRejection::None);
+	}
+
 }
 
 int main()
@@ -192,6 +362,10 @@ int main()
 	TestNonFinitePoseIsSkipped();
 	TestRecoveryAdmission();
 	TestRuntimeOnlyTargetLoss();
+	TestPairTimingClassification();
+	TestMatchReportsRejection();
+	TestPairingDiagnosticsLogsTransitionsOnly();
+	TestPairingDiagnosticsSummary();
 
 	if (failures == 0) {
 		std::printf("posehealth_tests: all tests passed\n");

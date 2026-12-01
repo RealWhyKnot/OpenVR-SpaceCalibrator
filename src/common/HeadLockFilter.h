@@ -54,9 +54,9 @@ namespace spacecal::headlock {
 			if (count_ < entries_.size()) ++count_;
 		}
 
-		const Entry* Nearest(double time, double minimum = -INFINITY) const
+		const Entry* Nearest(double time, double minimum = -INFINITY, double limit = kPairSkewSeconds) const
 		{
-			double skew = kPairSkewSeconds;
+			double skew = limit;
 			const Entry* nearest = nullptr;
 			for (std::size_t i = 0; i < count_; ++i) {
 				const Entry& entry = entries_[(next_ + entries_.size() - 1 - i) % entries_.size()];
