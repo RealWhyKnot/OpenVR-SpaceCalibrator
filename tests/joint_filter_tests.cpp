@@ -640,8 +640,14 @@ namespace {
 
 	void WaitForCheck(const jointcal::JointFilter& filter)
 	{
-		while (filter.MountCheckPending())
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		while (filter.MountCheckPending() && std::chrono::steady_clock::now() < deadline) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		}
+		if (filter.MountCheckPending()) {
+			std::printf("FAIL %s:%d async mount check did not finish within 30 seconds\n", __FILE__, __LINE__);
+			++failures;
+		}
 	}
 
 	void TestAsyncCheckReachesTheSameMountAsSync()

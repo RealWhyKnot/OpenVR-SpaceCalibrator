@@ -115,6 +115,13 @@ namespace {
 		return frequency;
 	}
 
+	double ReadPerformanceTime()
+	{
+		LARGE_INTEGER timestamp{};
+		QueryPerformanceCounter(&timestamp);
+		return (double)timestamp.QuadPart / QpcFrequency();
+	}
+
 	vr::HmdQuaternion_t convert(const Eigen::Quaterniond& q)
 	{
 		vr::HmdQuaternion_t result;
@@ -318,10 +325,8 @@ double ServerTrackedDeviceProvider::GetTransformRate(const protocol::AlignmentSp
 
 void ServerTrackedDeviceProvider::BlendTransform(DeviceTransform& device, const IsoTransform& deviceWorldPose) const
 {
-	LARGE_INTEGER timestamp;
-	QueryPerformanceCounter(&timestamp);
-
-	double lerp = (timestamp.QuadPart - device.lastPoll.QuadPart) / QpcFrequency();
+	const double timestamp = blendClock ? blendClock() : ReadPerformanceTime();
+	double lerp = timestamp - device.lastPoll;
 	device.lastPoll = timestamp;
 
 	lerp *= GetTransformRate(device.settings.alignment, device.currentRate);

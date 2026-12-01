@@ -3,12 +3,10 @@
 #include "ServerTrackedDeviceProvider.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
-#include <thread>
 
 namespace {
 
@@ -22,7 +20,15 @@ namespace {
 		}                                                                                                                                  \
 	} while (0)
 
-	ServerTrackedDeviceProvider g_provider;
+	constexpr double kPoseInterval = 0.004;
+	double blendTime = 0.0;
+
+	double BlendTestClock()
+	{
+		return blendTime;
+	}
+
+	ServerTrackedDeviceProvider g_provider(BlendTestClock);
 
 	constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
@@ -79,6 +85,7 @@ namespace {
 	vr::DriverPose_t Update(uint32_t id)
 	{
 		vr::DriverPose_t pose = TrackerPose();
+		blendTime += kPoseInterval;
 		g_provider.HandleDevicePoseUpdated(id, pose);
 		return pose;
 	}
@@ -173,11 +180,6 @@ namespace {
 		return offset + world._transformVector(Eigen::Vector3d(p.vecPosition[0], p.vecPosition[1], p.vecPosition[2]));
 	}
 
-	double Seconds()
-	{
-		return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-	}
-
 	void TestHandbackEasesIntoANearbyCalibration()
 	{
 		constexpr double kDeg = 3.14159265358979323846 / 180.0;
@@ -196,19 +198,18 @@ namespace {
 
 		Eigen::Vector3d previous = start;
 		vr::DriverPose_t last{};
-		double lastTime = Seconds();
+		double lastTime = blendTime;
 		const double begin = lastTime;
 		double firstStep = -1.0;
 		double worstRatio = 0.0;
 		int overspeed = 0;
 		while (lastTime - begin < 6.0) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(4));
-			const double now = Seconds();
 			last = Update(9);
+			const double now = blendTime;
 			const Eigen::Vector3d position = WorldPosition(last);
 			const double step = (position - previous).norm();
 			const double remaining = (target - previous).norm();
-			const double allowed = std::min(1.0, kMaxRate * (now - lastTime + 0.002)) * remaining * 1.05 + 1e-9;
+			const double allowed = std::min(1.0, kMaxRate * (now - lastTime)) * remaining * 1.05 + 1e-9;
 			if (firstStep < 0.0) firstStep = step;
 			if (step > allowed) ++overspeed;
 			if (allowed > 1e-9) worstRatio = std::max(worstRatio, step / allowed);

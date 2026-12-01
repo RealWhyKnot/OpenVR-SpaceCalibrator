@@ -36,6 +36,8 @@ namespace spacecal {
 class ServerTrackedDeviceProvider : public vr::IServerTrackedDeviceProvider
 {
 public:
+	using Clock = double (*)();
+
 	virtual vr::EVRInitError Init(vr::IVRDriverContext* pDriverContext) override;
 
 	virtual void Cleanup() override;
@@ -52,6 +54,7 @@ public:
 
 
 	ServerTrackedDeviceProvider() : server(this) {}
+	explicit ServerTrackedDeviceProvider(Clock clock) : blendClock(clock), server(this) {}
 	bool SetDeviceTransform(const protocol::SetDeviceTransform& newTransform);
 	bool HandleDevicePoseUpdated(uint32_t openVRID, vr::DriverPose_t& pose);
 	void HandleApplyRandomOffset();
@@ -70,6 +73,8 @@ public:
 	}
 
 private:
+	Clock blendClock = nullptr;
+
 	vr::EVRInitError InitSession(vr::IVRDriverContext* context);
 	void CleanupSession();
 
@@ -124,7 +129,7 @@ private:
 		bool quash = false;
 		IsoTransform transform, targetTransform;
 		double scale = 1.0;
-		LARGE_INTEGER lastPoll;
+		double lastPoll = 0.0;
 		DeltaSize currentRate = DeltaSize::TINY;
 		bool smooth = false;
 		spacecal::PoseFilter filter;
