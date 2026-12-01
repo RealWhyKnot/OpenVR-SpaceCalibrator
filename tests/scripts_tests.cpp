@@ -186,7 +186,16 @@ namespace {
 				return DWORD(-1);
 			CloseHandle(process.hThread);
 			DWORD code = DWORD(-1);
-			if (WaitForSingleObject(process.hProcess, INFINITE) == WAIT_OBJECT_0) GetExitCodeProcess(process.hProcess, &code);
+			const DWORD waitResult = WaitForSingleObject(process.hProcess, 30000);
+			if (waitResult == WAIT_OBJECT_0) {
+				GetExitCodeProcess(process.hProcess, &code);
+			}
+			else if (waitResult == WAIT_TIMEOUT) {
+				std::printf("FAIL %s:%d uninstall script did not exit within 30 seconds\n", __FILE__, __LINE__);
+				++failures;
+				TerminateProcess(process.hProcess, DWORD(-1));
+				WaitForSingleObject(process.hProcess, 30000);
+			}
 			CloseHandle(process.hProcess);
 			return code;
 		};

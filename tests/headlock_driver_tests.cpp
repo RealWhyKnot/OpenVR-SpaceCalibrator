@@ -1996,12 +1996,20 @@ namespace {
 		});
 
 		Sleep(2500);
-		countsReached.wait();
+		const auto countsDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		while (!countsReached.try_wait() && std::chrono::steady_clock::now() < countsDeadline) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		}
+		const bool didReachCounts = countsReached.try_wait();
 		stop.store(true);
 		trackerThread.join();
 		hmdThread.join();
 		configThread.join();
 		statusThread.join();
+		if (!didReachCounts) {
+			std::printf("FAIL %s:%d driver race counts were not reached within 30 seconds\n", __FILE__, __LINE__);
+			++failures;
+		}
 
 		std::printf("race: tracker %llu hmd %llu config %llu bad %d\n", (unsigned long long)trackerCalls.load(),
 		            (unsigned long long)hmdCalls.load(), (unsigned long long)configCalls.load(), bad.load());
