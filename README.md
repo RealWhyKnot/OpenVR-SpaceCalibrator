@@ -1,41 +1,47 @@
 # Space Calibrator
 
-My fork of Space Calibrator 1.5.1. It lines up two tracking systems in SteamVR, for example lighthouse trackers with a standalone headset. I added tracker smoothing, finger smoothing for Index controllers, joystick acceleration and base station power control over Bluetooth LE.
+My fork of Space Calibrator 1.5.1 for lining up two tracking systems in SteamVR (like lighthouse trackers with a standalone headset).
+
+Added in this fork:
+- Tracker smoothing
+- Index controller finger smoothing
+- Joystick acceleration
+- Base station power control over Bluetooth LE
 
 ## Install
 
-Download `OpenVR-SpaceCalibrator-Setup-<version>.exe` from Releases and run it. It installs per user without an admin prompt, registers the driver, unregisters any other Space Calibrator driver (the Steam build too), turns on `activateMultipleDrivers` and starts the overlay with SteamVR.
+Download `OpenVR-SpaceCalibrator-Setup-<version>.exe` from [Releases](https://github.com/RealWhyKnot/OpenVR-SpaceCalibrator/releases) and run it. It installs per user (no admin prompt), replaces any existing Space Calibrator driver registration including the Steam build, enables `activateMultipleDrivers`, and sets the overlay to launch with SteamVR.
 
-Uninstall from Windows Apps & features. That removes the app, its driver registration and all of its settings, calibration included.
+For a portable install, unzip the release archive somewhere permanent, close SteamVR, and run `install.ps1`.
 
-For a portable copy, unzip the release zip somewhere permanent and run `install.ps1` with SteamVR closed.
+To uninstall, use Windows **Apps & features**. That removes the app, driver registration, and all saved settings and calibrations.
 
 ## Updates
 
-The overlay checks GitHub when it starts and installs new versions after SteamVR closes. The Updates panel on the Settings page shows the installed version, and if an update fails it says why. Details are in `%LOCALAPPDATA%\SpaceCalibrator\update.log`.
+The overlay checks GitHub on startup and applies updates once SteamVR closes. Check **Settings > Updates** for the current version or update errors; logs live at `%LOCALAPPDATA%\SpaceCalibrator\update.log`.
 
-## Reporting problems
+## Reporting bugs
 
-Tick "Enable debug logs" on the Calibration page and reproduce the problem. Send the logs from `%USERPROFILE%\AppData\LocalLow\SpaceCalibrator\Logs`, plus `update.log` for update problems. Then [open an issue](https://github.com/RealWhyKnot/OpenVR-SpaceCalibrator/issues/new/choose).
+Turn on **Enable debug logs** on the Calibration page, reproduce the issue, and attach the logs from `%USERPROFILE%\AppData\LocalLow\SpaceCalibrator\Logs` (plus `update.log` for updater issues) when you [open an issue](https://github.com/RealWhyKnot/OpenVR-SpaceCalibrator/issues/new/choose).
 
-## Contributing
+## Building
 
-This is solo-maintained, so please open an issue before sending a PR. See [CONTRIBUTING.md](CONTRIBUTING.md).
+Requires Visual Studio 2022 (C++ workload), CMake 3.24+, and Git.
 
-## Build
-
-Visual Studio 2022 with the C++ workload, CMake 3.24 or newer, and git.
-
-```
+```powershell
 git clone --recurse-submodules https://github.com/RealWhyKnot/OpenVR-SpaceCalibrator.git
 cd OpenVR-SpaceCalibrator
 ./build.ps1
 ```
 
-`build.ps1` builds and runs the tests. `scripts/install.ps1` registers that build with SteamVR. `.github/lint/lint.ps1` fixes formatting.
+`build.ps1` builds and runs the tests. Run `scripts/install.ps1` to register your build with SteamVR, or `.github/lint/lint.ps1` to fix formatting.
 
-Pushing a `vYYYY.M.D.N` tag publishes a release, and a `-beta` suffix makes it a prerelease.
+Pushing a `vYYYY.M.D.N` tag publishes a release (add `-beta` for a prerelease).
+
+## Contributing
+
+This repo is solo-maintained, so open an issue before sending a PR. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-MIT. See [LICENSE](LICENSE). The bundled libraries and fonts keep their own licenses, listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+MIT. See [LICENSE](LICENSE). Bundled libraries and fonts keep their own licenses in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
