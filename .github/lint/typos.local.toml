@@ -1,0 +1,12 @@
+[default]
+extend-ignore-re = [
+  '-DOUT=',
+  '\bDWMA_USE_IMMSERSIVE_DARK_MODE_ENUM\b',
+  '\bStrCpy\b',
+  '\bcountr_zero\b',
+  '\brefToTragetRoation\b',
+  '\bthr_(?:rot|trans)_\w+\b',
+]
+
+[default.extend-words]
+thr = "thr"
