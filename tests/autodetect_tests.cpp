@@ -1,8 +1,11 @@
 #include "Calibration.h"
+#include "CalibrationRecording.h"
 #include "DeviceAutoDetect.h"
+#include "HeadLockObserve.h"
 #include "calibration_scenario.h"
 
 #include <cstdio>
+#include <sstream>
 
 CalibrationContext CalCtx;
 
@@ -81,5 +84,112 @@ int main()
 	check(continuous.SampleCount() == exact.samples.size() && continuous.FilterBatches() > 5, "fresh pairs feed beyond the solve cadence");
 	check(applied > 0 && applied <= 3, "quiet continuous fit avoids redundant publication");
 	check((continuous.Transformation().matrix() - exact.calibration.matrix()).norm() < 0.001, "continuous estimate matches truth");
+
+	const Scenario untrusted = MakeScenario(100, 862);
+	CalibrationCalc untrustedContinuous;
+	untrustedContinuous.engine = ContinuousEngine::Filter;
+	int untrustedAppliedAt = -1;
+	for (std::size_t i = 0; i < untrusted.samples.size(); ++i) {
+		Sample sample = untrusted.samples[i];
+		sample.timestamp *= 5.0;
+		untrustedContinuous.PushSample(sample);
+		if (untrustedContinuous.ApplyAutomaticFilter()) {
+			untrustedAppliedAt = static_cast<int>(i + 1);
+			break;
+		}
+	}
+	check(untrustedAppliedAt >= 30 && untrustedAppliedAt <= 100, "untrusted continuous applies within 100 samples");
+	check((untrustedContinuous.Transformation().matrix() - untrusted.calibration.matrix()).norm() < 0.001,
+	      "untrusted continuous estimate matches truth");
+
+	const Scenario mismatched = MakeScenario(150, 863);
+	CalibrationCalc mismatchedContinuous;
+	mismatchedContinuous.engine = ContinuousEngine::Filter;
+	std::ostringstream mismatchedLog;
+	calrec::Recorder mismatchedRecorder(mismatchedLog);
+	mismatchedRecorder.Begin(mismatchedContinuous);
+	mismatchedContinuous.observer = &mismatchedRecorder;
+	const Eigen::AffineCompact3d badMount =
+	    Eigen::Translation3d(0.20, 0.0, 0.0) * Eigen::AngleAxisd(45.0 * EIGEN_PI / 180.0, Eigen::Vector3d::UnitZ()) * mismatched.mount;
+	mismatchedContinuous.setRelativeTransformation(badMount, true, true);
+	spacecal::HeadLockController mismatchedHeadLock;
+	mismatchedHeadLock.SetMode(spacecal::CalibrationMode::HeadLock, 0.0);
+	mismatchedHeadLock.Start();
+	int mismatchedFirstAppliedAt = -1;
+	bool fallbackObservedUnverified = false;
+	bool headLockEngagedBeforeFilterApply = false;
+	for (std::size_t i = 0; i < mismatched.samples.size(); ++i) {
+		Sample sample = mismatched.samples[i];
+		sample.timestamp *= 5.0;
+		mismatchedContinuous.PushSample(sample);
+		while (mismatchedContinuous.SampleCount() > 100)
+			mismatchedContinuous.ShiftSample();
+		const bool appliedNow = mismatchedContinuous.ApplyAutomaticFilter();
+		const auto obs = spacecal::MakeHeadLockObservation(mismatchedContinuous, sample.timestamp, true, &sample);
+		mismatchedHeadLock.Observe(obs);
+		if (appliedNow && mismatchedFirstAppliedAt < 0) {
+			mismatchedFirstAppliedAt = static_cast<int>(i + 1);
+			fallbackObservedUnverified = !mismatchedContinuous.LastApplyFromFilter() && !obs.filterActive && !obs.mountVerified;
+		}
+		if (!mismatchedContinuous.LastApplyFromFilter() &&
+		    (mismatchedHeadLock.Frozen() || mismatchedHeadLock.Phase() != spacecal::HeadLockPhase::Engaging ||
+		     mismatchedHeadLock.Report(sample.timestamp).stage != spacecal::HeadLockStage::LearningMount)) {
+			headLockEngagedBeforeFilterApply = true;
+		}
+	}
+	mismatchedContinuous.observer = nullptr;
+	check(mismatchedFirstAppliedAt >= 30 && mismatchedFirstAppliedAt <= 100, "mismatched trusted mount applies within 100 samples");
+	check(fallbackObservedUnverified, "legacy fallback after mismatched mount keeps Head-Lock unverified and inactive");
+	check(!headLockEngagedBeforeFilterApply, "Head-Lock stays unengaged in LearningMount without a filter apply");
+	check(mismatchedContinuous.LastApplyFromFilter() || !mismatchedHeadLock.Frozen(),
+	      "Head-Lock remains unfrozen unless a validated filter apply occurred");
+	check(mismatchedContinuous.SampleCount() == 100, "mismatched continuous caps retained samples at 100");
+	check((mismatchedContinuous.Transformation().matrix() - mismatched.calibration.matrix()).norm() < 0.005,
+	      "mismatched continuous estimate matches truth");
+	{
+		CalibrationCalc replayCalc;
+		std::istringstream replayInput(mismatchedLog.str());
+		const calrec::ReplayReport replay = calrec::Replay(replayInput, replayCalc);
+		bool allSolvesMatch = replay.ok && !replay.solves.empty();
+		for (const auto& solve : replay.solves)
+			allSolvesMatch = allSolvesMatch && calrec::SameOutcome(solve.recorded, solve.replayed);
+		check(allSolvesMatch, "ApplyAutomaticFilter fallback recording replays in lockstep");
+	}
+
+	const Scenario jittered = MakeScenario(140, 864, 0.018);
+	CalibrationCalc jitterCalc;
+	int jitterConvergedAt = -1;
+	for (std::size_t i = 0; i < jittered.samples.size(); ++i) {
+		jitterCalc.PushSample(jittered.samples[i]);
+		if (jitterCalc.ComputeAutomaticOneshot()) {
+			jitterConvergedAt = static_cast<int>(i + 1);
+			break;
+		}
+	}
+	check(jitterConvergedAt >= 100, "hand-held jittered one-shot converges via fallback at >= 100 samples");
+	check((jitterCalc.Transformation().translation() - jittered.calibration.translation()).norm() < 0.025,
+	      "hand-held jittered one-shot translation matches truth");
+	check(Eigen::AngleAxisd(jitterCalc.Transformation().linear() * jittered.calibration.linear().transpose()).angle() <
+	          2.0 * EIGEN_PI / 180.0,
+	      "hand-held jittered one-shot rotation matches truth");
+
+	CalibrationCalc coldStatic;
+	coldStatic.engine = ContinuousEngine::Filter;
+	coldStatic.enableStaticRecalibration = true;
+	const Eigen::AffineCompact3d coldShift =
+	    Eigen::Translation3d(4.0, 0.0, -3.0) * Eigen::AngleAxisd(40.0 * EIGEN_PI / 180.0, Eigen::Vector3d::UnitY());
+	const Eigen::AffineCompact3d coldMount =
+	    Eigen::Translation3d(0.45, -0.35, 0.50) * Eigen::AngleAxisd(0.8, Eigen::Vector3d(1.0, 0.5, 0.0).normalized());
+	std::mt19937 coldRng(865);
+	std::uniform_real_distribution<double> coldJitter(-0.45, 0.45);
+	for (int i = 0; i < 60; ++i) {
+		const Eigen::AffineCompact3d ref =
+		    Eigen::Translation3d(0.2 * std::sin(i * 0.2), 1.5, 0.2 * std::cos(i * 0.2)) * Eigen::AffineCompact3d(RandomRotation(coldRng));
+		Eigen::AffineCompact3d target = coldShift.inverse() * ref * coldMount;
+		target.translation() += Eigen::Vector3d(coldJitter(coldRng), coldJitter(coldRng), coldJitter(coldRng));
+		coldStatic.PushSample(Sample(Pose(ref), Pose(target), i * 0.1));
+		check(!coldStatic.ApplyAutomaticFilter(), "cold-start automatic filter rejects unvalidated static rapid-correct");
+	}
+	check(!coldStatic.isValid(), "cold-start automatic filter remains invalid when static and full solves fail validation");
 	return failures ? 1 : 0;
 }
