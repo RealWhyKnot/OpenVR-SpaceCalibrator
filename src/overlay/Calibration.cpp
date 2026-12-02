@@ -30,6 +30,7 @@ static spacecal::HeadLockController headLock;
 static double headLockLastPoll = -1.0e9;
 static const auto kAutomaticAlignment = CalibrationContext{}.alignmentSpeedParams;
 static constexpr size_t kMaximumCalibrationSamples = 500;
+static constexpr size_t kContinuousCalibrationSamples = 100;
 static constexpr double kOneShotDeadline = 28.0;
 static constexpr double kHeadLockPollSeconds = 0.25;
 static spacecal::PoseCallbacks poseCallbacks[vr::k_unMaxTrackedDeviceCount];
@@ -42,7 +43,9 @@ static double lastPoseCallbackTime[vr::k_unMaxTrackedDeviceCount] = {};
 static std::string observedSerials[2];
 static double lastFullProfileApply = -1.0e9;
 static double lastProfileSave = -1.0e9;
+static double lastCalibrationStallLog = -1.0e9;
 static constexpr double kFullProfileApplySeconds = 30.0;
+static constexpr double kCalibrationStallLogSeconds = 5.0;
 
 namespace {
 	using DiagnosticKind = Metrics::DiagnosticKind;
@@ -629,6 +632,7 @@ static void PrepareCalibration()
 	CalCtx.hasAppliedCalibrationResult = false;
 	CalCtx.calibrationSaved = false;
 	CalCtx.attemptStarted = glfwGetTime();
+	lastCalibrationStallLog = -1.0e9;
 	pairing.Begin();
 	suspectMountPairs.clear();
 	AssignTargets();
@@ -661,6 +665,7 @@ void StartContinuousCalibration()
 	calibration.engine = ContinuousEngine::Filter;
 	headLock.SetMode(CalCtx.calibrationMode, glfwGetTime());
 	headLock.Start();
+	calibration.enableStaticRecalibration = CalCtx.enableStaticRecalibration;
 	calibration.lockRelativePosition = false;
 	calibration.asyncMountCheck = true;
 	const bool serialMatch =
@@ -905,12 +910,32 @@ void CalibrationTick(double time)
 	if (!collected) return;
 	if (!suspect && !verifying(headLock.Report(time)) && !headLock.HandbackActive()) suspectMountPairs.clear();
 
-	while (calibration.SampleCount() > kMaximumCalibrationSamples)
+	const size_t maxSamples = continuous ? kContinuousCalibrationSamples : kMaximumCalibrationSamples;
+	while (calibration.SampleCount() > maxSamples)
 		calibration.ShiftSample();
-	ctx.Progress(static_cast<int>(calibration.SampleCount()), static_cast<int>(kMaximumCalibrationSamples));
+	ctx.Progress(static_cast<int>(calibration.SampleCount()), static_cast<int>(maxSamples));
 	const bool solved = continuous ? !suspect && !verifying(headLock.Report(time)) && calibration.ApplyAutomaticFilter()
 	                               : calibration.ComputeAutomaticOneshot();
 	if (!solved) {
+		if (!ctx.hasAppliedCalibrationResult && calibration.SampleCount() >= 30 &&
+		    time - lastCalibrationStallLog >= kCalibrationStallLogSeconds) {
+			lastCalibrationStallLog = time;
+			Eigen::AffineCompact3d trustedMount;
+			const char* rejectionName = "unknown";
+			switch (calibration.LastRejection()) {
+				case SolveRejection::None: rejectionName = "none"; break;
+				case SolveRejection::LowRotation: rejectionName = "low-rotation"; break;
+				case SolveRejection::FailedValidation: rejectionName = "failed-validation"; break;
+				case SolveRejection::NoisierThanCurrent: rejectionName = "noisier-than-current"; break;
+			}
+			char line[256];
+			snprintf(line, sizeof line,
+			         "Calibration pending (%s, %zu samples, filterActive=%d, trustedMount=%d, suspect=%d, verifying=%d, lastRejection=%s)",
+			         continuous ? "continuous" : "oneshot", calibration.SampleCount(), calibration.FilterActive() ? 1 : 0,
+			         calibration.TrustedFilterMount(trustedMount) ? 1 : 0, suspect ? 1 : 0, verifying(headLock.Report(time)) ? 1 : 0,
+			         rejectionName);
+			Metrics::WriteDiagnosticEvent(DiagnosticKind::Lifecycle, line);
+		}
 		if (!continuous && calibration.SampleCount() >= kMaximumCalibrationSamples) failOneShot(ctx, kFailureSamplesMismatch);
 		return;
 	}
@@ -924,7 +949,7 @@ void CalibrationTick(double time)
 	ctx.relativePosCalibrated = calibration.isRelativeTransformationCalibrated();
 	ctx.validProfile = true;
 	Eigen::AffineCompact3d trustedMount;
-	if (continuous && calibration.TrustedFilterMount(trustedMount) &&
+	if (continuous && calibration.LastApplyFromFilter() && calibration.TrustedFilterMount(trustedMount) &&
 	    vr::VRSystem()->GetTrackedDeviceClass(ctx.referenceID) == vr::TrackedDeviceClass_HMD &&
 	    vr::VRSystem()->GetTrackedDeviceClass(ctx.targetID) == vr::TrackedDeviceClass_GenericTracker &&
 	    !ctx.referenceStandby.serial.empty() && !ctx.targetStandby.serial.empty()) {

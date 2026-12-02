@@ -93,6 +93,7 @@ public:
 		m_isValid = state.valid;
 		m_estimatedTransformation = state.transformation;
 		m_axisVariance = state.axisVariance;
+		m_lastApplyFromFilter = state.valid && FilterActive();
 	}
 
 	const std::deque<Sample>& Samples() const { return m_samples; }
@@ -114,6 +115,7 @@ public:
 	}
 
 	bool isValid() const { return m_isValid; }
+	bool LastApplyFromFilter() const { return m_lastApplyFromFilter; }
 
 	SolveRejection LastRejection() const { return m_lastRejection; }
 	bool RecoveringRebase() const { return m_recoveringRebase; }
@@ -152,7 +154,11 @@ public:
 	void ScheduleMountConsumption(jointcal::MountConsumption consumption) { m_filter.ScheduleMountConsumption(consumption); }
 	FilterContinuity GetFilterContinuity() const;
 	void RestoreFilterContinuity(const FilterContinuity& continuity);
-	void RestoreRetainedSample(const Sample& sample) { m_samples.push_back(sample); }
+	void RestoreRetainedSample(const Sample& sample)
+	{
+		m_samples.push_back(sample);
+		++m_pushedSamples;
+	}
 
 	bool FilterActive() const { return engine == ContinuousEngine::Filter && m_filter.Trusted() && m_filter.HasCalibration(); }
 
@@ -208,6 +214,7 @@ public:
 
 private:
 	bool m_isValid;
+	bool m_lastApplyFromFilter = false;
 	Eigen::AffineCompact3d m_estimatedTransformation = Eigen::AffineCompact3d::Identity();
 	bool m_relativePosCalibrated = false;
 	bool m_mountTrusted = false;
@@ -217,7 +224,10 @@ private:
 	std::deque<Sample> m_samples;
 	RigidCalibrationFit m_previousFit;
 	size_t m_lastFitSamples = 0;
+	size_t m_pushedSamples = 0;
+	size_t m_lastFallbackSample = 0;
 	double m_lastAutomaticApply = -INFINITY;
+	double m_lastAutomaticFallbackAttempt = -INFINITY;
 	SolveRejection m_lastRejection = SolveRejection::None;
 	std::string m_rejectionDetail;
 
@@ -261,6 +271,7 @@ private:
 	bool TryJointOneshot();
 	bool ComputeOneshotImpl(const bool ignoreOutliers);
 	bool ComputeIncrementalImpl(bool& lerp, double threshold, double relPoseMaxError, const bool ignoreOutliers);
+	bool ComputeLegacyIncremental(bool& lerp, double relPoseMaxError, double threshold, bool ignoreOutliers, bool shouldRapidCorrect);
 	void NoteRejection(SolveRejection reason, double value, double other);
 
 	std::vector<bool> DetectOutliers() const;
