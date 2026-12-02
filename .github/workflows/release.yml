@@ -40,6 +40,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
           submodules: recursive
           ref: ${{ inputs.tag || github.ref }}
@@ -71,8 +72,11 @@ jobs:
 
       - name: Build
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.tag.outputs.version }}
+          RELEASE_CHANNEL: ${{ steps.tag.outputs.channel }}
         run: |
-          cmake -A x64 -B build -S . -Wno-dev "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" "-DSPACECAL_VERSION=${{ steps.tag.outputs.version }}" "-DSPACECAL_CHANNEL=${{ steps.tag.outputs.channel }}" -DSPACECAL_BUILD_TESTS=OFF
+          cmake -A x64 -B build -S . -Wno-dev "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" "-DSPACECAL_VERSION=$env:RELEASE_VERSION" "-DSPACECAL_CHANNEL=$env:RELEASE_CHANNEL" -DSPACECAL_BUILD_TESTS=OFF
           if ($LASTEXITCODE -ne 0) { throw "configure failed ($LASTEXITCODE)" }
           cmake --build build --config Release --parallel 4 -- '-p:CL_MPCount=2'
           if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
@@ -85,19 +89,22 @@ jobs:
       - name: Package
         id: package
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.tag.outputs.version }}
         run: |
-          $name = "OpenVR-SpaceCalibrator-${{ steps.tag.outputs.version }}"
+          $version = $env:RELEASE_VERSION
+          $name = "OpenVR-SpaceCalibrator-$version"
           ./.github/scripts/Stage-Package.ps1 -OutDir "build/$name"
           $zip = "build/$name.zip"
           Compress-Archive -Path "build/$name/*" -DestinationPath $zip -Force
           $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           [System.IO.File]::WriteAllText("$zip.sha256", "$hash  $name.zip`n", (New-Object System.Text.UTF8Encoding($false)))
           $sizeMiB = [math]::Round((Get-Item -LiteralPath $zip).Length / 1MB, 2)
-          $viversion = ('${{ steps.tag.outputs.version }}' -split '-')[0]
-          $setupName = "OpenVR-SpaceCalibrator-Setup-${{ steps.tag.outputs.version }}.exe"
+          $viversion = ($version -split '-')[0]
+          $setupName = "OpenVR-SpaceCalibrator-Setup-$version.exe"
           $setupPath = Join-Path $PWD "build\$setupName"
           $payload = Join-Path $PWD "build\$name"
-          & 'C:\Program Files (x86)\NSIS\makensis.exe' /V2 /WX "/DVERSION=${{ steps.tag.outputs.version }}" "/DVIVERSION=$viversion" "/DPAYLOAD=$payload" "/DOUTFILE=$setupPath" installer/installer.nsi
+          & 'C:\Program Files (x86)\NSIS\makensis.exe' /V2 /WX "/DVERSION=$version" "/DVIVERSION=$viversion" "/DPAYLOAD=$payload" "/DOUTFILE=$setupPath" installer/installer.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed ($LASTEXITCODE)" }
           $setupHash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
           [System.IO.File]::WriteAllText("$setupPath.sha256", "$setupHash  $setupName`n", (New-Object System.Text.UTF8Encoding($false)))
@@ -113,14 +120,19 @@ jobs:
 
       - name: Installer smoke test
         shell: pwsh
+        env:
+          SETUP_PATH: ${{ steps.package.outputs.setup }}
+          RELEASE_VERSION: ${{ steps.tag.outputs.version }}
         run: |
-          ./.github/scripts/Test-Installer.ps1 -Setup '${{ steps.package.outputs.setup }}' -Version '${{ steps.tag.outputs.version }}'
+          ./.github/scripts/Test-Installer.ps1 -Setup $env:SETUP_PATH -Version $env:RELEASE_VERSION
 
       - name: Pick the release notes base
         id: base
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          $tag = '${{ steps.tag.outputs.tag }}'
+          $tag = $env:RELEASE_TAG
           $base = ''
           if ($tag -notmatch '-') {
             $previous = git describe --tags --abbrev=0 --exclude '*-*' "$tag^" 2>$null
@@ -148,7 +160,9 @@ jobs:
 
       - name: Check the notes for upstream references
         shell: pwsh
-        run: ./.github/scripts/Assert-NoUpstreamReferences.ps1 -Path '${{ steps.notes.outputs.file }}'
+        env:
+          NOTES_FILE: ${{ steps.notes.outputs.file }}
+        run: ./.github/scripts/Assert-NoUpstreamReferences.ps1 -Path $env:NOTES_FILE
 
       - name: Claim the release
         id: claim

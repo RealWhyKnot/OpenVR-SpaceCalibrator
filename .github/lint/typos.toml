@@ -1,0 +1,26 @@
+[default]
+extend-ignore-re = [
+  '\([0-9a-f]{7,40}\)',
+  '-DOUT=',
+  '\bDWMA_USE_IMMSERSIVE_DARK_MODE_ENUM\b',
+  '\bStrCpy\b',
+  '\bcountr_zero\b',
+  '\brefToTragetRoation\b',
+  '\bthr_(?:rot|trans)_\w+\b',
+]
+
+[files]
+extend-exclude = [
+  "*.lock",
+  "package-lock.json",
+  "packages.lock.json",
+  "pnpm-lock.yaml",
+  "vendor/",
+  "third_party/",
+  "node_modules/",
+  ".yarn/",
+  "/lib/",
+]
+
+[default.extend-words]
+thr = "thr"
