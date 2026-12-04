@@ -60,13 +60,13 @@ namespace {
 	{
 		const double deg = 3.14159265358979323846 / 180.0;
 		protocol::AlignmentSpeedParams p{};
-		p.thr_rot_tiny = 0.49 * deg;
+		p.thr_rot_tiny = 0.25 * deg;
 		p.thr_rot_small = 0.5 * deg;
 		p.thr_rot_large = 5.0 * deg;
-		p.thr_trans_tiny = 0.98 / 1000.0;
+		p.thr_trans_tiny = 0.5 / 1000.0;
 		p.thr_trans_small = 1.0 / 1000.0;
 		p.thr_trans_large = 20.0 / 1000.0;
-		p.align_speed_tiny = 1.0;
+		p.align_speed_tiny = 0.85;
 		p.align_speed_small = 1.0;
 		p.align_speed_large = 2.0;
 		return p;
@@ -230,6 +230,109 @@ namespace {
 		    gap * 1000.0, firstStep * 1000.0, worstRatio, left * 1000.0, leftDeg);
 	}
 
+	void TestLinearMeterThresholdsAndHysteresis()
+	{
+		protocol::AlignmentSpeedParams p = OverlayDefaultAlignment();
+		p.thr_trans_tiny = 0.0005;
+		p.thr_trans_small = 0.001;
+		p.thr_trans_large = 0.020;
+		p.align_speed_tiny = 0.2;
+		p.align_speed_small = 1.0;
+		p.align_speed_large = 4.0;
+		g_provider.HandleSetAlignmentSpeedParams(p);
+
+		g_provider.SetDeviceTransform(Calibration(10, 0.0, false));
+		Update(10);
+		const Eigen::Vector3d startLarge = WorldPosition(Update(10));
+		g_provider.SetDeviceTransform(Calibration(10, 0.025, true));
+		const Eigen::Vector3d stepLarge = WorldPosition(Update(10));
+		const double fracLarge = (stepLarge - startLarge).norm() / 0.025;
+		const double expectedLarge = 1.0 - std::exp(-4.0 * kPoseInterval);
+		CHECK(std::fabs(fracLarge - expectedLarge) < 1e-3);
+
+		g_provider.SetDeviceTransform(Calibration(11, 0.0, false));
+		Update(11);
+		const Eigen::Vector3d startSmall = WorldPosition(Update(11));
+		g_provider.SetDeviceTransform(Calibration(11, 0.002, true));
+		const Eigen::Vector3d stepSmall = WorldPosition(Update(11));
+		const double fracSmall = (stepSmall - startSmall).norm() / 0.002;
+		const double expectedSmall = 1.0 - std::exp(-1.0 * kPoseInterval);
+		CHECK(std::fabs(fracSmall - expectedSmall) < 1e-3);
+
+		g_provider.SetDeviceTransform(Calibration(11, 0.0007 + (stepSmall - startSmall).norm(), true));
+		const Eigen::Vector3d& beforeHyst = stepSmall;
+		const Eigen::Vector3d afterHyst = WorldPosition(Update(11));
+		const double fracHyst = (afterHyst - beforeHyst).norm() / 0.0007;
+		CHECK(std::fabs(fracHyst - expectedSmall) < 1e-2);
+
+		g_provider.HandleSetAlignmentSpeedParams(OverlayDefaultAlignment());
+	}
+
+	void TestFrameRateInvariantBlendAndZeroQuatRejected()
+	{
+		const auto runAtRate = [](uint32_t id, int hz) {
+			protocol::AlignmentSpeedParams p = OverlayDefaultAlignment();
+			p.align_speed_tiny = 1.0;
+			p.align_speed_small = 1.0;
+			p.align_speed_large = 1.0;
+			g_provider.HandleSetAlignmentSpeedParams(p);
+			g_provider.SetDeviceTransform(Calibration(id, 0.0, false));
+			vr::DriverPose_t pose = TrackerPose();
+			blendTime += 1.0 / hz;
+			g_provider.HandleDevicePoseUpdated(id, pose);
+			g_provider.SetDeviceTransform(Calibration(id, 0.10, true));
+			const int steps = 2 * hz;
+			for (int i = 0; i < steps; ++i) {
+				pose = TrackerPose();
+				blendTime += 1.0 / hz;
+				g_provider.HandleDevicePoseUpdated(id, pose);
+			}
+			return WorldPosition(pose);
+		};
+		const Eigen::Vector3d p30 = runAtRate(12, 30);
+		const Eigen::Vector3d p90 = runAtRate(13, 90);
+		const Eigen::Vector3d p240 = runAtRate(14, 240);
+		CHECK((p30 - p90).norm() < 1e-4);
+		CHECK((p240 - p90).norm() < 1e-4);
+
+		protocol::SetDeviceTransform zeroQ = Calibration(15, 0.2, false);
+		zeroQ.rotation = {0.0, 0.0, 0.0, 0.0};
+		CHECK(!g_provider.SetDeviceTransform(zeroQ));
+
+		IsoTransform cur(Eigen::Quaterniond::Identity(), Eigen::Vector3d::Zero());
+		const IsoTransform tgt(Eigen::Quaterniond(Eigen::AngleAxisd(0.7, Eigen::Vector3d(1, 2, 3).normalized())),
+		                       Eigen::Vector3d(0.5, -0.2, 0.3));
+		for (int i = 0; i < 100000; ++i) {
+			cur = cur.interpolateAround(0.01, tgt, Eigen::Vector3d(0.1, 1.0, -0.2));
+		}
+		CHECK(std::fabs(cur.rotation.norm() - 1.0) < 1e-12);
+
+		g_provider.HandleSetAlignmentSpeedParams(OverlayDefaultAlignment());
+	}
+
+	void TestScaleAppliesToVelocityAndAcceleration()
+	{
+		protocol::SetDeviceTransform scaled(16, true, vr::HmdVector3d_t{0.0, 0.0, 0.0}, vr::HmdQuaternion_t{1.0, 0.0, 0.0, 0.0}, 1.15);
+		scaled.lerp = false;
+		CHECK(g_provider.SetDeviceTransform(scaled));
+		vr::DriverPose_t pose = TrackerPose();
+		pose.vecVelocity[0] = 1.0;
+		pose.vecVelocity[1] = -2.0;
+		pose.vecVelocity[2] = 0.5;
+		pose.vecAcceleration[0] = 0.4;
+		pose.vecAcceleration[1] = 0.8;
+		pose.vecAcceleration[2] = -1.2;
+		blendTime += kPoseInterval;
+		g_provider.HandleDevicePoseUpdated(16, pose);
+		CHECK(std::fabs(pose.vecPosition[0] - 0.2 * 1.15) < 1e-12);
+		CHECK(std::fabs(pose.vecVelocity[0] - 1.0 * 1.15) < 1e-12);
+		CHECK(std::fabs(pose.vecVelocity[1] + 2.0 * 1.15) < 1e-12);
+		CHECK(std::fabs(pose.vecVelocity[2] - 0.5 * 1.15) < 1e-12);
+		CHECK(std::fabs(pose.vecAcceleration[0] - 0.4 * 1.15) < 1e-12);
+		CHECK(std::fabs(pose.vecAcceleration[1] - 0.8 * 1.15) < 1e-12);
+		CHECK(std::fabs(pose.vecAcceleration[2] + 1.2 * 1.15) < 1e-12);
+	}
+
 }
 
 int main()
@@ -241,6 +344,9 @@ int main()
 	TestBlendRecoversOnceAFiniteCalibrationArrives();
 	TestNonFiniteTrackerPoseDoesNotPoisonTheBlend();
 	TestHandbackEasesIntoANearbyCalibration();
+	TestLinearMeterThresholdsAndHysteresis();
+	TestFrameRateInvariantBlendAndZeroQuatRejected();
+	TestScaleAppliesToVelocityAndAcceleration();
 
 	if (failures == 0) {
 		std::printf("blend_tests: all tests passed\n");

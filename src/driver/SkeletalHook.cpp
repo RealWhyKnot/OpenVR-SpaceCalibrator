@@ -33,7 +33,18 @@ namespace spacecal::skeletal_hook {
 			math::FingerFrameState frame;
 			uint64_t reseedGeneration[math::kFingersPerHand]{};
 			uint16_t activeFingers = 0;
+			LARGE_INTEGER lastQpc{};
 		};
+
+		double QpcFrequency()
+		{
+			static const double frequency = [] {
+				LARGE_INTEGER value{};
+				QueryPerformanceFrequency(&value);
+				return value.QuadPart > 0 ? static_cast<double>(value.QuadPart) : 1.0;
+			}();
+			return frequency;
+		}
 
 		struct Entry
 		{
@@ -60,6 +71,7 @@ namespace spacecal::skeletal_hook {
 		std::shared_mutex g_entriesMutex;
 		std::atomic<uint64_t> g_reseedGeneration[2 * math::kFingersPerHand]{};
 		std::atomic<bool> g_skeletalFaulted{false};
+		std::atomic<double> g_fixedStepSeconds{0.0};
 		FaultCounter g_unknownHandles;
 		FaultCounter g_invalidTransforms;
 		bool g_verbose = false;
@@ -215,22 +227,68 @@ namespace spacecal::skeletal_hook {
 			math::FingerFrameResult result;
 			{
 				std::lock_guard lock(entry->mutex);
+				auto& state = entry->range[math::MotionRangeIndex((int)motionRange)];
 				const auto cfg = g_driver->GetFingerSmoothingConfig();
 				const int handBase = entry->handedness * math::kFingersPerHand;
 				uint16_t activeFingers = 0;
-				float alphaPerFinger[math::kFingersPerHand];
+				uint8_t strengthPerFinger[math::kFingersPerHand];
 				for (int finger = 0; finger < math::kFingersPerHand; ++finger) {
 					const int index = handBase + finger;
 					const uint8_t strength = cfg.perFinger[index] ? cfg.perFinger[index] : cfg.strength;
-					alphaPerFinger[finger] = math::SmoothnessToAlpha(strength);
+					strengthPerFinger[finger] = strength;
 					if (strength != 0) activeFingers |= cfg.fingerMask & (1u << index);
 				}
 
-				auto& state = entry->range[math::MotionRangeIndex((int)motionRange)];
 				if (activeFingers == 0) {
 					state.frame.initialized = false;
 					state.activeFingers = 0;
+					state.lastQpc.QuadPart = 0;
 					return false;
+				}
+
+				const double fixedDt = g_fixedStepSeconds.load(std::memory_order_relaxed);
+				float dt = 1.0f / math::kReferenceRateHz;
+				if (fixedDt > 0.0) {
+					if (fixedDt > math::kResetGapSeconds) {
+						state.frame.initialized = false;
+					}
+					else {
+						dt = static_cast<float>(fixedDt);
+					}
+				}
+				else {
+					LARGE_INTEGER now{};
+					QueryPerformanceCounter(&now);
+					if (state.lastQpc.QuadPart != 0) {
+						const double elapsed = static_cast<double>(now.QuadPart - state.lastQpc.QuadPart) / QpcFrequency();
+						if (!std::isfinite(elapsed) || elapsed < 0.0 || elapsed > math::kResetGapSeconds) {
+							state.frame.initialized = false;
+						}
+						else {
+							dt = static_cast<float>(elapsed);
+						}
+					}
+					state.lastQpc = now;
+				}
+
+				float alphaPerFinger[math::kFingersPerHand];
+				bool hasCachedAlpha = false;
+				uint8_t cachedStrength = 0;
+				float cachedAlpha = 1.0f;
+				for (int finger = 0; finger < math::kFingersPerHand; ++finger) {
+					const uint8_t strength = strengthPerFinger[finger];
+					if (hasCachedAlpha && strength == cachedStrength) {
+						alphaPerFinger[finger] = cachedAlpha;
+					}
+					else {
+						const float alpha = math::SmoothnessToAlpha(strength, dt);
+						alphaPerFinger[finger] = alpha;
+						if (!hasCachedAlpha) {
+							hasCachedAlpha = true;
+							cachedStrength = strength;
+							cachedAlpha = alpha;
+						}
+					}
 				}
 				for (int finger = 0; finger < math::kFingersPerHand; ++finger) {
 					const int index = handBase + finger;
@@ -281,6 +339,7 @@ namespace spacecal::skeletal_hook {
 	{
 		g_driver = driver;
 		g_skeletalFaulted.store(false, std::memory_order_relaxed);
+		g_fixedStepSeconds.store(0.0, std::memory_order_relaxed);
 		g_unknownHandles.count.store(0, std::memory_order_relaxed);
 		g_unknownHandles.lastLogMs.store(0, std::memory_order_relaxed);
 		g_invalidTransforms.count.store(0, std::memory_order_relaxed);
@@ -293,6 +352,7 @@ namespace spacecal::skeletal_hook {
 	void Shutdown()
 	{
 		g_driver = nullptr;
+		g_fixedStepSeconds.store(0.0, std::memory_order_relaxed);
 		{
 			std::unique_lock lock(g_entriesMutex);
 			g_entries.clear();
@@ -314,6 +374,11 @@ namespace spacecal::skeletal_hook {
 			g_reseedGeneration[finger].fetch_add(1, std::memory_order_release);
 			fingerBits &= fingerBits - 1;
 		}
+	}
+
+	void SetFixedStepSecondsForTest(double dtSeconds)
+	{
+		g_fixedStepSeconds.store(dtSeconds > 0.0 ? dtSeconds : 0.0, std::memory_order_relaxed);
 	}
 
 	std::array<method_hooks::Patch, 2> PublicHookPatches(DriverInputInterface input)

@@ -70,6 +70,7 @@ namespace {
 		const Case cases[] = {{"static result not better", 1.5, 0.005}, {"static result over the limit", 0.5, 0.00001}};
 		for (const Case& c : cases) {
 			CalibrationCalc calc;
+			calc.enableStaticRecalibration = true;
 			PushAll(calc, s.samples);
 			calc.SetSolveState(drifted);
 			calc.setRelativeTransformation(wrongMount, true);

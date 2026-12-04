@@ -195,6 +195,7 @@ public:
 
 	bool ComputeOneshot(const bool ignoreOutliers);
 	bool ComputeAutomaticOneshot();
+	int OneShotProgressPct() const { return m_oneShotProgressPct; }
 	bool ApplyAutomaticFilter();
 	bool ComputeIncremental(bool& lerp, double threshold, double relPoseMaxError, const bool ignoreOutliers);
 
@@ -206,7 +207,7 @@ public:
 		if (observer) observer->OnShift();
 	}
 
-	CalibrationCalc() : m_isValid(false), m_calcCycle(0), enableStaticRecalibration(true) {}
+	CalibrationCalc() : m_isValid(false), m_calcCycle(0), enableStaticRecalibration(false) {}
 
 	Eigen::Vector3d m_posOffset;
 	double m_axisVariance = 0.0;
@@ -226,6 +227,7 @@ private:
 	size_t m_lastFitSamples = 0;
 	size_t m_pushedSamples = 0;
 	size_t m_lastFallbackSample = 0;
+	int m_oneShotProgressPct = 0;
 	double m_lastAutomaticApply = -INFINITY;
 	double m_lastAutomaticFallbackAttempt = -INFINITY;
 	SolveRejection m_lastRejection = SolveRejection::None;
@@ -275,19 +277,23 @@ private:
 	void NoteRejection(SolveRejection reason, double value, double other);
 
 	std::vector<bool> DetectOutliers() const;
-	Eigen::Vector3d CalibrateRotation(const bool ignoreOutliers) const;
-	Eigen::Matrix3d CalibrateFullRotation(const bool ignoreOutliers) const;
-	Eigen::Vector3d CalibrateTranslation(const Eigen::Matrix3d& rotation) const;
+	Eigen::Vector3d CalibrateRotation(const bool ignoreOutliers, const std::vector<bool>* valids = nullptr) const;
+	Eigen::Matrix3d CalibrateFullRotation(const bool ignoreOutliers, const std::vector<bool>* valids = nullptr) const;
+	Eigen::Vector3d CalibrateTranslation(const Eigen::Matrix3d& rotation, const std::vector<bool>* valids = nullptr) const;
 
-	Eigen::AffineCompact3d ComputeCalibration(const bool ignoreOutliers) const;
+	Eigen::AffineCompact3d ComputeCalibration(const bool ignoreOutliers, std::vector<bool>* validsOut = nullptr,
+	                                          const std::vector<bool>* precomputedValids = nullptr) const;
 
-	double RetargetingErrorRMS(const Eigen::Vector3d& hmdToTargetPos, const Eigen::AffineCompact3d& calibration) const;
-	Eigen::Vector3d ComputeRefToTargetOffset(const Eigen::AffineCompact3d& calibration) const;
+	double RetargetingErrorRMS(const Eigen::Vector3d& hmdToTargetPos, const Eigen::AffineCompact3d& calibration,
+	                           const std::vector<bool>* valids = nullptr) const;
+	Eigen::Vector3d ComputeRefToTargetOffset(const Eigen::AffineCompact3d& calibration, const std::vector<bool>* valids = nullptr) const;
 
 	Eigen::Vector4d ComputeAxisVariance() const;
 
 	[[nodiscard]] bool ValidateCalibration(const Eigen::AffineCompact3d& calibration, double* errorOut = nullptr,
-	                                       Eigen::Vector3d* posOffsetV = nullptr);
+	                                       Eigen::Vector3d* posOffsetV = nullptr, const std::vector<bool>* valids = nullptr);
+	[[nodiscard]] bool ValidateCalibrationTight(const Eigen::AffineCompact3d& calibration, double* errorOut = nullptr,
+	                                            Eigen::Vector3d* posOffsetV = nullptr, const std::vector<bool>* valids = nullptr) const;
 	void ComputeInstantOffset();
 
 	Eigen::AffineCompact3d EstimateRefToTargetPose(const Eigen::AffineCompact3d& calibration) const;

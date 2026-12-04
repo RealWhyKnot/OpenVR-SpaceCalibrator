@@ -231,6 +231,7 @@ namespace {
 	{
 		CalibrationCalc calc;
 		calc.engine = engine;
+		calc.enableStaticRecalibration = true;
 		calc.SetPairPolicy(true, headLock, headLock);
 		spacecal::PoseCallbacks reference, target;
 		protocol::DriverPoseShmem::AugmentedPose hmd{}, tracker{};
@@ -692,6 +693,74 @@ namespace {
 			}
 		}
 	}
+
+	void TestUntrusted180DegMountLearnsUnderBriskHeadTurns()
+	{
+		CalibrationCalc calc;
+		calc.engine = ContinuousEngine::Filter;
+		calc.guardPairMotion = true;
+		calc.guardOrigin = false;
+		calc.useDriverBasis = false;
+		calc.asyncMountCheck = false;
+		const Eigen::AffineCompact3d mount =
+		    Eigen::Translation3d(0.15, -0.04, 0.06) * Eigen::AngleAxisd(EIGEN_PI, Eigen::Vector3d::UnitZ());
+		int quarantined = 0;
+		for (int i = 0; i < 400; ++i) {
+			const double t = i * 0.05;
+			const Eigen::Quaterniond q = Eigen::AngleAxisd(2.0 * std::sin(t * 1.7), Eigen::Vector3d::UnitY()) *
+			                             Eigen::AngleAxisd(0.6 * std::sin(t * 2.3), Eigen::Vector3d::UnitX()) *
+			                             Eigen::AngleAxisd(0.5 * std::cos(t * 1.9), Eigen::Vector3d::UnitZ());
+			const Eigen::Vector3d p(0.25 * std::sin(t * 1.3), 1.6 + 0.15 * std::cos(t * 1.1), 0.25 * std::cos(t * 0.9));
+			jointcal::Sample js;
+			js.R = q.toRotationMatrix();
+			js.p = p;
+			js.Q = js.R * mount.linear();
+			js.q = p + js.R * mount.translation();
+			js.t = t;
+			CHECK(calc.PushSample(ToOverlaySample(js), t, t));
+			if (calc.PairStatus() == PairState::TrackerQuarantine) ++quarantined;
+			if (calc.Filter().Trusted()) break;
+		}
+		CHECK(quarantined == 0);
+		CHECK(calc.Filter().Trusted());
+		CHECK((calc.Filter().Get().x - mount.translation()).norm() < 0.005);
+	}
+
+	void TestHeadLocalSigmaAndStepAt4MetersFromOrigin()
+	{
+		CalibrationCalc calc;
+		calc.engine = ContinuousEngine::Filter;
+		calc.asyncMountCheck = false;
+		const Eigen::AffineCompact3d mount = Eigen::Translation3d(0.05, -0.03, 0.08) * Eigen::AffineCompact3d::Identity();
+		calc.setRelativeTransformation(mount, true, true);
+		spacecal::HeadLockController controller;
+		controller.SetMode(spacecal::CalibrationMode::HeadLock, 0.0);
+		controller.Start();
+		bool locked = false;
+		for (int i = 0; i < 120; ++i) {
+			const double t = i * 0.05;
+			const Eigen::Quaterniond q = Eigen::AngleAxisd(0.4 * std::sin(t * 1.1), Eigen::Vector3d::UnitY()) *
+			                             Eigen::AngleAxisd(0.2 * std::cos(t * 1.3), Eigen::Vector3d::UnitX());
+			const Eigen::Vector3d headPos(4.0 + 0.05 * std::sin(t), 1.6, 0.05 * std::cos(t));
+			jointcal::Sample js;
+			js.R = q.toRotationMatrix();
+			js.p = headPos;
+			js.Q = js.R * mount.linear();
+			js.q = headPos + js.R * mount.translation();
+			js.t = t;
+			const Sample s = ToOverlaySample(js);
+			calc.PushSample(s, t, t);
+			bool lerp = false;
+			calc.ComputeIncremental(lerp, 1.5, 0.005, false);
+			const auto obs = spacecal::MakeHeadLockObservation(calc, t, true, &s);
+			if (obs.filterActive) CHECK(obs.sigmaPosMm < 30.0);
+			if (controller.Observe(obs) == spacecal::HeadLockController::Action::Lock) {
+				locked = true;
+				break;
+			}
+		}
+		CHECK(locked);
+	}
 }
 
 int main()
@@ -720,5 +789,7 @@ int main()
 	TestRolloverResumesPendingMountCheck(true);
 	TestRolloverResumesPartialBatch(12);
 	TestRolloverResumesPartialBatch(32);
+	TestUntrusted180DegMountLearnsUnderBriskHeadTurns();
+	TestHeadLocalSigmaAndStepAt4MetersFromOrigin();
 	return failures ? 1 : 0;
 }

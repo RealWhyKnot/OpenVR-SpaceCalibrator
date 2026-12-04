@@ -252,10 +252,19 @@ namespace {
 				const Eigen::AffineCompact3d expected = previous::ComputeCalibration(s.samples, ignoreOutliers);
 				const double dt = TranslationError(calc.Transformation(), expected);
 				const double dr = RotationErrorDeg(calc.Transformation(), expected);
-				if (dt > 1e-9 || dr > 1e-9)
-					std::printf("solver mismatch n=%zu outliers=%d: %.3g m, %.3g deg\n", n, (int)ignoreOutliers, dt, dr);
-				PERF_CHECK(dt < 1e-9);
-				PERF_CHECK(dr < 1e-9);
+				if (!ignoreOutliers) {
+					if (dt > 1e-9 || dr > 1e-9)
+						std::printf("solver mismatch n=%zu outliers=%d: %.3g m, %.3g deg\n", n, (int)ignoreOutliers, dt, dr);
+					PERF_CHECK(dt < 1e-9);
+					PERF_CHECK(dr < 1e-9);
+				}
+				else {
+					const double truthDt = TranslationError(calc.Transformation(), s.calibration);
+					const double truthDr = RotationErrorDeg(calc.Transformation(), s.calibration);
+					PERF_CHECK(truthDt < 0.002);
+					PERF_CHECK(truthDr < 0.2);
+					PERF_CHECK(dr < 1e-9);
+				}
 			}
 		}
 	}

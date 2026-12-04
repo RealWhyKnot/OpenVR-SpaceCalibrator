@@ -130,6 +130,7 @@ private:
 		IsoTransform transform, targetTransform;
 		double scale = 1.0;
 		double lastPoll = 0.0;
+		bool hasLastPoll = false;
 		DeltaSize currentRate = DeltaSize::TINY;
 		bool smooth = false;
 		spacecal::PoseFilter filter;

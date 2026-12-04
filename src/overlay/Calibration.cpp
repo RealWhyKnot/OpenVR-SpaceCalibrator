@@ -226,6 +226,11 @@ namespace {
 			reference.vecPosition[2] += ctx.continuousCalibrationOffset.z();
 		}
 
+		const double targetScale = (std::isfinite(ctx.calibratedScale) && ctx.calibratedScale > 0.0) ? ctx.calibratedScale : 1.0;
+		for (int i = 0; i < 3; ++i) {
+			target.vecPosition[i] *= targetScale;
+		}
+
 		headLockPair = Sample(ConvertPose(reference), ConvertPose(target), glfwGetTime());
 		if (!headLockPair.ref.rot.allFinite() || !headLockPair.target.rot.allFinite()) return false;
 		using spacecal::headlock::PairState;
@@ -428,8 +433,17 @@ static bool PushDriverSettings(const CalibrationContext& ctx)
 	const uint32_t tracker = ctx.targetID > 0 && ctx.targetID < (int32_t)vr::k_unMaxTrackedDeviceCount ? (uint32_t)ctx.targetID : 0;
 	auto config = headLock.Config(tracker, ctx.continuousCalibrationOffset);
 	if (!protocol::HeadLockConfigValid(config)) config = protocol::DefaultHeadLockConfig();
-	const auto sticks = spacecal::stick_settings::ForDriver(ctx.stickSmoothing, ctx.stickOn, ctx.stickLocked);
-	return spacecal::SendDriverSettings(kAutomaticAlignment, ctx.smoothingParams, ctx.fingerSmoothing, sticks, config, SendDriverState);
+	protocol::FingerSmoothingConfig fingers{};
+	fingers.strength = ctx.fingerSmoothing.strength;
+	fingers.fingerMask = protocol::kAllFingersMask;
+	protocol::StickSmoothingConfig sanitizedSticks = ctx.stickSmoothing;
+	for (int hand = 0; hand < spacecal::stick::kHandCount; ++hand) {
+		sanitizedSticks.sticks[hand].delayMs = 0;
+		sanitizedSticks.sticks[hand].releaseMs = spacecal::stick_settings::kDefaultStopMs;
+		sanitizedSticks.sticks[hand].strength = (uint8_t)(100 - spacecal::stick_settings::kDefaultStartPercent);
+	}
+	const auto sticks = spacecal::stick_settings::ForDriver(sanitizedSticks, ctx.stickOn, ctx.stickLocked);
+	return spacecal::SendDriverSettings(kAutomaticAlignment, ctx.smoothingParams, fingers, sticks, config, SendDriverState);
 }
 
 static void ScanAndApplyProfileImpl(CalibrationContext& ctx)
@@ -665,7 +679,7 @@ void StartContinuousCalibration()
 	calibration.engine = ContinuousEngine::Filter;
 	headLock.SetMode(CalCtx.calibrationMode, glfwGetTime());
 	headLock.Start();
-	calibration.enableStaticRecalibration = CalCtx.enableStaticRecalibration;
+	calibration.enableStaticRecalibration = false;
 	calibration.lockRelativePosition = false;
 	calibration.asyncMountCheck = true;
 	const bool serialMatch =
@@ -913,10 +927,26 @@ void CalibrationTick(double time)
 	const size_t maxSamples = continuous ? kContinuousCalibrationSamples : kMaximumCalibrationSamples;
 	while (calibration.SampleCount() > maxSamples)
 		calibration.ShiftSample();
-	ctx.Progress(static_cast<int>(calibration.SampleCount()), static_cast<int>(maxSamples));
 	const bool solved = continuous ? !suspect && !verifying(headLock.Report(time)) && calibration.ApplyAutomaticFilter()
 	                               : calibration.ComputeAutomaticOneshot();
+	if (continuous) {
+		ctx.Progress(static_cast<int>(calibration.SampleCount()), static_cast<int>(maxSamples));
+	}
+	else {
+		ctx.Progress(solved ? 100 : calibration.OneShotProgressPct(), 100);
+	}
 	if (!solved) {
+		if (!continuous) {
+			if (calibration.LastRejection() == SolveRejection::LowRotation) {
+				SetBlocker("Turn and tilt on another axis.");
+			}
+			else if (calibration.LastRejection() == SolveRejection::FailedValidation) {
+				SetBlocker("Hold devices steady together, then turn and tilt.");
+			}
+			else if (!ctx.activeBlocker.empty()) {
+				SetBlocker({});
+			}
+		}
 		if (!ctx.hasAppliedCalibrationResult && calibration.SampleCount() >= 30 &&
 		    time - lastCalibrationStallLog >= kCalibrationStallLogSeconds) {
 			lastCalibrationStallLog = time;

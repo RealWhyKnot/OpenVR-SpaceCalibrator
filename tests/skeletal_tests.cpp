@@ -60,8 +60,12 @@ namespace {
 		CHECK(FingerIndexForBone(20) == 3);
 		CHECK(FingerIndexForBone(21) == 4);
 		CHECK(FingerIndexForBone(25) == 4);
-		CHECK(FingerIndexForBone(26) == -1);
-		CHECK(FingerIndexForBone(30) == -1);
+		CHECK(FingerIndexForBone(26) == 0);
+		CHECK(FingerIndexForBone(27) == 1);
+		CHECK(FingerIndexForBone(28) == 2);
+		CHECK(FingerIndexForBone(29) == 3);
+		CHECK(FingerIndexForBone(30) == 4);
+		CHECK(FingerIndexForBone(31) == -1);
 	}
 
 	void TestSeedThenHalfLerp()
@@ -82,7 +86,7 @@ namespace {
 		CHECK(std::fabs(output[6].position.v[0] - 0.5f) < kEpsilon);
 		CHECK(std::fabs(output[0].position.v[0] - 1.0f) < kEpsilon);
 		CHECK(std::fabs(output[1].position.v[0] - 1.0f) < kEpsilon);
-		CHECK(std::fabs(output[26].position.v[0] - 1.0f) < kEpsilon);
+		CHECK(std::fabs(output[26].position.v[0] - 0.5f) < kEpsilon);
 	}
 
 	void TestPassthroughAtAlphaOne()
@@ -216,6 +220,54 @@ namespace {
 		CHECK(protocol::FingerBit(1, 4) == 9);
 	}
 
+	void TestFrameRateInvariantStepResponse()
+	{
+		const auto runRate = [](int hz) {
+			FingerFrameState state;
+			vr::VRBoneTransform_t input[kFingerBoneCount];
+			vr::VRBoneTransform_t output[kFingerBoneCount];
+			const float dt = 1.0f / static_cast<float>(hz);
+			const float alpha = SmoothnessToAlpha(90, dt);
+			const float alphas[kFingersPerHand] = {alpha, alpha, alpha, alpha, alpha};
+			FillFrame(input, 0.0f);
+			SmoothFingerFrame(state, input, kFingerBoneCount, 0, protocol::kAllFingersMask, alphas, output);
+			FillFrame(input, 1.0f);
+			const int steps = static_cast<int>(std::lround(0.1f * static_cast<float>(hz)));
+			for (int i = 0; i < steps; ++i)
+				SmoothFingerFrame(state, input, kFingerBoneCount, 0, protocol::kAllFingersMask, alphas, output);
+			return output[6].position.v[0];
+		};
+		const float r60 = runRate(60);
+		const float r90 = runRate(90);
+		const float r144 = runRate(144);
+		CHECK(std::fabs(r60 - r90) < 0.01f);
+		CHECK(std::fabs(r144 - r90) < 0.01f);
+	}
+
+	void TestNaNRecoveryAndUnitQuatSlerp()
+	{
+		FingerFrameState state;
+		vr::VRBoneTransform_t input[kFingerBoneCount];
+		vr::VRBoneTransform_t output[kFingerBoneCount];
+		const float alphas[kFingersPerHand] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+		FillFrame(input, 0.0f);
+		SmoothFingerFrame(state, input, kFingerBoneCount, 0, protocol::kAllFingersMask, alphas, output);
+
+		FillFrame(input, 1.0f);
+		input[6].orientation = {std::nanf(""), 0.0f, 0.0f, 0.0f};
+		SmoothFingerFrame(state, input, kFingerBoneCount, 0, protocol::kAllFingersMask, alphas, output);
+
+		FillFrame(input, 2.0f);
+		auto recovered = SmoothFingerFrame(state, input, kFingerBoneCount, 0, protocol::kAllFingersMask, alphas, output);
+		CHECK(recovered.reseeded);
+		CHECK(IsFiniteBone(output[6]));
+		CHECK(std::fabs(output[6].position.v[0] - 2.0f) < kEpsilon);
+
+		const vr::HmdQuaternionf_t q = SlerpQuat({2.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 3.0f, 0.0f, 0.0f}, 0.5f);
+		const float norm = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+		CHECK(std::fabs(norm - 1.0f) < 1e-5f);
+	}
+
 }
 
 int main()
@@ -232,6 +284,8 @@ int main()
 	TestPackRoundTrip();
 	TestFingerBit();
 	TestReseedBits();
+	TestFrameRateInvariantStepResponse();
+	TestNaNRecoveryAndUnitQuatSlerp();
 
 	if (failures == 0) {
 		std::printf("skeletal_tests: all tests passed\n");

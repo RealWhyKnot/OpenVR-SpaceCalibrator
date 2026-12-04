@@ -501,6 +501,7 @@ namespace {
 	void TestSkeletalHandleHistory()
 	{
 		const long start = LogBytes();
+		spacecal::skeletal_hook::SetFixedStepSecondsForTest(1.0 / spacecal::skeletal::kReferenceRateHz);
 		g_provider.SetFingerSmoothingConfig(FingerConfig(60));
 		const float alpha = spacecal::skeletal::SmoothnessToAlpha(60);
 		const std::array ranges{kWithController, kWithoutController};
@@ -555,6 +556,7 @@ namespace {
 		PERF_CHECK(logs.find("handle_map(") == std::string::npos);
 		PERF_CHECK(logs.find("verbose ") == std::string::npos);
 		PERF_CHECK(steadyLogs.empty());
+		spacecal::skeletal_hook::SetFixedStepSecondsForTest(0.0);
 	}
 
 	vr::VRInputComponentHandle_t TestSkeletalConcurrentTeardown()

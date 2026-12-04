@@ -26,10 +26,16 @@ struct IsoTransform
 	IsoTransform interpolateAround(double lerp, const IsoTransform& target, const Eigen::Vector3d& localPoint) const;
 };
 
+inline Eigen::Quaterniond NormalizeQuat(const Eigen::Quaterniond& q)
+{
+	const double norm = q.norm();
+	if (!std::isfinite(norm) || norm <= 1e-12) return Eigen::Quaterniond::Identity();
+	return Eigen::Quaterniond(q.coeffs() / norm);
+}
+
 inline IsoTransform operator*(const IsoTransform& a, const IsoTransform& b)
 {
-	// tA * rA * tB * rB = tA * (trans(rA * tB)) * rA * rB
-	auto rot = a.rotation * b.rotation;
+	const auto rot = NormalizeQuat(a.rotation * b.rotation);
 	Eigen::Vector3d trans = a.translation + Eigen::Isometry3d(a.rotation) * b.translation;
 
 	return IsoTransform(rot, trans);
@@ -45,7 +51,7 @@ inline IsoTransform IsoTransform::interpolateAround(double lerp, const IsoTransf
 	auto initialPos = (*this) * localPoint;
 	Eigen::Vector3d finalPos = initialPos * (1 - lerp) + (target * localPoint) * lerp;
 
-	auto newRotation = rotation.slerp(lerp, target.rotation);
+	auto newRotation = NormalizeQuat(NormalizeQuat(rotation).slerp(lerp, NormalizeQuat(target.rotation)));
 	Eigen::Vector3d newTranslation = finalPos - Eigen::Isometry3d(newRotation) * localPoint;
 
 	return IsoTransform(newRotation, newTranslation);

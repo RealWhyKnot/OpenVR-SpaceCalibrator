@@ -1076,6 +1076,7 @@ namespace {
 
 		CalibrationCalc calc;
 		calc.engine = ContinuousEngine::Filter;
+		calc.enableStaticRecalibration = true;
 		calc.asyncMountCheck = false;
 		calc.Clear();
 		calc.setRelativeTransformation(seed, true, trusted);
@@ -1107,6 +1108,137 @@ namespace {
 		CHECK(fromProfile.Filter().Trusted());
 		fromProfile.setRelativeTransformation(MountAffine(truth), false);
 		CHECK(!fromProfile.Filter().Trusted());
+	}
+
+	void TestTiltedSpaceConvergesWithoutTiltPriorBias()
+	{
+		Truth truth = DefaultTruth();
+		truth.Rc = (Eigen::AngleAxisd(35.0 * jointcal::kDeg, Eigen::Vector3d::UnitY()) *
+		            Eigen::AngleAxisd(3.5 * jointcal::kDeg, Eigen::Vector3d(1.0, 0.0, 0.5).normalized()))
+		               .toRotationMatrix();
+		Source src(911);
+		jointcal::JointFilter f = Seeded(truth, true);
+		Feed(f, src, truth, 200);
+		CHECK(f.HasCalibration());
+		const double tiltErrDeg = RotErrorDeg(f.Get().Rc, truth.Rc);
+		CHECK(tiltErrDeg < 0.3);
+		const Eigen::Vector3d feetOffset(0.0, -1.0, 0.0);
+		const Eigen::Vector3d trueFeet = truth.Rc * feetOffset + truth.tc;
+		const Eigen::Vector3d estFeet = f.Get().Rc * feetOffset + f.Get().tc;
+		CHECK((estFeet - trueFeet).norm() * 1000.0 < 6.0);
+	}
+
+	void TestAdoptMountDoesNotSnapBackUnderDriftAndCapsDt()
+	{
+		Truth truth = DefaultTruth();
+		Source src(912);
+		jointcal::JointFilter f;
+		f.Reset();
+		f.SetMountPrior(jointcal::Mat3::Identity(), jointcal::Vec3::Zero(), false);
+		bool replaced = false;
+		double snapMm = 0.0;
+		for (int i = 0; i < 1600; ++i) {
+			truth.tc.x() = 0.5 + 0.01 * (src.t / 60.0);
+			const jointcal::Sample s = src.Next(truth);
+			if (!f.Push(s)) continue;
+			if (f.LastEvent().kind == jointcal::FilterEvent::MountReplace || f.LastEvent().kind == jointcal::FilterEvent::MountConfirm) {
+				const Eigen::Vector3d headPoint = truth.Rc * s.q + truth.tc;
+				const Eigen::Vector3d estPoint = f.Get().Rc * s.q + f.Get().tc;
+				snapMm = (estPoint - headPoint).norm() * 1000.0;
+				replaced = true;
+				break;
+			}
+		}
+		CHECK(replaced);
+		CHECK(snapMm < 3.0);
+
+		src.t += 600.0;
+		for (int i = 0; i < 20; ++i)
+			f.Push(src.Next(truth));
+		CHECK(f.LastBatchOk());
+		CHECK(CovarianceHealthy(f.Covariance()));
+	}
+
+	void TestOnlineNoiseFloorAdaptsToNoisierTrackers()
+	{
+		const Truth truth = DefaultTruth();
+		Source src(913);
+		src.noiseRotDeg = 0.45;
+		src.noiseTrans = 4.5e-3;
+		jointcal::JointFilter f = Seeded(truth, true);
+		Tally tally;
+		Feed(f, src, truth, 800, &tally);
+		CHECK(f.NoiseFloorRot() > jointcal::kNoiseFloorR * 1.3);
+		CHECK(f.NoiseFloorTrans() > jointcal::kNoiseFloorT * 1.3);
+		CHECK(tally.jumps == 0);
+		CHECK(CovarianceHealthy(f.Covariance()));
+	}
+
+	void TestMountDecisionUnderElevatedNoiseAndJumpAboveAdaptStart()
+	{
+		{
+			const Truth truth = DefaultTruth();
+			Source src(914);
+			src.noiseRotDeg = 0.45;
+			src.noiseTrans = 4.5e-3;
+			jointcal::JointFilter f;
+			f.Reset();
+			f.SetMountPrior(jointcal::Mat3::Identity(), jointcal::Vec3::Zero(), false);
+			Tally tally;
+			Feed(f, src, truth, 3840, &tally);
+			CHECK(tally.replaces + tally.confirms >= 1);
+			CHECK(f.Trusted());
+			CHECK(f.SessionConfirmed());
+			CHECK(RotErrorDeg(f.Get().Rx, truth.Rx) < 3.0);
+			CHECK((f.Get().x - truth.x).norm() * 1000.0 < 10.0);
+			CHECK(CovarianceHealthy(f.Covariance()));
+		}
+		{
+			const Truth before = DefaultTruth();
+			Truth after = before;
+			after.Rc = Eigen::AngleAxisd(9.0 * jointcal::kDeg, Eigen::Vector3d::UnitY()).toRotationMatrix() * before.Rc;
+			after.tc = before.tc + jointcal::Vec3(0.08, 0.0, -0.05);
+			Source src(915);
+			src.noiseRotDeg = 0.85;
+			src.noiseTrans = 9.0e-3;
+			jointcal::JointFilter f = Seeded(before, true);
+			Feed(f, src, before, 1500);
+			CHECK(f.NoiseFloorRot() > 0.55 * jointcal::kDeg);
+			CHECK(f.NoiseFloorTrans() > 0.006);
+
+			Tally afterJump;
+			Feed(f, src, after, 600, &afterJump);
+			CHECK(afterJump.jumps >= 1);
+			CHECK(RotErrorDeg(f.Get().Rc, after.Rc) < 2.0);
+			CHECK((f.Get().tc - after.tc).norm() * 1000.0 < 20.0);
+			CHECK(CovarianceHealthy(f.Covariance()));
+		}
+	}
+
+	void TestCheckpointPreservesNoiseFloorAndSessionConfirmed()
+	{
+		const Truth truth = DefaultTruth();
+		Source src(916);
+		src.noiseRotDeg = 0.28;
+		src.noiseTrans = 2.8e-3;
+		jointcal::JointFilter f = Seeded(truth, true);
+		Feed(f, src, truth, 3840);
+		CHECK(f.SessionConfirmed());
+		CHECK(f.NoiseFloorRot() > jointcal::kNoiseFloorR * 1.3);
+		CHECK(f.NoiseFloorTrans() > jointcal::kNoiseFloorT * 1.3);
+
+		const jointcal::FilterCheckpoint snap = f.Checkpoint();
+		CHECK(snap.sessionConfirmed);
+		CHECK(snap.estSigR == f.NoiseFloorRot());
+		CHECK(snap.estSigT == f.NoiseFloorTrans());
+
+		jointcal::JointFilter restored;
+		restored.Reset();
+		CHECK(restored.Restore(snap));
+		CHECK(restored.SessionConfirmed());
+		CHECK(restored.NoiseFloorRot() == snap.estSigR);
+		CHECK(restored.NoiseFloorTrans() == snap.estSigT);
+		CHECK(restored.Checkpoint().sessionConfirmed);
 	}
 
 }
@@ -1143,6 +1275,11 @@ int main()
 	TestHeadMotionTrustedMountStaysPut();
 	TestEngineMissingMountPersistsAccurateMount();
 	TestLegacyKeepsRelativeDuringFilterWarmup();
+	TestTiltedSpaceConvergesWithoutTiltPriorBias();
+	TestAdoptMountDoesNotSnapBackUnderDriftAndCapsDt();
+	TestOnlineNoiseFloorAdaptsToNoisierTrackers();
+	TestMountDecisionUnderElevatedNoiseAndJumpAboveAdaptStart();
+	TestCheckpointPreservesNoiseFloorAndSessionConfirmed();
 
 	if (failures == 0) {
 		std::printf("joint_filter_tests: all tests passed\n");

@@ -91,7 +91,6 @@ void AutoDetectController::Tick(double time)
 		double timestamp;
 		uint64_t continuity;
 		if (!ReadDetectionPair(headsetId, device.id, sample, timestamp, continuity)) {
-			candidate = {};
 			continue;
 		}
 		if (candidate.continuity != continuity || timestamp - candidate.timestamp > 0.65) candidate.samples.clear();

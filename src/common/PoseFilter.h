@@ -24,7 +24,7 @@ namespace spacecal {
 	inline double AlphaFromCutoffHz(double cutoffHz, double dtSeconds)
 	{
 		cutoffHz = Clamp(cutoffHz, 0.001, 120.0);
-		dtSeconds = Clamp(dtSeconds, 0.001, 0.050);
+		dtSeconds = Clamp(dtSeconds, 1e-4, kResetGapSeconds);
 		const double tau = 1.0 / (2.0 * kPi * cutoffHz);
 		return dtSeconds / (dtSeconds + tau);
 	}
@@ -115,14 +115,17 @@ namespace spacecal {
 			return StepResult::Jump;
 		}
 
-		const double dt = Clamp(dtSeconds, 0.001, 0.050);
+		const double dt = Clamp(dtSeconds, 1e-4, kResetGapSeconds);
 		const double ad = AlphaFromCutoffHz(p.dCutoffHz, dt);
 		for (int i = 0; i < 3; ++i) {
 			const double dx = (rawPos[i] - s.prevRawPos[i]) / dt;
 			s.dxHat[i] += ad * (dx - s.dxHat[i]);
-			const double a = AlphaFromCutoffHz(p.minCutoffHz + p.beta * std::fabs(s.dxHat[i]), dt);
-			s.pos[i] += a * (rawPos[i] - s.pos[i]);
 			s.prevRawPos[i] = rawPos[i];
+		}
+		const double speed = std::sqrt(s.dxHat[0] * s.dxHat[0] + s.dxHat[1] * s.dxHat[1] + s.dxHat[2] * s.dxHat[2]);
+		const double a = AlphaFromCutoffHz(p.minCutoffHz + p.beta * speed, dt);
+		for (int i = 0; i < 3; ++i) {
+			s.pos[i] += a * (rawPos[i] - s.pos[i]);
 		}
 		return StepResult::Ok;
 	}
@@ -173,7 +176,7 @@ namespace spacecal {
 			return true;
 		}
 
-		const double dt = Clamp(dtSeconds, 0.001, 0.050);
+		const double dt = Clamp(dtSeconds, 1e-4, kResetGapSeconds);
 		if (Dot4(raw, s.prevRawRot) < 0.0) {
 			for (int i = 0; i < 4; ++i) {
 				raw[i] = -raw[i];

@@ -157,7 +157,15 @@ namespace spacecal::stick {
 		double y = dir * filter.stage2;
 		double v = dir * filter.velocity;
 		if (v < 0.0) v = 0.0;
+		if (!(ramp.pushSeconds > 0.0)) {
+			Snap(filter);
+			return;
+		}
 		const double a = 2.0 * (1.0 + 1.0 / kBrakeToAccelRatio) * HeldBack(filter, ramp) * r / (ramp.pushSeconds * ramp.pushSeconds);
+		if (!(a > 0.0) || !std::isfinite(a)) {
+			Snap(filter);
+			return;
+		}
 		const double b = kBrakeToAccelRatio * a;
 		double remaining = dt;
 

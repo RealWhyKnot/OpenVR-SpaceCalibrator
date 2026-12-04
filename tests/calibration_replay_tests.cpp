@@ -546,6 +546,55 @@ namespace {
 		CHECK(calc.observer == nullptr);
 	}
 
+	void TestFilterStateNoiseFloorAndSessionConfirmedRoundTrip()
+	{
+		Scenario s = MakeScenario(1600, 41, 0.0028);
+		std::mt19937 rotRng(42);
+		std::normal_distribution<double> rotNoise(0.0, 0.28 * jointcal::kDeg);
+		for (Sample& sample : s.samples) {
+			sample.target.rot = jointcal::Exp(jointcal::Vec3(rotNoise(rotRng), rotNoise(rotRng), rotNoise(rotRng))) * sample.target.rot;
+		}
+		CalibrationCalc live;
+		StartTrustedFilter(live, s);
+		for (const Sample& sample : s.samples)
+			live.PushSample(sample);
+		const jointcal::FilterCheckpoint before = live.Filter().Checkpoint();
+		CHECK(before.sessionConfirmed);
+		CHECK(before.estSigR > jointcal::kNoiseFloorR * 1.3);
+		CHECK(before.estSigT > jointcal::kNoiseFloorT * 1.3);
+
+		std::ostringstream log;
+		calrec::Recorder recorder(log);
+		recorder.Begin(live);
+
+		CalibrationCalc replayed;
+		const calrec::ReplayReport report = ReplayText(log.str(), replayed);
+		CHECK(report.ok);
+		if (!report.ok) std::printf("  %s\n", report.error.c_str());
+		const jointcal::FilterCheckpoint after = replayed.Filter().Checkpoint();
+		CHECK(after.sessionConfirmed == before.sessionConfirmed);
+		CHECK(after.estSigR == before.estSigR);
+		CHECK(after.estSigT == before.estSigT);
+
+		const size_t stateLine = FirstLine(log.str(), "filter-state ");
+		CHECK(stateLine > 0);
+		if (stateLine > 0) {
+			std::string legacy = LineOf(log.str(), stateLine);
+			for (int drop = 0; drop < 3; ++drop) {
+				const size_t pos = legacy.rfind(' ');
+				CHECK(pos != std::string::npos);
+				if (pos != std::string::npos) legacy.resize(pos);
+			}
+			CalibrationCalc legacyReplayed;
+			const calrec::ReplayReport legacyReport = ReplayText(ReplaceLine(log.str(), stateLine, legacy), legacyReplayed);
+			CHECK(legacyReport.ok);
+			const jointcal::FilterCheckpoint legacySnap = legacyReplayed.Filter().Checkpoint();
+			CHECK(!legacySnap.sessionConfirmed);
+			CHECK(legacySnap.estSigR == jointcal::kNoiseFloorR);
+			CHECK(legacySnap.estSigT == jointcal::kNoiseFloorT);
+		}
+	}
+
 }
 
 int main()
@@ -563,6 +612,7 @@ int main()
 	TestNumbersRoundTripBitForBit();
 	TestMalformedRecordingsAreRejected();
 	TestLoggingOffAttachesNothing();
+	TestFilterStateNoiseFloorAndSessionConfirmedRoundTrip();
 
 	if (failures) {
 		std::printf("%d calibration replay check(s) failed\n", failures);
