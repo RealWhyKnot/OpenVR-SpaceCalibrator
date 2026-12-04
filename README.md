@@ -3,30 +3,31 @@
 My fork of Space Calibrator 1.5.1 for lining up two tracking systems in SteamVR (like lighthouse trackers with a standalone headset).
 
 Added in this fork:
-- Tracker smoothing
-- Index controller finger smoothing
-- Joystick acceleration
-- Base station power control over Bluetooth LE
+- Head-Lock calibration mode (locks alignment to a headset-mounted tracker) and updated Continuous calibration
+- Tracker smoothing, with an optional toggle for controllers
+- Index finger smoothing
+- Joystick acceleration (build-up ramp and locked speed cap per stick)
+- Base station power and 2.0 channel control over Bluetooth LE
 
 ## Install
 
 Download `OpenVR-SpaceCalibrator-Setup-<version>.exe` from [Releases](https://github.com/RealWhyKnot/OpenVR-SpaceCalibrator/releases) and run it. It installs per user (no admin prompt), replaces any existing Space Calibrator driver registration including the Steam build, enables `activateMultipleDrivers`, and sets the overlay to launch with SteamVR.
 
-For a portable install, unzip the release archive somewhere permanent, close SteamVR, and run `install.ps1`.
+For a portable install, unzip `OpenVR-SpaceCalibrator-<version>.zip` somewhere permanent, close SteamVR, and run `install.ps1` (use `uninstall.ps1` to remove it later).
 
-To uninstall, use Windows **Apps & features**. That removes the app, driver registration, and all saved settings and calibrations.
+To uninstall the installer version, use Windows **Installed apps** (or **Apps & features**). That removes the app, driver registration, and all saved settings and calibrations.
 
 ## Updates
 
-The overlay checks GitHub on startup and applies updates once SteamVR closes. Check **Settings > Updates** for the current version or update errors; logs live at `%LOCALAPPDATA%\SpaceCalibrator\update.log`.
+The overlay checks GitHub on startup and applies updates once SteamVR closes. Check **Settings > Updates** for update settings, status, or errors, and the sidebar footer or **About** page for the current version. Updater logs live at `%LOCALAPPDATA%\SpaceCalibrator\update.log`.
 
 ## Reporting bugs
 
-Turn on **Enable debug logs** on the Calibration page, reproduce the issue, and attach the logs from `%USERPROFILE%\AppData\LocalLow\SpaceCalibrator\Logs` (plus `update.log` for updater issues) when you [open an issue](https://github.com/RealWhyKnot/OpenVR-SpaceCalibrator/issues/new/choose).
+Turn on **Debug logs** under **Settings > Diagnostics & Maintenance**, reproduce the issue, and attach the logs from `%USERPROFILE%\AppData\LocalLow\SpaceCalibrator\Logs` (plus `update.log` for updater issues) when you [open an issue](https://github.com/RealWhyKnot/OpenVR-SpaceCalibrator/issues/new/choose).
 
 ## Building
 
-Requires Visual Studio 2022 (C++ workload), CMake 3.24+, and Git.
+Requires Visual Studio 2022 or newer (C++ workload), CMake 3.24+, and Git.
 
 ```powershell
 git clone --recurse-submodules https://github.com/RealWhyKnot/OpenVR-SpaceCalibrator.git
@@ -34,7 +35,7 @@ cd OpenVR-SpaceCalibrator
 ./build.ps1
 ```
 
-`build.ps1` builds and runs the tests. Run `scripts/install.ps1` to register your build with SteamVR, or `.github/lint/lint.ps1` to fix formatting.
+`build.ps1` builds and runs the tests. Run `scripts/install.ps1` to register your build with SteamVR, or `.github/lint/lint.ps1` to run formatting and clang-tidy (`-FormatOnly` for formatting only).
 
 Pushing a `vYYYY.M.D.N` tag publishes a release (add `-beta` for a prerelease).
 
