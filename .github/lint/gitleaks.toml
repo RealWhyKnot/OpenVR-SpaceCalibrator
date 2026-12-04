@@ -7,5 +7,5 @@ paths = [
   '''(^|/)third_party/''',
   '''(^|/)node_modules/''',
   '''(^|/)\.yarn/''',
-  '''^lib/''',
+  '''(^lib/)''',
 ]

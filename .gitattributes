@@ -1,6 +1,16 @@
-* text=auto
+* text=auto eol=lf
 .githooks/* text eol=lf
+.github/lint/check-shell text eol=lf
+.github/lint/pre-push-lane text eol=lf
 *.sh text eol=lf
+*.bash text eol=lf
+*.sh.tpl text eol=lf
+*.bash.tpl text eol=lf
+*.awk text eol=lf
+.shellcheckrc text eol=lf
 *.ps1 text eol=crlf
+*.psm1 text eol=crlf
+*.psd1 text eol=crlf
+*.bat text eol=crlf
 *.png binary
 *.ico binary

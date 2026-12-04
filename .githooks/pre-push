@@ -1,42 +1,54 @@
 #!/usr/bin/env bash
-set -uo pipefail
+set -euo pipefail
+shopt -s inherit_errexit
 
-repo_root="$(git rev-parse --show-toplevel 2>/dev/null)" || {
-  echo "pre-push: cannot find the repository; run from a Git checkout." >&2
+root=$(git rev-parse --show-toplevel)
+cd "${root}"
+
+die() {
+  printf 'pre-push: %s\n' "$1" >&2
   exit 1
 }
-if [ ! -f "$repo_root/.github/lint/lint.ps1" ]; then
-  echo "pre-push: lint.ps1 is missing; restore .github/lint/lint.ps1." >&2
-  exit 1
-fi
 
-pwsh_bin=""
-for c in pwsh pwsh.exe; do
-  if command -v "$c" >/dev/null 2>&1; then pwsh_bin="$c"; break; fi
-done
-if [ -z "$pwsh_bin" ]; then
-  echo "pre-push: pwsh is missing; install PowerShell 7 and add pwsh to PATH." >&2
-  exit 1
-fi
+lanes_script=.github/lint/pre-push-lane
+[[ -f ${lanes_script} ]] || die "${lanes_script} is missing. Run lint/Install-Lint.ps1 from the workflows repo."
+found=$(bash "${lanes_script}")
+mapfile -t lanes <<<"${found}"
+[[ ! -f .githooks/pre-push.local ]] || lanes+=(local)
 
-for c in clang-format clang-tidy cmake ninja python; do
-  if ! command -v "$c" >/dev/null 2>&1; then
-    case "$c" in
-      clang-format|clang-tidy) package="LLVM" ;;
-      cmake) package="CMake" ;;
-      ninja) package="Ninja" ;;
-      python) package="Python" ;;
-    esac
-    echo "pre-push: $c is missing; install $package and add $c to PATH." >&2
-    exit 1
+logs=$(mktemp -d)
+trap 'rm -rf -- "${logs}"' EXIT
+cat >"${logs}/refs"
+limit=${PRE_PUSH_TIMEOUT:-900}
+if [[ ! ${limit} =~ ^[0-9]+$ || ! ${limit} =~ [1-9] ]]; then
+  die "PRE_PUSH_TIMEOUT must be a positive whole number of seconds, not '${limit}'."
+fi
+declare -A jobs=()
+for lane in "${lanes[@]}"; do
+  [[ -n ${lane} ]] || continue
+  if [[ ${lane} == local ]]; then
+    timeout "${limit}" bash .githooks/pre-push.local "$@" <"${logs}/refs" >"${logs}/${lane}" 2>&1 &
+  else
+    timeout "${limit}" bash "${lanes_script}" "${lane}" </dev/null >"${logs}/${lane}" 2>&1 &
   fi
+  jobs[${lane}]=$!
 done
 
-echo "pre-push: checking repository formatting and clang-tidy." >&2
-if ! "$pwsh_bin" -NoProfile -ExecutionPolicy Bypass -File "$repo_root/.github/lint/lint.ps1" -Check; then
-  echo "pre-push: lint failed; fix the errors and run pwsh .github/lint/lint.ps1 -Check." >&2
-  exit 1
-fi
-
-echo "pre-push: lint check passed." >&2
-exit 0
+failed=()
+for lane in "${lanes[@]}"; do
+  [[ -n ${lane} ]] || continue
+  status=0
+  wait "${jobs[${lane}]}" || status=$?
+  if ((status == 0)); then
+    printf 'pre-push: %s passed\n' "${lane}"
+    continue
+  fi
+  failed+=("${lane}")
+  if ((status == 124)); then
+    printf 'pre-push: %s timed out after %ss:\n' "${lane}" "${limit}" >&2
+  else
+    printf 'pre-push: %s failed with exit code %d:\n' "${lane}" "${status}" >&2
+  fi
+  cat -- "${logs}/${lane}" >&2
+done
+((${#failed[@]} == 0)) || die "${#failed[@]} lane(s) failed: ${failed[*]}"
