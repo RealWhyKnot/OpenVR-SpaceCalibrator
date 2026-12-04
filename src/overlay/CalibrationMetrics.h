@@ -106,14 +106,23 @@ namespace Metrics {
 				return state == protocol::HeadLockLocked || state == protocol::HeadLockLocking;
 			};
 			const bool changed = status.state != last_.state || status.reason != last_.reason;
-			if (changed && ordinary(status.state) && ordinary(last_.state)) ++transitions_;
+			const bool ordinaryTransition = changed && ordinary(status.state) && ordinary(last_.state);
+			if (ordinaryTransition) {
+				++transitions_;
+				ordinaryPending_ = true;
+			}
+			const bool flushOrdinary = ordinaryPending_ && time - lastOrdinaryFlush_ >= 1.0;
 			const bool holdChanged = changed && (status.state == protocol::HeadLockHolding || last_.state == protocol::HeadLockHolding);
 			holdPending_ |= holdChanged || status.holds != last_.holds || status.flyawayRejects != last_.flyawayRejects;
 			const bool flushHold = holdPending_ && time - lastHoldFlush_ >= 1.0;
 			const bool lifecycle = changed && !holdChanged && (!ordinary(status.state) || !ordinary(last_.state));
-			const bool immediate = lifecycle || status.rebaseGeneration != last_.rebaseGeneration || flushHold;
+			const bool immediate = lifecycle || flushOrdinary || status.rebaseGeneration != last_.rebaseGeneration || flushHold;
 			const bool summary = ordinary(status.state) && time - lastSummary_ >= 30.0;
 			last_ = status;
+			if (ordinaryPending_ && immediate) {
+				lastOrdinaryFlush_ = time;
+				ordinaryPending_ = false;
+			}
 			if (holdPending_ && immediate) {
 				lastHoldFlush_ = time;
 				holdPending_ = false;
@@ -130,8 +139,10 @@ namespace Metrics {
 		protocol::HeadLockStatus last_{};
 		double lastSummary_ = -1.0e9;
 		double lastHoldFlush_ = -1.0e9;
+		double lastOrdinaryFlush_ = -1.0e9;
 		uint32_t transitions_ = 0;
 		bool holdPending_ = false;
+		bool ordinaryPending_ = false;
 	};
 
 	void NoteHeadLockStatus(const protocol::HeadLockStatus& status, double time);

@@ -21,6 +21,7 @@ namespace spacecal::headlock {
 	inline constexpr double kPairSkewSeconds = 0.025;
 	inline constexpr double kLongGapSeconds = 5.0;
 	inline constexpr double kMaxStepSeconds = 0.05;
+	inline constexpr double kVelocityFilterTauSeconds = 0.016;
 	inline constexpr double kOriginHintSeconds = 0.25;
 	inline constexpr double kOriginPendingSeconds = 2.5;
 	inline constexpr double kOriginBridgeSeconds = 3.0;
@@ -680,9 +681,9 @@ namespace spacecal::headlock {
 			AdvanceTime(now);
 		}
 
-		void BeginSafetyExit(const Pose& correction, double now)
+		void BeginSafetyExit(const Pose& correction, double now, bool resetBasis = false)
 		{
-			if (guard_.Rebases() != 0) guard_.ConfirmBasis({});
+			if (resetBasis && guard_.Rebases() != 0) guard_.ConfirmBasis({});
 			ClearBridge();
 			pendingDeadline_ = INFINITY;
 			releaseCarry_ = false;
@@ -732,6 +733,9 @@ namespace spacecal::headlock {
 		const Counters& Stats() const { return counters_; }
 		double InnovationMm() const { return innT_ * 1000.0; }
 		double InnovationDeg() const { return innR_ / kDeg; }
+		double LastPairSkewMs() const { return lastPairSkewMs_; }
+		bool HaveOutput() const { return haveOutput_; }
+		Pose LastOutput() const { return lastOutput_; }
 
 		Pose Delta() const { return Product({rot_, trans_}, guard_.Basis()); }
 
@@ -872,6 +876,7 @@ namespace spacecal::headlock {
 					rawPair.hmd = lastRaw_;
 				}
 				else {
+					if (newTracker) lastPairSkewMs_ = (in.ta - in.tb) * 1000.0;
 					r.hold = returnVerification_.Active() ? Hold::VerifyingReturn : (newTracker ? Hold::PairSkew : Hold::TrackerNotNew);
 					if (bridging_) return StepBridge(in, r, false, carry(), motionDesired);
 					if (wasPending || headJump) {
@@ -889,6 +894,7 @@ namespace spacecal::headlock {
 				rawPair.hmd = matched->pose;
 				rawPair.ta = matched->time;
 			}
+			lastPairSkewMs_ = (rawPair.ta - in.tb) * 1000.0;
 			const Pose pairedHead = rawPair.ta == in.ta ? in.hmd : Product(guard_.Basis(), rawPair.hmd);
 			const double gap = clockTime_ - lastTrustedPair_;
 			if (haveOutput_) {
@@ -1052,11 +1058,20 @@ namespace spacecal::headlock {
 			}
 			settleAcc_ += dtu;
 
-			const Vec3 wb = detail::Scale(detail::Log(detail::Mul(qb, detail::Conj(previousTracker.q))), 1.0 / dtb);
-			const Vec3 vb = detail::Scale(detail::Sub(pb, previousTracker.p), 1.0 / dtb);
-			const double wmag = detail::Norm(wb);
-			const double alpha = haveW_ ? detail::Norm(detail::Sub(wb, wPrev_)) / dtb : 0.0;
-			wPrev_ = wb;
+			const Vec3 wbRaw = detail::Scale(detail::Log(detail::Mul(qb, detail::Conj(previousTracker.q))), 1.0 / dtb);
+			const Vec3 vbRaw = detail::Scale(detail::Sub(pb, previousTracker.p), 1.0 / dtb);
+			if (!haveW_) {
+				wSmooth_ = wbRaw;
+				vSmooth_ = vbRaw;
+			}
+			else {
+				const double velAlpha = 1.0 - std::exp(-dtb / kVelocityFilterTauSeconds);
+				wSmooth_ = detail::Add(wSmooth_, detail::Scale(detail::Sub(wbRaw, wSmooth_), velAlpha));
+				vSmooth_ = detail::Add(vSmooth_, detail::Scale(detail::Sub(vbRaw, vSmooth_), velAlpha));
+			}
+			const double wmag = detail::Norm(wSmooth_);
+			const double alpha = haveW_ ? detail::Norm(detail::Sub(wSmooth_, wPrev_)) / dtb : 0.0;
+			wPrev_ = wSmooth_;
 			haveW_ = true;
 
 			if (count_ < 3 || settleAcc_ < prm_.settleSeconds) {
@@ -1066,10 +1081,10 @@ namespace spacecal::headlock {
 			}
 
 			const double age = rawPair.ta - in.tb;
-			const double clampedAge = age < -kPairSkewSeconds ? -kPairSkewSeconds : (age > 0.05 ? 0.05 : age);
+			const double clampedAge = age < 0.0 ? 0.0 : (age > 0.05 ? 0.05 : age);
 			const double shift = clampedAge - prm_.tauLead;
-			const Quat qbAl = detail::Mul(detail::Exp(detail::Scale(wb, shift)), qb);
-			const Vec3 pbAl = detail::Add(pb, detail::Scale(vb, shift));
+			const Quat qbAl = detail::Mul(detail::Exp(detail::Scale(wSmooth_, shift)), qb);
+			const Vec3 pbAl = detail::Add(pb, detail::Scale(vSmooth_, shift));
 			const Quat ri = detail::Mul(qbAl, detail::Conj(pairedHead.q));
 			const Vec3 innR = detail::Log(detail::Mul(ri, detail::Conj(rot_)));
 			const Vec3 innT = detail::Sub(pbAl, Product({rot_, trans_}, pairedHead).p);
@@ -1387,6 +1402,8 @@ namespace spacecal::headlock {
 			bigSeconds_ = 0.0;
 			haveW_ = false;
 			wPrev_ = Vec3{};
+			wSmooth_ = Vec3{};
+			vSmooth_ = Vec3{};
 			innT_ = 0.0;
 			innR_ = 0.0;
 		}
@@ -1503,11 +1520,14 @@ namespace spacecal::headlock {
 		double bigSeconds_ = 0.0;
 		double innT_ = 0.0;
 		double innR_ = 0.0;
+		double lastPairSkewMs_ = NAN;
 		Quat ringQ_[kRing];
 		double ringT_[kRing] = {};
 		int ringCount_ = 0;
 		int ringHead_ = 0;
 		Vec3 wPrev_;
+		Vec3 wSmooth_;
+		Vec3 vSmooth_;
 		Pose b_;
 		Counters counters_;
 	};

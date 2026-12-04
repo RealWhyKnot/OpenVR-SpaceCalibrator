@@ -548,33 +548,49 @@ namespace {
 		protocol::HeadLockStatus status{};
 		status.state = protocol::HeadLockLocking;
 		CHECK(log.Observe(status, 0.0).immediate);
+		int immediateOrdinary = 0;
+		uint32_t flushedTransitions = 0;
 		for (int i = 1; i < 120; ++i) {
 			status.state = i % 2 ? protocol::HeadLockLocked : protocol::HeadLockLocking;
 			const auto decision = log.Observe(status, i * 0.25);
-			CHECK(!decision.immediate && !decision.summary);
+			CHECK(!decision.summary);
+			if (i == 1 || i % 4 == 1) {
+				CHECK(decision.immediate);
+				++immediateOrdinary;
+				flushedTransitions += decision.transitions;
+			}
+			else {
+				CHECK(!decision.immediate);
+			}
 		}
+		CHECK(immediateOrdinary == 30);
+		CHECK(flushedTransitions == 117);
 		status.state = protocol::HeadLockLocking;
-		const auto summary = log.Observe(status, 30.0);
-		CHECK(summary.summary && summary.transitions == 120);
+		const auto quiet = log.Observe(status, 30.0);
+		CHECK(!quiet.immediate && !quiet.summary);
+		const auto trailing = log.Observe(status, 30.25);
+		CHECK(trailing.immediate && trailing.transitions == 3);
+		const auto summary = log.Observe(status, 60.25);
+		CHECK(summary.summary && summary.transitions == 0);
 		status.state = protocol::HeadLockHolding;
 		status.reason = protocol::HeadLockReasonTrackerQuarantine;
 		status.innovationMm = 34.0f;
 		status.rebaseMm = 1550.0f;
-		CHECK(log.Observe(status, 30.25).immediate);
+		CHECK(log.Observe(status, 60.5).immediate);
 		spacecal::HeadLockController controller;
-		controller.NoteDriverStatus(status, 30.25);
-		CHECK(controller.Report(30.25).holdReason == status.reason);
+		controller.NoteDriverStatus(status, 60.5);
+		CHECK(controller.Report(60.5).holdReason == status.reason);
 		++status.rebaseGeneration;
 		++status.holds;
-		CHECK(log.Observe(status, 30.5).immediate);
+		CHECK(log.Observe(status, 60.75).immediate);
 		int poll = 0;
 		for (const auto state : {protocol::HeadLockLocked, protocol::HeadLockHolding, protocol::HeadLockOff}) {
 			status.state = state;
 			++status.holds;
-			CHECK(!log.Observe(status, 30.5 + ++poll * 0.25).immediate);
+			CHECK(!log.Observe(status, 60.75 + ++poll * 0.25).immediate);
 		}
-		CHECK(log.Observe(status, 31.5).immediate);
-		CHECK(!log.Observe(status, 31.75).immediate);
+		CHECK(log.Observe(status, 61.75).immediate);
+		CHECK(!log.Observe(status, 62.0).immediate);
 	}
 
 	void TestRolloverResumesPartialBatch(int split)

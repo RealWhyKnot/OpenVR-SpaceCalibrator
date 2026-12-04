@@ -1241,6 +1241,282 @@ namespace {
 		CHECK(restored.Checkpoint().sessionConfirmed);
 	}
 
+	void TestJumpThresholdScaleNoiseFloorAndReset()
+	{
+		const Truth truth = DefaultTruth();
+		{
+			Source src(921);
+			src.noiseRotDeg = 0.25;
+			src.noiseTrans = 2.8e-3;
+			jointcal::JointFilter f = Seeded(truth, true);
+			Feed(f, src, truth, 1000);
+			CHECK(f.NoiseFloorDeg() <= 0.35);
+			CHECK(f.NoiseFloorMm() <= 3.5);
+			CHECK(std::fabs(f.CurrentJumpThresholdScale() - 1.0) < 1e-12);
+		}
+		{
+			Source src(922);
+			jointcal::JointFilter f = Seeded(truth, true);
+			Feed(f, src, truth, 20);
+			const jointcal::FilterCheckpoint base = f.Checkpoint();
+			double prevScale = 1.0;
+			for (const double mm : {1.51, 2.5, 3.5, 4.2, 5.0, 6.0, 9.0, 12.0, 15.0}) {
+				jointcal::FilterCheckpoint snap = base;
+				snap.estSigR = jointcal::kNoiseFloorR;
+				snap.estSigT = mm * 1e-3;
+				CHECK(f.Restore(snap));
+				const double scale = f.CurrentJumpThresholdScale();
+				CHECK(scale >= 1.0 && scale <= 2.0);
+				CHECK(scale + 1e-12 >= prevScale);
+				if (mm <= 3.5) CHECK(std::fabs(scale - 1.0) < 1e-12);
+				prevScale = scale;
+			}
+			jointcal::FilterCheckpoint atAdapt = base;
+			atAdapt.estSigR = jointcal::kNoiseFloorR;
+			atAdapt.estSigT = 0.006;
+			CHECK(f.Restore(atAdapt));
+			const double scaleAtAdaptT = f.CurrentJumpThresholdScale();
+			atAdapt.estSigT = 0.015;
+			CHECK(f.Restore(atAdapt));
+			CHECK(std::fabs(f.CurrentJumpThresholdScale() - scaleAtAdaptT) < 1e-12);
+
+			prevScale = 1.0;
+			for (const double deg : {0.152, 0.25, 0.35, 0.42, 0.55, 0.90, 1.50}) {
+				jointcal::FilterCheckpoint snap = base;
+				snap.estSigR = deg * jointcal::kDeg;
+				snap.estSigT = jointcal::kNoiseFloorT;
+				CHECK(f.Restore(snap));
+				const double scale = f.CurrentJumpThresholdScale();
+				CHECK(scale >= 1.0 && scale <= 2.0);
+				CHECK(scale + 1e-12 >= prevScale);
+				if (deg <= 0.35) CHECK(std::fabs(scale - 1.0) < 1e-12);
+				prevScale = scale;
+			}
+			atAdapt.estSigR = 0.55 * jointcal::kDeg;
+			atAdapt.estSigT = jointcal::kNoiseFloorT;
+			CHECK(f.Restore(atAdapt));
+			const double scaleAtAdaptR = f.CurrentJumpThresholdScale();
+			atAdapt.estSigR = 1.50 * jointcal::kDeg;
+			CHECK(f.Restore(atAdapt));
+			CHECK(std::fabs(f.CurrentJumpThresholdScale() - scaleAtAdaptR) < 1e-12);
+		}
+		{
+			Source src(923);
+			src.noiseRotDeg = 0.25;
+			src.noiseTrans = 2.8e-3;
+			jointcal::JointFilter f = Seeded(truth, true);
+			Feed(f, src, truth, 800);
+			CHECK(f.NoiseFloorMm() > 2.0);
+			f.cfg.guardedPairs = true;
+			const double sigTBefore = f.NoiseFloorMm();
+			const double sigRBefore = f.NoiseFloorDeg();
+			Truth jumped = truth;
+			jumped.Rc = Eigen::AngleAxisd(4.0 * jointcal::kDeg, Eigen::Vector3d::UnitY()).toRotationMatrix() * truth.Rc;
+			jumped.tc.x() += 0.08;
+			for (int i = 0; i < 10; ++i)
+				f.Push(src.Next(i < 5 ? truth : jumped));
+			CHECK(f.LastEvent().kind == jointcal::FilterEvent::None);
+			CHECK(f.NoiseFloorMm() <= sigTBefore + 0.15);
+			CHECK(f.NoiseFloorDeg() <= sigRBefore + 0.05);
+
+			bool sawJump = false;
+			for (int i = 0; i < 220 && !sawJump; ++i) {
+				if (!f.Push(src.Next(jumped))) continue;
+				if (f.LastEvent().kind == jointcal::FilterEvent::Jump) {
+					sawJump = true;
+					CHECK(std::fabs(f.NoiseFloorDeg() - jointcal::kNoiseFloorR / jointcal::kDeg) < 1e-9);
+					CHECK(std::fabs(f.NoiseFloorMm() - jointcal::kNoiseFloorT * 1000.0) < 1e-9);
+					CHECK(std::fabs(f.CurrentJumpThresholdScale() - 1.0) < 1e-12);
+				}
+			}
+			CHECK(sawJump);
+		}
+	}
+
+	void TestRebaseAnchorBlocksGradualRatchetingDrift()
+	{
+		const Truth truth = DefaultTruth();
+		Source src(924);
+		CalibrationCalc calc;
+		calc.engine = ContinuousEngine::Filter;
+		calc.enableStaticRecalibration = false;
+		calc.lockRelativePosition = false;
+		calc.Clear();
+		calc.setRelativeTransformation(MountAffine(truth), true);
+
+		for (int i = 0; i < 300; ++i) {
+			calc.PushSample(ToSample(src.Next(truth)));
+			if (calc.SampleCount() > 100) calc.ShiftSample();
+			if ((i + 1) % 10 == 0) {
+				bool lerp = false;
+				calc.ComputeIncremental(lerp, 1.5, 0.005, false);
+			}
+		}
+		CHECK(calc.isValid());
+		const Eigen::AffineCompact3d anchor = calc.Transformation();
+		calc.SetReferenceBasis({}, true, true);
+		CHECK(calc.RecoveringRebase());
+
+		double worstEyeShiftMm = 0.0;
+		int heldCount = 0;
+		for (int batch = 0; batch < 12; ++batch) {
+			Truth drifted = truth;
+			drifted.tc.x() += 0.008 * static_cast<double>(batch + 1);
+			for (int k = 0; k < 10; ++k) {
+				calc.PushSample(ToSample(src.Next(drifted)));
+				if (calc.SampleCount() > 100) calc.ShiftSample();
+			}
+			bool lerp = false;
+			if (!calc.ComputeIncremental(lerp, 1.5, 0.005, false)) ++heldCount;
+			const Sample& last = calc.LastSample();
+			const Eigen::Vector3d eye = last.target.trans - last.target.rot * (truth.Rx.transpose() * truth.x);
+			const double eyeShiftMm = (calc.Transformation() * eye - anchor * eye).norm() * 1000.0;
+			worstEyeShiftMm = std::max(worstEyeShiftMm, eyeShiftMm);
+		}
+		CHECK(worstEyeShiftMm <= 21.0);
+		CHECK(heldCount >= 5);
+		CHECK(calc.RecoveringRebase());
+	}
+
+	void TestValidateCalibrationHonorsValidsMask()
+	{
+		const Truth truth = DefaultTruth();
+		Source src(925);
+		src.noiseRotDeg = 0.05;
+		src.noiseTrans = 0.5e-3;
+		CalibrationCalc calc;
+		calc.solveTilt = false;
+		calc.Clear();
+		for (int i = 0; i < 100; ++i) {
+			Sample s = ToSample(src.Next(truth));
+			if (i < 25) {
+				const Eigen::Vector3d axis =
+				    i % 3 == 0 ? Eigen::Vector3d::UnitX() : (i % 3 == 1 ? Eigen::Vector3d::UnitY() : Eigen::Vector3d::UnitZ());
+				s.target.rot = s.target.rot * Eigen::AngleAxisd(45.0 * jointcal::kDeg, axis).toRotationMatrix();
+				s.target.trans.x() += 1.0;
+			}
+			calc.PushSample(s);
+		}
+		CHECK(calc.ComputeOneshot(true));
+		CHECK(calc.isValid());
+		CHECK(RotErrorDeg(calc.Transformation().linear(), truth.Rc) < 1.0);
+		CHECK((calc.Transformation().translation() - truth.tc).norm() * 1000.0 < 10.0);
+	}
+
+	void TestApplyFilterUpdatesMetricsTimestampAndCurrentCal()
+	{
+		const Truth truth = DefaultTruth();
+		Source src(926);
+		(void)Metrics::timestamp();
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		Metrics::CurrentTime = 0.0;
+
+		CalibrationCalc calc;
+		calc.engine = ContinuousEngine::Filter;
+		calc.Clear();
+		calc.setRelativeTransformation(MountAffine(truth), true);
+		for (int i = 0; i < 40; ++i)
+			calc.PushSample(ToSample(src.Next(truth)));
+
+		CHECK(calc.ApplyAutomaticFilter());
+		CHECK(Metrics::CurrentTime > 0.0);
+		CHECK(Metrics::calibrationApplied.last() == Metrics::AppliedSolve::Filter);
+		CHECK(Metrics::calibrationApplied.lastTs() == Metrics::CurrentTime);
+		CHECK(Metrics::error_currentCal.lastTs() == Metrics::CurrentTime);
+		CHECK(Metrics::error_currentCal.last() < 10.0);
+		CHECK(Metrics::posOffset_currentCal.lastTs() == Metrics::CurrentTime);
+		CHECK((Metrics::posOffset_currentCal.last() - truth.x * 1000.0).norm() < 15.0);
+		CHECK(Metrics::axisIndependence.lastTs() == Metrics::CurrentTime);
+	}
+
+	void TestRebaseRecoveryExitsOnSettledModerateShiftAndMountReplace()
+	{
+		const Truth truth = DefaultTruth();
+		{
+			Source src(927);
+			CalibrationCalc calc;
+			calc.engine = ContinuousEngine::Filter;
+			calc.guardPairMotion = true;
+			calc.asyncMountCheck = false;
+			calc.enableStaticRecalibration = false;
+			calc.lockRelativePosition = false;
+			calc.Clear();
+			calc.setRelativeTransformation(MountAffine(truth), true);
+
+			for (int i = 0; i < 300; ++i) {
+				calc.PushSample(ToSample(src.Next(truth)));
+				if (calc.SampleCount() > 100) calc.ShiftSample();
+				if ((i + 1) % 10 == 0) calc.ApplyAutomaticFilter();
+			}
+			CHECK(calc.isValid());
+			calc.SetReferenceBasis({}, true, true);
+			CHECK(calc.RecoveringRebase());
+
+			Truth shifted = truth;
+			shifted.tc.x() += 0.028;
+			shifted.Rc = Eigen::AngleAxisd(1.1 * jointcal::kDeg, Eigen::Vector3d::UnitY()).toRotationMatrix() * truth.Rc;
+			for (int i = 0; i < 1600; ++i) {
+				calc.PushSample(ToSample(src.Next(shifted)));
+				if (calc.SampleCount() > 100) calc.ShiftSample();
+				if ((i + 1) % 10 == 0) calc.ApplyAutomaticFilter();
+			}
+			CHECK(!calc.RecoveringRebase());
+			CHECK((calc.Transformation().translation() - shifted.tc).norm() * 1000.0 < 10.0);
+			CHECK(RotErrorDeg(calc.Transformation().linear(), shifted.Rc) < 0.5);
+		}
+		{
+			Source src(928);
+			CalibrationCalc calc;
+			calc.engine = ContinuousEngine::Filter;
+			calc.asyncMountCheck = false;
+			calc.enableStaticRecalibration = false;
+			calc.lockRelativePosition = false;
+			calc.Clear();
+			calc.setRelativeTransformation(MountAffine(truth), true);
+
+			for (int i = 0; i < 300; ++i) {
+				calc.PushSample(ToSample(src.Next(truth)));
+				if (calc.SampleCount() > 100) calc.ShiftSample();
+				if ((i + 1) % 10 == 0) calc.ApplyAutomaticFilter();
+			}
+			CHECK(calc.isValid());
+			calc.SetReferenceBasis({}, true, true);
+			CHECK(calc.RecoveringRebase());
+
+			Truth movedMount = truth;
+			movedMount.x += jointcal::Vec3(0.04, -0.02, 0.03);
+			movedMount.Rx = Eigen::AngleAxisd(12.0 * jointcal::kDeg, Eigen::Vector3d::UnitZ()).toRotationMatrix() * truth.Rx;
+			for (int i = 0; i < 2000; ++i) {
+				calc.PushSample(ToSample(src.Next(movedMount)));
+				if (calc.SampleCount() > 100) calc.ShiftSample();
+				if ((i + 1) % 10 == 0) calc.ApplyAutomaticFilter();
+				if (!calc.RecoveringRebase()) break;
+			}
+			CHECK(!calc.RecoveringRebase());
+			CHECK((calc.Filter().Get().x - movedMount.x).norm() * 1000.0 < 10.0);
+		}
+	}
+
+	void TestUntrustedMountNotWipedByJumpDetector()
+	{
+		const Truth truth = DefaultTruth();
+		const jointcal::Mat3 flip = Eigen::AngleAxisd(EIGEN_PI, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+		Source src(929);
+		jointcal::JointFilter f;
+		f.Reset();
+		f.cfg.asyncCheck = false;
+		f.SetMountPrior(flip * truth.Rx, truth.x, false);
+		CHECK(!f.Trusted());
+		int untrustedJumps = 0;
+		for (int i = 0; i < 1600 && !f.Trusted(); ++i) {
+			if (!f.Push(src.Next(truth))) continue;
+			if (!f.Trusted() && f.LastEvent().kind == jointcal::FilterEvent::Jump) ++untrustedJumps;
+		}
+		CHECK(untrustedJumps == 0);
+		CHECK(f.Trusted());
+		CHECK((f.Get().x - truth.x).norm() * 1000.0 < 8.0);
+	}
+
 }
 
 int main()
@@ -1280,6 +1556,12 @@ int main()
 	TestOnlineNoiseFloorAdaptsToNoisierTrackers();
 	TestMountDecisionUnderElevatedNoiseAndJumpAboveAdaptStart();
 	TestCheckpointPreservesNoiseFloorAndSessionConfirmed();
+	TestJumpThresholdScaleNoiseFloorAndReset();
+	TestRebaseAnchorBlocksGradualRatchetingDrift();
+	TestValidateCalibrationHonorsValidsMask();
+	TestApplyFilterUpdatesMetricsTimestampAndCurrentCal();
+	TestRebaseRecoveryExitsOnSettledModerateShiftAndMountReplace();
+	TestUntrustedMountNotWipedByJumpDetector();
 
 	if (failures == 0) {
 		std::printf("joint_filter_tests: all tests passed\n");

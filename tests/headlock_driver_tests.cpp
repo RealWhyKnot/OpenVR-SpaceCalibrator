@@ -1692,35 +1692,180 @@ namespace {
 		submit(3, true);
 	}
 
-	void TestDoubleRecenterOutputLimit()
+	void TestLargeOriginJumpAbsorbsWithoutOutputLimit()
 	{
 		Harness h;
 		Rig rig(h);
-		rig.moving = false;
-		rig.questError = {};
+		rig.moving = true;
+		rig.questError = Iso{};
 		StartLocked(h, rig, MakeConfig(rig.mount), 2.0);
-		rig.questError.translation.x() = 0.20;
-		rig.Run(0.7);
-		CHECK(h.Status().rebaseGeneration == 1);
-		CHECK(PosErrMm(WorldPose(rig.hmdIn), WorldPose(rig.hmdOut)) > 190.0);
-		rig.trackerAlive = false;
-		rig.questError.translation.x() = 0.40;
-		rig.Tick();
-		CHECK(h.Status().reason == protocol::HeadLockReasonOutputLimit);
-		CHECK(h.Status().state == protocol::HeadLockExiting);
-		double previous = PosErrMm(WorldPose(rig.hmdIn), WorldPose(rig.hmdOut));
-		CHECK(std::abs(previous - hl::kMaxOutputMetres * 1000.0) < 1e-6);
-		for (int i = 0; i < 500; ++i) {
+		CHECK(h.Status().state == protocol::HeadLockLocked);
+
+		rig.questError = Iso(Axis(45.0 * kDeg, Eigen::Vector3d::UnitY()), Eigen::Vector3d(0.55, -0.08, 0.15));
+		bool sawRecovery = false;
+		for (int i = 0; i < 90; ++i) {
 			rig.Tick();
-			const double correction = PosErrMm(WorldPose(rig.hmdIn), WorldPose(rig.hmdOut));
-			CHECK(correction <= hl::kMaxOutputMetres * 1000.0 + 1e-6);
-			CHECK(previous - correction <= 0.68);
-			previous = correction;
+			const auto s = h.Status();
+			CHECK(s.reason != protocol::HeadLockReasonOutputLimit);
+			CHECK(s.state != protocol::HeadLockExiting && s.state != protocol::HeadLockOff);
+			if (s.reason == protocol::HeadLockReasonOriginPending || s.reason == protocol::HeadLockReasonOriginRecovery) sawRecovery = true;
+			CHECK(rig.ErrorPosMm() < 3.0);
+			CHECK(rig.ErrorRotDeg() < 0.3);
 		}
-		std::printf("double recenter relief: %.3f mm left, state %u, reported drift %.3f mm\n", previous, unsigned(h.Status().state),
-		            h.Status().deltaMm);
+		const auto first = h.Status();
+		CHECK(sawRecovery);
+		CHECK(first.rebaseGeneration == 1);
+		CHECK(first.absorbedJumps == 1);
+		CHECK(first.rebaseMm > 350.0);
+		CHECK(first.rebaseDeg > 44.0);
+		CHECK(first.state == protocol::HeadLockLocked);
+		CHECK(first.deltaMm < 3.0f && first.deltaDeg < 0.3f);
+
+		rig.questError = Iso(Axis(70.0 * kDeg, Eigen::Vector3d::UnitY()), Eigen::Vector3d(0.90, -0.08, 0.15));
+		for (int i = 0; i < 90; ++i) {
+			rig.Tick();
+			const auto s = h.Status();
+			CHECK(s.reason != protocol::HeadLockReasonOutputLimit);
+			CHECK(s.state != protocol::HeadLockExiting && s.state != protocol::HeadLockOff);
+			CHECK(rig.ErrorPosMm() < 3.0);
+			CHECK(rig.ErrorRotDeg() < 0.3);
+		}
+		const auto second = h.Status();
+		CHECK(second.rebaseGeneration == 2);
+		CHECK(second.absorbedJumps == 2);
+		CHECK(second.state == protocol::HeadLockLocked);
+
+		CHECK(h.Send(protocol::DefaultHeadLockConfig()));
+		for (int i = 0; i < 90; ++i) {
+			rig.Tick();
+			const auto s = h.Status();
+			CHECK(s.reason != protocol::HeadLockReasonOutputLimit);
+			CHECK(rig.ErrorPosMm() < 3.0);
+			CHECK(rig.ErrorRotDeg() < 0.3);
+		}
 		CHECK(h.Status().state == protocol::HeadLockOff);
-		CHECK(previous < 1e-6);
+		CHECK(h.Status().rebaseGeneration == 2);
+		std::printf("large origin jump: rebases=%u rebase=%.1fmm/%.1fdeg err=%.2fmm/%.3fdeg\n", second.rebaseGeneration,
+		            (double)second.rebaseMm, (double)second.rebaseDeg, rig.ErrorPosMm(), rig.ErrorRotDeg());
+	}
+
+	void TestRunawayDriftOutputLimit()
+	{
+		{
+			Harness h;
+			Rig rig(h);
+			rig.moving = false;
+			rig.questError = {};
+			auto config = MakeConfig(rig.mount);
+			config.absorbJumps = 0;
+			config.slewPosMmPerSec = 60.0f;
+			config.tauPosSec = 0.5f;
+			StartLocked(h, rig, config, 2.0);
+			rig.questError.translation.x() = 0.35;
+			bool tripped = false;
+			for (int i = 0; i < 600; ++i) {
+				rig.Tick();
+				if (h.Status().reason == protocol::HeadLockReasonOutputLimit) {
+					tripped = true;
+					break;
+				}
+			}
+			CHECK(tripped);
+			CHECK(h.Status().state == protocol::HeadLockExiting);
+			double previous = PosErrMm(WorldPose(rig.hmdIn), WorldPose(rig.hmdOut));
+			CHECK(std::abs(previous - hl::kMaxOutputMetres * 1000.0) < 1e-6);
+			for (int i = 0; i < 500; ++i) {
+				rig.Tick();
+				const double correction = PosErrMm(WorldPose(rig.hmdIn), WorldPose(rig.hmdOut));
+				CHECK(correction <= hl::kMaxOutputMetres * 1000.0 + 1e-6);
+				CHECK(previous - correction <= 0.68);
+				previous = correction;
+			}
+			CHECK(h.Status().state == protocol::HeadLockOff);
+			CHECK(h.Status().reason == protocol::HeadLockReasonOutputLimit);
+			CHECK(previous < 1e-6);
+		}
+		{
+			Harness h;
+			Rig rig(h);
+			rig.moving = false;
+			rig.questError = {};
+			auto config = MakeConfig(rig.mount);
+			config.absorbJumps = 0;
+			config.slewRotDegPerSec = 10.0f;
+			config.tauRotSec = 0.5f;
+			StartLocked(h, rig, config, 2.0);
+			rig.questError = Iso(Axis(40.0 * kDeg, Eigen::Vector3d::UnitY()), Eigen::Vector3d::Zero());
+			bool tripped = false;
+			for (int i = 0; i < 600; ++i) {
+				rig.Tick();
+				if (h.Status().reason == protocol::HeadLockReasonOutputLimit) {
+					tripped = true;
+					break;
+				}
+			}
+			CHECK(tripped);
+			CHECK(h.Status().state == protocol::HeadLockExiting);
+			double previous = RotErrDeg(WorldPose(rig.hmdIn), WorldPose(rig.hmdOut));
+			CHECK(std::abs(previous - hl::kMaxOutputRadians / kDeg) < 1e-5);
+			for (int i = 0; i < 500; ++i) {
+				rig.Tick();
+				const double correction = RotErrDeg(WorldPose(rig.hmdIn), WorldPose(rig.hmdOut));
+				CHECK(correction <= hl::kMaxOutputRadians / kDeg + 1e-5);
+				CHECK(previous - correction <= 0.12);
+				previous = correction;
+			}
+			CHECK(h.Status().state == protocol::HeadLockOff);
+			CHECK(h.Status().reason == protocol::HeadLockReasonOutputLimit);
+			CHECK(previous < 1e-5);
+		}
+		{
+			Harness h;
+			Rig rig(h);
+			rig.moving = false;
+			rig.questError = {};
+			StartLocked(h, rig, MakeConfig(rig.mount), 2.0);
+			rig.questError.translation.x() = 0.50;
+			rig.Run(0.8);
+			const auto rebased = h.Status();
+			CHECK(rebased.rebaseGeneration == 1);
+			const auto& b = rebased.rebaseRotation;
+			const auto& t = rebased.rebaseTranslation;
+			const Iso basis({b.w, b.x, b.y, b.z}, {t.v[0], t.v[1], t.v[2]});
+
+			auto driftCfg = MakeConfig(rig.mount);
+			driftCfg.absorbJumps = 0;
+			driftCfg.slewPosMmPerSec = 60.0f;
+			driftCfg.tauPosSec = 0.5f;
+			CHECK(h.Send(driftCfg));
+			rig.questError.translation.x() = 0.85;
+			bool tripped = false;
+			for (int i = 0; i < 600; ++i) {
+				rig.Tick();
+				if (h.Status().reason == protocol::HeadLockReasonOutputLimit) {
+					tripped = true;
+					break;
+				}
+			}
+			CHECK(tripped);
+			CHECK(h.Status().state == protocol::HeadLockExiting);
+			CHECK(h.Status().rebaseGeneration == 1);
+			double previous = PosErrMm(basis * WorldPose(rig.hmdIn), WorldPose(rig.hmdOut));
+			CHECK(std::abs(previous - hl::kMaxOutputMetres * 1000.0) < 1e-6);
+			for (int i = 0; i < 500; ++i) {
+				rig.Tick();
+				const double correction = PosErrMm(basis * WorldPose(rig.hmdIn), WorldPose(rig.hmdOut));
+				CHECK(correction <= hl::kMaxOutputMetres * 1000.0 + 1e-6);
+				CHECK(previous - correction <= 0.68);
+				previous = correction;
+			}
+			CHECK(h.Status().state == protocol::HeadLockOff);
+			CHECK(h.Status().reason == protocol::HeadLockReasonOutputLimit);
+			CHECK(h.Status().rebaseGeneration == 1);
+			CHECK(previous < 1e-6);
+			rig.Tick();
+			CHECK(PosErrMm(basis * WorldPose(rig.hmdIn), WorldPose(rig.hmdOut)) < 1e-6);
+		}
 	}
 
 	void TestSlowExitPastDeadline()
@@ -2097,7 +2242,8 @@ int main()
 	TestReenableDuringExitIsContinuous();
 	TestOldValidHmdKeepsCorrection();
 	TestTrackerContinuityEpoch();
-	TestDoubleRecenterOutputLimit();
+	TestLargeOriginJumpAbsorbsWithoutOutputLimit();
+	TestRunawayDriftOutputLimit();
 	TestSlowExitPastDeadline();
 	TestBadRequestsRejected();
 	TestIdempotentResend();

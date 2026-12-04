@@ -1473,26 +1473,108 @@ namespace {
 		const auto* older = history.Nearest(1.0 + 0.010);
 		CHECK(older != nullptr && older->pose == 10);
 
-		Filter f;
-		Params prm;
-		prm.tauLead = 0.0;
-		prm.settleSeconds = 0.05;
-		f.Configure(prm);
-		f.Reset();
 		const double omega = 100.0 * kDeg;
-		const double skew = -0.015;
+
+		Filter pos;
+		Params posPrm;
+		posPrm.tauLead = 0.0;
+		posPrm.settleSeconds = 0.05;
+		pos.Configure(posPrm);
+		pos.Reset();
+		CHECK(std::isnan(pos.LastPairSkewMs()));
 		for (int i = 0; i < 40; ++i) {
-			const double ta = 10.0 + i * 0.01;
-			const double tb = ta - skew;
+			const double ta = 10.0 + i * 0.04;
+			const double tb = ta - 0.015;
 			Input in;
 			in.ta = ta;
 			in.tb = tb;
 			in.trackerOk = true;
 			in.hmd = {d::Exp({0.0, omega * ta, 0.0}), {0.0, 1.6, 0.0}};
 			in.tracker = {d::Exp({0.0, omega * tb, 0.0}), {0.0, 1.6, 0.0}};
-			f.Step(in);
+			pos.Step(in);
 		}
-		CHECK(f.InnovationDeg() < 0.1);
+		CHECK(std::fabs(pos.LastPairSkewMs() - 15.0) < 1e-6);
+		CHECK(pos.InnovationDeg() < 0.1);
+
+		Filter neg;
+		Params negPrm;
+		negPrm.settleSeconds = 0.05;
+		neg.Configure(negPrm);
+		neg.Reset();
+		CHECK(std::isnan(neg.LastPairSkewMs()));
+		for (int i = 0; i < 40; ++i) {
+			const double t = 10.0 + i * 0.01;
+			Input in;
+			in.ta = t - 0.020;
+			in.tb = t;
+			in.trackerOk = true;
+			in.hmd = {d::Exp({0.0, omega * t, 0.0}), {0.0, 1.6, 0.0}};
+			in.tracker = {d::Exp({0.0, omega * (t + negPrm.tauLead), 0.0}), {0.0, 1.6, 0.0}};
+			neg.Step(in);
+		}
+		CHECK(std::fabs(neg.LastPairSkewMs() - (-20.0)) < 1e-6);
+		CHECK(neg.InnovationDeg() < 0.1);
+	}
+
+	void TestQuestProVirtualDesktopNegativeSkewNoisy250Hz()
+	{
+		Rig rig(1337);
+		rig.traj = Traj::Random(rig.rng, 180.0);
+		rig.trkPos = 0.0005;
+		rig.trkRot = 0.06 * kDeg;
+		Filter f;
+		f.Reset();
+		double t = kStart;
+		double maxInnMm = 0.0, maxInnDeg = 0.0;
+		double sumPosErrMm = 0.0, sumRotErrDeg = 0.0;
+		double badSince = INFINITY;
+		int evalCount = 0, recoveringFrames = 0, lockDrops = 0;
+		constexpr int kSamples = 250 * 60;
+		for (int i = 0; i < kSamples; ++i) {
+			t += (i % 2 == 0) ? 0.002 : 0.006;
+			const double skew = -0.0145 + 0.0095 * std::sin(0.7 * (t - kStart));
+			const Pose truth = rig.traj.At(t);
+			Input in;
+			in.ta = t + skew;
+			in.tb = t;
+			in.now = t;
+			in.trackerOk = true;
+			in.hmd = rig.Jitter(truth, rig.hmdPos, rig.hmdRot);
+			in.tracker = rig.Jitter(rig.traj.At(t + rig.lead), rig.trkPos, rig.trkRot);
+			const StepResult r = f.Step(in);
+			CHECK(OutSane(r.out));
+			if (t - kStart < 1.0) continue;
+			CHECK(f.LastPairSkewMs() <= -4.9 && f.LastPairSkewMs() >= -24.1);
+			const double innMm = f.InnovationMm();
+			const double innDeg = f.InnovationDeg();
+			maxInnMm = std::max(maxInnMm, innMm);
+			maxInnDeg = std::max(maxInnDeg, innDeg);
+			sumPosErrMm += PosErrMm(r.out, truth);
+			sumRotErrDeg += RotErrDeg(r.out, truth);
+			++evalCount;
+			if (r.recovering) ++recoveringFrames;
+			const bool bad = innMm > 12.0 || innDeg > 1.2 || f.Recovering();
+			if (bad) {
+				if (!std::isfinite(badSince)) badSince = t;
+				if (t - badSince >= 0.30) {
+					++lockDrops;
+					badSince = INFINITY;
+				}
+			}
+			else {
+				badSince = INFINITY;
+			}
+		}
+		const double meanPosMm = sumPosErrMm / evalCount;
+		const double meanRotDeg = sumRotErrDeg / evalCount;
+		std::printf("VD negative skew 250 Hz noisy turns: max inn %.2f mm / %.3f deg, mean err %.2f mm / %.3f deg, drops %d\n", maxInnMm,
+		            maxInnDeg, meanPosMm, meanRotDeg, lockDrops);
+		CHECK(maxInnMm < 12.0);
+		CHECK(maxInnDeg < 1.2);
+		CHECK(recoveringFrames == 0);
+		CHECK(lockDrops == 0);
+		CHECK(meanPosMm < 3.0);
+		CHECK(meanRotDeg < 0.3);
 	}
 }
 
@@ -1576,6 +1658,7 @@ int main()
 	TestLongRunStaysFinite();
 	TestDeltaFrozenWhenHeldBitwise();
 	TestNegativeTimeSkewAndDeepPoseHistory();
+	TestQuestProVirtualDesktopNegativeSkewNoisy250Hz();
 	if (failures == 0) std::printf("headlock filter tests passed\n");
 	return failures == 0 ? 0 : 1;
 }
