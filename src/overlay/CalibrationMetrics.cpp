@@ -398,13 +398,14 @@ namespace Metrics {
 		headLockStatus = status;
 		haveHeadLockStatus = true;
 		if (!decision.immediate && !decision.summary) return;
-		char line[320];
+		char line[384];
 		snprintf(line, sizeof line,
-		         "Head-Lock %s%s (%s), innovation %.1f mm / %.2f deg, drift %.1f mm / %.2f deg, rebase %.1f mm / %.2f deg, %u transitions, "
-		         "%u holds, %u tracker quarantines",
+		         "Head-Lock %s%s (%s), inn %.1f mm / %.2f deg, delta %.1f mm / %.2f deg, rebase %.1f mm / %.2f deg, age %.0f ms, "
+		         "%u absorbed jumps, %u transitions, %u holds, %u tracker quarantines",
 		         rebased ? "origin rebase, " : "", spacecal::HeadLockDriverStateName(status.state),
 		         spacecal::HeadLockHoldReasonName(status.reason), status.innovationMm, status.innovationDeg, status.deltaMm,
-		         status.deltaDeg, status.rebaseMm, status.rebaseDeg, decision.transitions, status.holds, status.flyawayRejects);
+		         status.deltaDeg, status.rebaseMm, status.rebaseDeg, status.trackerAgeMs, status.absorbedJumps, decision.transitions,
+		         status.holds, status.flyawayRejects);
 		WriteLogRow(timestamp(), line);
 	}
 }

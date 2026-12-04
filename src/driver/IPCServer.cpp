@@ -203,10 +203,14 @@ void IPCServer::RunThread(IPCServer* _this, HANDLE nextPipe, bool connectPending
 				DWORD bytesConnect;
 				BOOL success = GetOverlappedResult(nextPipe, &connectOverlap, &bytesConnect, FALSE);
 				if (!success) {
-					LOG("GetOverlappedResult failed in RunThread. Error: %lu", GetLastError());
+					const DWORD err = GetLastError();
+					if (!_this->stop && err != ERROR_OPERATION_ABORTED) {
+						LOG("GetOverlappedResult failed in RunThread. Error: %lu", err);
+					}
 					CloseListener(nextPipe, connectOverlap, connectPending);
 					nextPipe = INVALID_HANDLE_VALUE;
 					ResetEvent(connectEvent);
+					if (_this->stop) break;
 					retryAtMs = GetTickCount64() + kPipeRetryBackoffMs;
 					continue;
 				}

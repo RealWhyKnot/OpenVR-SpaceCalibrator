@@ -126,6 +126,7 @@ namespace jointcal {
 			sessionConfirmed_ = false;
 			ok_ = true;
 			hasPrev_ = false;
+			softLocked_ = false;
 			pending_ = 0;
 			jumpEvidence_ = 0;
 			batches_ = 0;
@@ -161,6 +162,10 @@ namespace jointcal {
 		bool Armed() const { return armed_; }
 		double NoiseFloorRot() const { return estSigR_; }
 		double NoiseFloorTrans() const { return estSigT_; }
+		double NoiseFloorDeg() const { return estSigR_ / kDeg; }
+		double NoiseFloorMm() const { return estSigT_ * 1000.0; }
+		double CurrentJumpThresholdScale() const { return JumpThresholdScale(); }
+		bool SoftLocked() const { return softLocked_; }
 		bool HasRecoveryWindow() const { return ring_.size() >= kRecoverySamples; }
 		const State& Get() const { return st_; }
 		const Mat12& Covariance() const { return P_; }
@@ -181,6 +186,7 @@ namespace jointcal {
 			hist_.clear();
 			jumpEvidence_ = 0;
 			hasPrev_ = false;
+			softLocked_ = false;
 			ev_ = {};
 			if (boundary) {
 				++generation_;
@@ -243,6 +249,7 @@ namespace jointcal {
 			armed_ = snapshot.armed;
 			checkingSlip_ = snapshot.checkingSlip;
 			checkingRecentSlip_ = snapshot.checkingRecentSlip;
+			softLocked_ = false;
 			have_ = snapshot.have;
 			ok_ = snapshot.ok;
 			hasPrev_ = snapshot.hasPrev;
@@ -292,6 +299,11 @@ namespace jointcal {
 		static constexpr size_t kRecoverySamples = 1280;
 		static constexpr double kMaxNoiseFloorR = 1.5 * kDeg;
 		static constexpr double kMaxNoiseFloorT = 0.015;
+		static constexpr double kAdaptStartR = 0.55 * kDeg;
+		static constexpr double kAdaptStartT = 0.006;
+		static constexpr double kJumpNoiseBaseR = 0.35 * kDeg;
+		static constexpr double kJumpNoiseBaseT = 0.0035;
+		static constexpr double kMaxJumpThresholdScale = 2.0;
 		static constexpr double kMaxStepDt = 5.0;
 
 		std::size_t Capacity() const
@@ -313,8 +325,6 @@ namespace jointcal {
 		Weights W() const
 		{
 			Weights w = MakeWeights(cfg);
-			constexpr double kAdaptStartR = 0.55 * kDeg;
-			constexpr double kAdaptStartT = 0.006;
 			if (estSigR_ > kAdaptStartR) w.sigR = cfg.sigR * (estSigR_ / kAdaptStartR);
 			if (estSigT_ > kAdaptStartT) w.sigT = cfg.sigT * (estSigT_ / kAdaptStartT);
 			return w;
@@ -323,10 +333,12 @@ namespace jointcal {
 		double JumpThresholdScale() const
 		{
 			const Weights w = W();
-			const double ratioR = w.sigR > 0.0 ? estSigR_ / w.sigR : 1.0;
-			const double ratioT = w.sigT > 0.0 ? estSigT_ / w.sigT : 1.0;
-			const double ratio = std::max(ratioR, ratioT);
-			return std::clamp(ratio * ratio, 1.0, 4.0);
+			const double wScaleR = cfg.sigR > 0.0 ? std::max(w.sigR / cfg.sigR, 1.0) : 1.0;
+			const double wScaleT = cfg.sigT > 0.0 ? std::max(w.sigT / cfg.sigT, 1.0) : 1.0;
+			const double residualR = estSigR_ / (kJumpNoiseBaseR * wScaleR);
+			const double residualT = estSigT_ / (kJumpNoiseBaseT * wScaleT);
+			const double ratio = std::max(residualR, residualT);
+			return std::clamp(ratio * ratio, 1.0, kMaxJumpThresholdScale);
 		}
 
 		static double BatchHeadTurn(It a, It b)
@@ -342,6 +354,7 @@ namespace jointcal {
 
 		void UpdateNoiseFloor(It a, It b)
 		{
+			if (jumpEvidence_ > 0) return;
 			const std::size_t count = static_cast<std::size_t>(b - a);
 			if (count < 2) return;
 			std::vector<Vec3> ers, ets;
@@ -358,16 +371,30 @@ namespace jointcal {
 			}
 			meanR /= static_cast<double>(count);
 			meanT /= static_cast<double>(count);
-			std::vector<double> nr, nt;
+			if (meanR.norm() > std::max(2.0 * estSigR_, 1.0 * kDeg) || meanT.norm() > std::max(2.0 * estSigT_, 0.010)) return;
+			std::vector<double> nr, nt, dr, dt;
 			nr.reserve(count);
 			nt.reserve(count);
+			dr.reserve(count - 1);
+			dt.reserve(count - 1);
 			const double bessel = std::sqrt(static_cast<double>(count) / static_cast<double>(count - 1));
+			constexpr double kInvSqrt2 = 0.70710678118654752440;
 			for (std::size_t i = 0; i < count; ++i) {
 				nr.push_back((ers[i] - meanR).norm() * bessel);
 				nt.push_back((ets[i] - meanT).norm() * bessel);
+				if (i > 0) {
+					dr.push_back((ers[i] - ers[i - 1]).norm() * kInvSqrt2);
+					dt.push_back((ets[i] - ets[i - 1]).norm() * kInvSqrt2);
+				}
 			}
-			const double batchR = std::clamp(Median(nr) / 1.5382, cfg.sigR, kMaxNoiseFloorR);
-			const double batchT = std::clamp(Median(nt) / 1.5382, cfg.sigT, kMaxNoiseFloorT);
+			const double rawR = Median(nr) / 1.5382;
+			const double rawT = Median(nt) / 1.5382;
+			const double diffR = Median(dr) / 1.5382;
+			const double diffT = Median(dt) / 1.5382;
+			if (rawR > std::max(2.5 * std::max(diffR, cfg.sigR), 0.5 * kDeg) || rawT > std::max(2.5 * std::max(diffT, cfg.sigT), 0.005))
+				return;
+			const double batchR = std::clamp(rawR, cfg.sigR, kMaxNoiseFloorR);
+			const double batchT = std::clamp(rawT, cfg.sigT, kMaxNoiseFloorT);
 			constexpr double kNoiseEwmaAlpha = 0.05;
 			estSigR_ = std::clamp(estSigR_ + kNoiseEwmaAlpha * (batchR - estSigR_), cfg.sigR, kMaxNoiseFloorR);
 			estSigT_ = std::clamp(estSigT_ + kNoiseEwmaAlpha * (batchT - estSigT_), cfg.sigT, kMaxNoiseFloorT);
@@ -478,6 +505,11 @@ namespace jointcal {
 			jumpEvidence_ = 0;
 			job_.reset();
 			checkingSlip_ = false;
+			softLocked_ = false;
+			if (!first) {
+				estSigR_ = cfg.sigR;
+				estSigT_ = cfg.sigT;
+			}
 			return true;
 		}
 
@@ -834,9 +866,9 @@ namespace jointcal {
 				return;
 			}
 			const double headTurn = BatchHeadTurn(a, b);
-			const bool softLockMount = trusted_ && sessionConfirmed_ && !armed_ && !checkingSlip_ && headTurn < 1.5 * kDeg &&
-			                           !BatchOffset(a, b, st_, 0.004, 0.5 * kDeg);
-			Predict(dt, MeanQ(a, b), softLockMount ? 0.25 : 1.0);
+			softLocked_ = trusted_ && sessionConfirmed_ && !armed_ && !checkingSlip_ && headTurn < 1.5 * kDeg &&
+			              !BatchOffset(a, b, st_, 0.004, 0.5 * kDeg);
+			Predict(dt, MeanQ(a, b), softLocked_ ? 0.25 : 1.0);
 			Mat12 H = Mat12::Zero();
 			Vec12 g = Vec12::Zero();
 			Accumulate(a, b, 1, st_, W(), H, g);
@@ -845,41 +877,46 @@ namespace jointcal {
 			hist_.emplace_back(hTop, gTop);
 			while (hist_.size() > static_cast<std::size_t>(cfg.wins.back()))
 				hist_.pop_front();
-			Mat6x12 G = Mat6x12::Zero();
-			Vec6 gg = Vec6::Zero();
-			std::size_t fired = cfg.wins.size(), wi = 0;
-			double firedStat = 0;
-			const std::size_t n = hist_.size();
-			const double thrScale = JumpThresholdScale();
-			for (std::size_t j = 1; j <= n && wi < cfg.wins.size(); ++j) {
-				const std::pair<Mat6x12, Vec6>& h = hist_[n - j];
-				G += h.first;
-				gg += h.second;
-				if (static_cast<int>(j) == cfg.wins[wi]) {
-					const double T = Score(G, gg, P_);
-					if (fired == cfg.wins.size() && T > cfg.thr[wi] * thrScale) {
-						fired = wi;
-						firedStat = T;
+			if (trusted_) {
+				Mat6x12 G = Mat6x12::Zero();
+				Vec6 gg = Vec6::Zero();
+				std::size_t fired = cfg.wins.size(), wi = 0;
+				double firedStat = 0;
+				const std::size_t n = hist_.size();
+				const double thrScale = JumpThresholdScale();
+				for (std::size_t j = 1; j <= n && wi < cfg.wins.size(); ++j) {
+					const std::pair<Mat6x12, Vec6>& h = hist_[n - j];
+					G += h.first;
+					gg += h.second;
+					if (static_cast<int>(j) == cfg.wins[wi]) {
+						const double T = Score(G, gg, P_);
+						if (fired == cfg.wins.size() && T > cfg.thr[wi] * thrScale) {
+							fired = wi;
+							firedStat = T;
+						}
+						++wi;
 					}
-					++wi;
+				}
+				if (cfg.guardedPairs) {
+					if (fired < cfg.wins.size() && BatchOffset(a, b, st_, 0.012))
+						jumpEvidence_ = std::min(2, jumpEvidence_ + 1);
+					else
+						jumpEvidence_ = 0;
+					if (jumpEvidence_ < 2) fired = cfg.wins.size();
+				}
+				if (fired < cfg.wins.size()) {
+					const int w = cfg.wins[fired];
+					const Vec3 up = st_.Rc.transpose() * Vec3::UnitY();
+					const double vt = std::max(P_(0, 0), P_(2, 2)) + cfg.sigTiltStep * cfg.sigTiltStep;
+					if (Start(b - static_cast<Off>(w) * kBatchOff, b, up, vt, false)) {
+						ev_ = {FilterEvent::Jump, w, firedStat};
+						armed_ = true;
+						return;
+					}
 				}
 			}
-			if (cfg.guardedPairs) {
-				if (fired < cfg.wins.size() && BatchOffset(a, b, st_, 0.012))
-					jumpEvidence_ = std::min(2, jumpEvidence_ + 1);
-				else
-					jumpEvidence_ = 0;
-				if (jumpEvidence_ < 2) fired = cfg.wins.size();
-			}
-			if (fired < cfg.wins.size()) {
-				const int w = cfg.wins[fired];
-				const Vec3 up = st_.Rc.transpose() * Vec3::UnitY();
-				const double vt = std::max(P_(0, 0), P_(2, 2)) + cfg.sigTiltStep * cfg.sigTiltStep;
-				if (Start(b - static_cast<Off>(w) * kBatchOff, b, up, vt, false)) {
-					ev_ = {FilterEvent::Jump, w, firedStat};
-					armed_ = true;
-					return;
-				}
+			else {
+				jumpEvidence_ = 0;
 			}
 			Eigen::LLT<Mat12> lp(P_);
 			if (lp.info() != Eigen::Success || !Update(a, b, lp.solve(Mat12::Identity()), 1))
@@ -906,6 +943,7 @@ namespace jointcal {
 		bool have_ = false, armed_ = false, trusted_ = false, sessionConfirmed_ = false, ok_ = true, hasPrev_ = false;
 		bool checkingSlip_ = false;
 		bool checkingRecentSlip_ = false;
+		bool softLocked_ = false;
 		int pending_ = 0;
 		int jumpEvidence_ = 0;
 		long long batches_ = 0;

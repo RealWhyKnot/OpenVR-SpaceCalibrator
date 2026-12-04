@@ -94,6 +94,12 @@ public:
 		m_estimatedTransformation = state.transformation;
 		m_axisVariance = state.axisVariance;
 		m_lastApplyFromFilter = state.valid && FilterActive();
+		if (m_hasRebaseAnchor) {
+			if (state.valid)
+				m_rebaseAnchor = state.transformation;
+			else
+				m_hasRebaseAnchor = false;
+		}
 	}
 
 	const std::deque<Sample>& Samples() const { return m_samples; }
@@ -246,10 +252,25 @@ private:
 	bool m_filterFresh = false;
 	bool m_recoveringRebase = false;
 	double m_rebaseDeadline = 0.0;
+	Eigen::AffineCompact3d m_rebaseAnchor = Eigen::AffineCompact3d::Identity();
+	bool m_hasRebaseAnchor = false;
+	bool m_rebaseJumpRestarted = false;
+	bool m_rebaseMountReplaced = false;
+	int m_rebaseCleanApplies = 0;
+	Eigen::AffineCompact3d m_lastRebaseCandidate = Eigen::AffineCompact3d::Identity();
+	bool m_hasRebaseCandidate = false;
+	int m_rebaseStableBatches = 0;
 	static constexpr double kRebaseRecoverySeconds = 5.0;
 	int m_filterAge = 0;
 	int m_filterHeld = 0;
 	long long m_filterBatches = 0;
+	std::string m_lastFilterHoldReason;
+	double m_lastFilterHoldLogTime = -INFINITY;
+	double m_lastFilterDiagLogTime = -INFINITY;
+	double m_lastLoggedJumpScale = 1.0;
+	bool m_lastLoggedSoftLock = false;
+	bool m_haveLoggedFilterDiag = false;
+	double m_lastLegacyFallbackLogTime = -INFINITY;
 	static constexpr int kFilterConfirmBatches = 8;
 	static constexpr int kFilterHoldLimitBatches = 60;
 	static constexpr double kFilterHoldMetres = 0.020;
@@ -264,10 +285,13 @@ private:
 
 	void SeedFilter();
 	void BeginRebaseRecovery();
-	bool RebaseCorrectionIsSafe(const Eigen::AffineCompact3d& calibration) const;
+	void ClearRebaseRecovery();
+	bool RebaseCorrectionIsSafe(const Eigen::AffineCompact3d& calibration, double* movedOut = nullptr, double* turnedOut = nullptr) const;
 	bool AdmitSample(Sample sample, double referenceTime, double trackerTime);
 	void FeedFilter(const Sample& sample);
 	void AnnotateFilterEvent(const jointcal::FilterEvent& event) const;
+	void NoteFilterHold(const char* reason, double movedMm, double turnedDeg, double rmsMm);
+	void NoteLegacyFallback();
 	FilterOutcome ApplyFilter(bool& lerp);
 
 	bool TryJointOneshot();

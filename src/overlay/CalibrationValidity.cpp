@@ -227,16 +227,24 @@ Eigen::Vector4d CalibrationCalc::ComputeAxisVariance() const
 
 	std::array<std::vector<double>, 3> offsets;
 	std::vector<Eigen::Vector3d> perSample;
-	for (size_t i = 0; i < m_samples.size(); ++i) {
-		const auto& sample = m_samples[i];
-		if (!sample.valid) continue;
-		const auto updatedPose = ApplyTransform(sample.target, calibration);
-		const Eigen::Vector3d hmdSpace = sample.ref.rot.transpose() * (updatedPose.trans - sample.ref.trans);
-		if (!hmdSpace.allFinite()) continue;
-		perSample.push_back(hmdSpace);
-		for (int a = 0; a < 3; ++a)
-			offsets[static_cast<size_t>(a)].push_back(hmdSpace(a));
-	}
+	auto collect = [&](const std::vector<bool>* mask) {
+		for (auto& axis : offsets)
+			axis.clear();
+		perSample.clear();
+		for (size_t i = 0; i < m_samples.size(); ++i) {
+			const auto& sample = m_samples[i];
+			if (!SampleIncluded(i, sample, mask)) continue;
+			const auto updatedPose = ApplyTransform(sample.target, calibration);
+			const Eigen::Vector3d hmdSpace = sample.ref.rot.transpose() * (updatedPose.trans - sample.ref.trans);
+			if (!hmdSpace.allFinite()) continue;
+			perSample.push_back(hmdSpace);
+			for (int a = 0; a < 3; ++a)
+				offsets[static_cast<size_t>(a)].push_back(hmdSpace(a));
+		}
+	};
+	const std::vector<bool>* activeMask = valids->size() == m_samples.size() ? valids : nullptr;
+	collect(activeMask);
+	if (perSample.empty() && activeMask) collect(nullptr);
 	if (perSample.empty()) {
 		if (error) *error = INFINITY;
 		return false;
