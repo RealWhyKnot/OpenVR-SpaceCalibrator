@@ -469,20 +469,28 @@ namespace {
 		CHECK(loaded->targetStandby.model == saved->targetStandby.model);
 		CHECK(loaded->targetStandby.serial == saved->targetStandby.serial);
 		CHECK(loaded->state == CalibrationState::ContinuousStandby);
-		CHECK(loaded->quashTargetInContinuous && loaded->requireTriggerPressToApply && loaded->ignoreOutliers);
-		CHECK(loaded->enableStaticRecalibration);
-		CHECK(loaded->jitterThreshold == saved->jitterThreshold);
-		CHECK(loaded->maxRelativeErrorThreshold == saved->maxRelativeErrorThreshold);
-		CHECK(loaded->calibrationSpeed == CalibrationContext::SLOW);
-		CHECK(loaded->continuousCalibrationThreshold == saved->continuousCalibrationThreshold);
-		CHECK(std::memcmp(&loaded->alignmentSpeedParams, &saved->alignmentSpeedParams, sizeof saved->alignmentSpeedParams) == 0);
+		CHECK(loaded->quashTargetInContinuous);
+		CHECK(!loaded->requireTriggerPressToApply && !loaded->ignoreOutliers);
+		CHECK(!loaded->enableStaticRecalibration);
+		CHECK(loaded->jitterThreshold == 3.0f);
+		CHECK(loaded->maxRelativeErrorThreshold == 0.005f);
+		CHECK(loaded->calibrationSpeed == CalibrationContext::FAST);
+		auto defaults = Fresh();
+		CHECK(loaded->continuousCalibrationThreshold == defaults->continuousCalibrationThreshold);
+		CHECK(std::memcmp(&loaded->alignmentSpeedParams, &defaults->alignmentSpeedParams, sizeof defaults->alignmentSpeedParams) == 0);
 		CHECK(loaded->smoothingParams.strength == 37);
 		CHECK(loaded->smoothControllers);
 		CHECK(loaded->fingerSmoothing.strength == 20);
-		CHECK(loaded->fingerSmoothing.fingerMask == 0x01F5);
-		CHECK(std::memcmp(loaded->fingerSmoothing.perFinger, saved->fingerSmoothing.perFinger, 10) == 0);
-		CHECK(std::memcmp(&loaded->stickSmoothing.sticks[0], &saved->stickSmoothing.sticks[0], sizeof(protocol::StickRampConfig)) == 0);
-		CHECK(std::memcmp(&loaded->stickSmoothing.sticks[1], &saved->stickSmoothing.sticks[1], sizeof(protocol::StickRampConfig)) == 0);
+		CHECK(loaded->fingerSmoothing.fingerMask == protocol::kAllFingersMask);
+		for (int i = 0; i < 10; ++i)
+			CHECK(loaded->fingerSmoothing.perFinger[i] == 0);
+		CHECK(loaded->stickSmoothing.sticks[0].pushMs == saved->stickSmoothing.sticks[0].pushMs);
+		CHECK(loaded->stickSmoothing.sticks[1].pushMs == saved->stickSmoothing.sticks[1].pushMs);
+		for (int hand = 0; hand < spacecal::stick::kHandCount; ++hand) {
+			CHECK(loaded->stickSmoothing.sticks[hand].delayMs == 0);
+			CHECK(loaded->stickSmoothing.sticks[hand].releaseMs == spacecal::stick_settings::kDefaultStopMs);
+			CHECK(loaded->stickSmoothing.sticks[hand].strength == (uint8_t)(100 - spacecal::stick_settings::kDefaultStartPercent));
+		}
 		CHECK(loaded->stickOn[0] && !loaded->stickOn[1]);
 		CHECK(!loaded->stickLocked[0] && loaded->stickLocked[1]);
 		CHECK(loaded->stickSmoothing.sticks[0].lockedPct == 70 && loaded->stickSmoothing.sticks[1].lockedPct == 35);
@@ -491,8 +499,8 @@ namespace {
 		CHECK(std::memcmp(loaded->chaperone.geometry.data(), saved->chaperone.geometry.data(), 3 * sizeof(vr::HmdQuad_t)) == 0);
 		CHECK(std::memcmp(&loaded->chaperone.standingCenter, &saved->chaperone.standingCenter, sizeof(vr::HmdMatrix34_t)) == 0);
 		CHECK(std::memcmp(&loaded->chaperone.playSpaceSize, &saved->chaperone.playSpaceSize, sizeof(vr::HmdVector2_t)) == 0);
-		CHECK(loaded->relativePosCalibrated && loaded->lockRelativePosition);
-		CHECK(!loaded->continuousUseFilter);
+		CHECK(loaded->relativePosCalibrated && !loaded->lockRelativePosition);
+		CHECK(loaded->continuousUseFilter);
 		CHECK(loaded->calibrationMode == spacecal::CalibrationMode::HeadLock);
 		CHECK((loaded->refToTargetPose.matrix() - saved->refToTargetPose.matrix()).cwiseAbs().maxCoeff() < 1e-12);
 	}
@@ -517,14 +525,14 @@ namespace {
 		}
 		CHECK(fixedAfter >= 0 && fixedAfter <= 4);
 		picojson::value original;
-		CHECK(picojson::parse(original, texts[0]).empty());
+		CHECK(picojson::parse(original, texts[1]).empty());
 		double worst = 0.0;
-		for (size_t i = 1; i < texts.size(); ++i) {
+		for (size_t i = 2; i < texts.size(); ++i) {
 			picojson::value again;
 			CHECK(picojson::parse(again, texts[i]).empty());
 			const bool close = NumbersClose(original, again, 1e-12, worst);
 			CHECK(close);
-			if (!close) PrintLineDiff("save 1 vs later save", texts[0], texts[i]);
+			if (!close) PrintLineDiff("save 1 vs later save", texts[1], texts[i]);
 		}
 		std::printf("  save/load reaches a fixed point after %d cycle(s); worst numeric drift %.3g\n", fixedAfter, worst);
 	}
@@ -683,7 +691,10 @@ namespace {
 			Fill(*ctx);
 			Randomize(*ctx, rng);
 			ctx->chaperone.valid = ctx->chaperone.valid && !ctx->chaperone.geometry.empty();
-			const std::string first = Write(*ctx);
+			const std::string initial = Write(*ctx);
+			auto sanitized = Fresh();
+			CHECK(Parse(*sanitized, initial) == Outcome::Loaded);
+			const std::string first = Write(*sanitized);
 			picojson::value original;
 			CHECK(picojson::parse(original, first).empty());
 			std::string text = first;
@@ -814,7 +825,7 @@ namespace {
 			CHECK(Parse(*ctx, SetLast(text, "thr_rot_tiny", "\"fast\"")) == Outcome::Loaded);
 			CHECK(ctx->validProfile);
 			CHECK(SameBits(ctx->alignmentSpeedParams.thr_rot_tiny, Fresh()->alignmentSpeedParams.thr_rot_tiny));
-			CHECK(SameBits(ctx->alignmentSpeedParams.thr_rot_small, saved->alignmentSpeedParams.thr_rot_small));
+			CHECK(SameBits(ctx->alignmentSpeedParams.thr_rot_small, Fresh()->alignmentSpeedParams.thr_rot_small));
 			CHECK(IsValidJson(Write(*ctx)));
 		}
 		{
@@ -822,7 +833,7 @@ namespace {
 			CHECK(Parse(*ctx, SetLast(text, "calibration_speed", "-3")) == Outcome::Loaded);
 			CHECK(ctx->calibrationSpeed == CalibrationContext::FAST);
 			CHECK(Parse(*ctx, SetLast(text, "calibration_speed", "1e300")) == Outcome::Loaded);
-			CHECK(ctx->calibrationSpeed == CalibrationContext::VERY_SLOW);
+			CHECK(ctx->calibrationSpeed == CalibrationContext::FAST);
 		}
 		const std::vector<std::string> brokenChaperone = {
 		    ReplaceOnce(text, "\"auto_apply\": false", "\"auto_apply\": 0"),
@@ -947,7 +958,7 @@ namespace {
 		CHECK(ctx->continuousCalibrationOffset == Eigen::Vector3d::Zero());
 		CHECK(ctx->calibratedScale == 1.0);
 		CHECK(ctx->jitterThreshold == 3.0f);
-		CHECK(ctx->calibrationSpeed == CalibrationContext::SLOW);
+		CHECK(ctx->calibrationSpeed == CalibrationContext::FAST);
 		CHECK(IsValidJson(Write(*ctx)));
 	}
 
@@ -1018,29 +1029,39 @@ namespace {
 		CHECK(Parse(*loaded, text) == Outcome::Loaded);
 		CHECK(!loaded->validProfile);
 		CHECK(loaded->state == CalibrationState::None);
-		CHECK(std::memcmp(&loaded->alignmentSpeedParams, &ctx->alignmentSpeedParams, sizeof ctx->alignmentSpeedParams) == 0);
-		CHECK(loaded->continuousCalibrationThreshold == ctx->continuousCalibrationThreshold);
+		auto defaults = Fresh();
+		CHECK(std::memcmp(&loaded->alignmentSpeedParams, &defaults->alignmentSpeedParams, sizeof defaults->alignmentSpeedParams) == 0);
+		CHECK(loaded->continuousCalibrationThreshold == defaults->continuousCalibrationThreshold);
 		CHECK(loaded->smoothingParams.strength == ctx->smoothingParams.strength);
 		CHECK(loaded->smoothControllers);
 		CHECK(loaded->fingerSmoothing.strength == ctx->fingerSmoothing.strength);
-		CHECK(loaded->fingerSmoothing.fingerMask == ctx->fingerSmoothing.fingerMask);
-		CHECK(std::memcmp(loaded->fingerSmoothing.perFinger, ctx->fingerSmoothing.perFinger, 10) == 0);
-		CHECK(std::memcmp(&loaded->stickSmoothing.sticks[0], &ctx->stickSmoothing.sticks[0], sizeof(protocol::StickRampConfig)) == 0);
-		CHECK(std::memcmp(&loaded->stickSmoothing.sticks[1], &ctx->stickSmoothing.sticks[1], sizeof(protocol::StickRampConfig)) == 0);
+		CHECK(loaded->fingerSmoothing.fingerMask == protocol::kAllFingersMask);
+		for (int i = 0; i < 10; ++i)
+			CHECK(loaded->fingerSmoothing.perFinger[i] == 0);
+		CHECK(loaded->stickSmoothing.sticks[0].pushMs == ctx->stickSmoothing.sticks[0].pushMs);
+		CHECK(loaded->stickSmoothing.sticks[1].pushMs == ctx->stickSmoothing.sticks[1].pushMs);
+		for (int hand = 0; hand < spacecal::stick::kHandCount; ++hand) {
+			CHECK(loaded->stickSmoothing.sticks[hand].delayMs == 0);
+			CHECK(loaded->stickSmoothing.sticks[hand].releaseMs == spacecal::stick_settings::kDefaultStopMs);
+			CHECK(loaded->stickSmoothing.sticks[hand].strength == (uint8_t)(100 - spacecal::stick_settings::kDefaultStartPercent));
+		}
 		CHECK(loaded->stickOn[0] && !loaded->stickOn[1]);
 		CHECK(!loaded->stickLocked[0] && loaded->stickLocked[1]);
-		CHECK(loaded->quashTargetInContinuous && loaded->requireTriggerPressToApply && loaded->ignoreOutliers);
+		CHECK(loaded->quashTargetInContinuous && !loaded->requireTriggerPressToApply && !loaded->ignoreOutliers);
 		CHECK(SameBits(loaded->continuousCalibrationOffset, ctx->continuousCalibrationOffset));
-		CHECK(loaded->enableStaticRecalibration);
-		CHECK(loaded->jitterThreshold == ctx->jitterThreshold);
-		CHECK(loaded->maxRelativeErrorThreshold == ctx->maxRelativeErrorThreshold);
-		CHECK(loaded->calibrationSpeed == CalibrationContext::VERY_SLOW);
+		CHECK(!loaded->enableStaticRecalibration);
+		CHECK(loaded->jitterThreshold == 3.0f);
+		CHECK(loaded->maxRelativeErrorThreshold == 0.005f);
+		CHECK(loaded->calibrationSpeed == CalibrationContext::FAST);
 		CHECK(loaded->chaperone.valid && !loaded->chaperone.autoApply);
 		CHECK(loaded->chaperone.geometry.size() == ctx->chaperone.geometry.size());
 		CHECK(std::memcmp(loaded->chaperone.geometry.data(), ctx->chaperone.geometry.data(),
 		                  ctx->chaperone.geometry.size() * sizeof(vr::HmdQuad_t)) == 0);
-		CHECK(loaded->lockRelativePosition);
-		CHECK(Write(*loaded) == text);
+		CHECK(!loaded->lockRelativePosition);
+		auto second = Fresh();
+		const std::string sanitizedText = Write(*loaded);
+		CHECK(Parse(*second, sanitizedText) == Outcome::Loaded);
+		CHECK(Write(*second) == sanitizedText);
 	}
 
 	void TestOverflowingNumberCannotPoisonTheNextSave()
@@ -1642,14 +1663,77 @@ namespace {
 		ctx->Clear();
 		CHECK(!ctx->filterMountTrusted);
 		CHECK(ctx->filterMount.matrix().isApprox(Eigen::AffineCompact3d::Identity().matrix(), 0.0));
-		CHECK(ctx->relativePosCalibrated);
+		CHECK(!ctx->relativePosCalibrated);
 		CHECK(ctx->refToTargetPose.matrix().isApprox(Eigen::AffineCompact3d::Identity().matrix(), 0.0));
 		CHECK(!ctx->validProfile);
 		Eigen::AffineCompact3d pose;
 		bool trusted = true;
-		ctx->MountSeed(true, pose, trusted);
+		CHECK(!ctx->MountSeed(false, pose, trusted));
+		CHECK(!trusted);
+		trusted = true;
+		CHECK(!ctx->MountSeed(true, pose, trusted));
 		CHECK(!trusted);
 		CHECK(Write(*ctx).find("filter_mount") == std::string::npos);
+	}
+
+	void TestLegacyRemovedKeysDoNotPoisonRuntime()
+	{
+		const std::string legacy = R"([{
+			"reference_tracking_system": "oculus",
+			"target_tracking_system": "lighthouse",
+			"roll": 0, "yaw": 45, "pitch": 0,
+			"x": 1, "y": 2, "z": 3, "scale": 1,
+			"static_calibration": true,
+			"ignore_outliers": true,
+			"jitter_threshold": 9.5,
+			"max_relative_error_threshold": 0.09,
+			"calibration_speed": 2,
+			"lock_relative_position": true,
+			"continuous_use_filter": false,
+			"require_trigger_press_to_apply": true,
+			"alignment_params": {
+				"align_speed_tiny": 9.0, "align_speed_small": 9.0, "align_speed_large": 9.0,
+				"thr_trans_tiny": 0.5, "thr_trans_small": 0.6, "thr_trans_large": 0.7,
+				"thr_rot_tiny": 1.0, "thr_rot_small": 2.0, "thr_rot_large": 3.0,
+				"continuousCalibrationThreshold": 9.0
+			},
+			"smoothing": {
+				"strength": 35,
+				"smooth_controllers": true,
+				"fingers": {
+					"strength": 0,
+					"mask": 0,
+					"per_finger": [80, 90, 70, 60, 50, 40, 30, 20, 10, 95]
+				},
+				"sticks": {
+					"left": {"on": true, "locked": false, "timer_ms": 2000, "delay_ms": 1200, "stop_ms": 5000, "start_pct": 0, "strength": 100},
+					"right": {"on": true, "locked": true, "locked_pct": 60, "timer_ms": 1000, "delay_ms": 800, "stop_ms": 0, "start_pct": 80}
+				}
+			}
+		}])";
+		auto ctx = Fresh();
+		CHECK(Parse(*ctx, legacy) == Outcome::Loaded);
+		CHECK(ctx->validProfile);
+		CHECK(!ctx->enableStaticRecalibration);
+		CHECK(!ctx->lockRelativePosition);
+		CHECK(ctx->continuousUseFilter);
+		CHECK(!ctx->requireTriggerPressToApply);
+		CHECK(ctx->calibrationSpeed == CalibrationContext::FAST);
+		auto defaults = Fresh();
+		CHECK(std::memcmp(&ctx->alignmentSpeedParams, &defaults->alignmentSpeedParams, sizeof defaults->alignmentSpeedParams) == 0);
+		CHECK(ctx->fingerSmoothing.strength == 0);
+		CHECK(ctx->fingerSmoothing.fingerMask == protocol::kAllFingersMask);
+		for (int i = 0; i < 10; ++i)
+			CHECK(ctx->fingerSmoothing.perFinger[i] == 0);
+		CHECK(ctx->stickSmoothing.sticks[0].pushMs == 2000);
+		CHECK(ctx->stickSmoothing.sticks[0].delayMs == 0);
+		CHECK(ctx->stickSmoothing.sticks[0].releaseMs == spacecal::stick_settings::kDefaultStopMs);
+		CHECK(ctx->stickSmoothing.sticks[0].strength == 75);
+		CHECK(ctx->stickSmoothing.sticks[1].pushMs == 1000);
+		CHECK(ctx->stickSmoothing.sticks[1].lockedPct == 60);
+		CHECK(ctx->stickSmoothing.sticks[1].delayMs == 0);
+		CHECK(ctx->stickSmoothing.sticks[1].releaseMs == spacecal::stick_settings::kDefaultStopMs);
+		CHECK(ctx->stickSmoothing.sticks[1].strength == 75);
 	}
 
 }
@@ -1694,6 +1778,7 @@ int main()
 	TestBadFilterMountIsIgnoredButCalibrationLoads();
 	TestMountSeedSeparatesFilterFromLegacy();
 	TestClearCalibrationForgetsTheFilterMountOnly();
+	TestLegacyRemovedKeysDoNotPoisonRuntime();
 
 	if (failures == 0) {
 		std::printf("profile_tests: all tests passed\n");

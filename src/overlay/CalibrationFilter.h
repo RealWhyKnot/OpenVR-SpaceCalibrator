@@ -29,7 +29,7 @@ namespace jointcal {
 		Vec3 pxUnknownRot = Vec3::Constant(10.0 * kDeg);
 		Vec3 pxUnknownTr = Vec3::Constant(0.15);
 		Vec3 pxStepRot = Vec3(0.274, 0.363, 1.229) * kDeg;
-		double sigTilt0 = 0.343 * kDeg, sigTiltStep = 0.115 * kDeg;
+		double sigTilt0 = 2.5 * kDeg, sigTiltStep = 0.115 * kDeg;
 		std::array<int, kWins> wins = {1, 2, 4, 8, 16, 32};
 		std::array<double, kWins> thr = {36.0, 36.0, 36.0, 36.0, 36.7, 59.8};
 		std::array<int, kLadder> ladder = {160, 320, 640, 1280, 2560, 3840};
@@ -107,6 +107,9 @@ namespace jointcal {
 		std::deque<Sample> samples;
 		std::deque<std::pair<Mat6x12, Vec6>> innovations;
 		std::shared_ptr<const MountJob> job;
+		double estSigR = kNoiseFloorR;
+		double estSigT = kNoiseFloorT;
+		bool sessionConfirmed = false;
 	};
 
 	class JointFilter
@@ -120,12 +123,15 @@ namespace jointcal {
 			armed_ = false;
 			checkingSlip_ = false;
 			trusted_ = false;
+			sessionConfirmed_ = false;
 			ok_ = true;
 			hasPrev_ = false;
 			pending_ = 0;
 			jumpEvidence_ = 0;
 			batches_ = 0;
 			tPrev_ = 0;
+			estSigR_ = cfg.sigR;
+			estSigT_ = cfg.sigT;
 			++generation_;
 			ev_ = FilterEvent();
 			ring_.clear();
@@ -149,8 +155,12 @@ namespace jointcal {
 
 		bool HasCalibration() const { return have_; }
 		bool Trusted() const { return trusted_; }
+		bool SessionConfirmed() const { return sessionConfirmed_; }
+		bool CheckingSlip() const { return checkingSlip_; }
 		bool LastBatchOk() const { return ok_; }
 		bool Armed() const { return armed_; }
+		double NoiseFloorRot() const { return estSigR_; }
+		double NoiseFloorTrans() const { return estSigT_; }
 		bool HasRecoveryWindow() const { return ring_.size() >= kRecoverySamples; }
 		const State& Get() const { return st_; }
 		const Mat12& Covariance() const { return P_; }
@@ -199,7 +209,10 @@ namespace jointcal {
 			        ev_,
 			        ring_,
 			        hist_,
-			        job_ && job_->generation == generation_ ? job_ : nullptr};
+			        job_ && job_->generation == generation_ ? job_ : nullptr,
+			        estSigR_,
+			        estSigT_,
+			        sessionConfirmed_};
 		}
 
 		bool Restore(const FilterCheckpoint& snapshot)
@@ -239,6 +252,9 @@ namespace jointcal {
 			ev_ = snapshot.event;
 			ring_ = snapshot.samples;
 			hist_ = snapshot.innovations;
+			estSigR_ = std::clamp(std::isfinite(snapshot.estSigR) ? snapshot.estSigR : cfg.sigR, cfg.sigR, kMaxNoiseFloorR);
+			estSigT_ = std::clamp(std::isfinite(snapshot.estSigT) ? snapshot.estSigT : cfg.sigT, cfg.sigT, kMaxNoiseFloorT);
+			sessionConfirmed_ = snapshot.sessionConfirmed;
 			if (snapshot.job) {
 				const MountJob& saved = *snapshot.job;
 				job_ = std::make_shared<MountJob>();
@@ -274,6 +290,9 @@ namespace jointcal {
 
 		static constexpr Off kBatchOff = FilterConfig::kBatch;
 		static constexpr size_t kRecoverySamples = 1280;
+		static constexpr double kMaxNoiseFloorR = 1.5 * kDeg;
+		static constexpr double kMaxNoiseFloorT = 0.015;
+		static constexpr double kMaxStepDt = 5.0;
 
 		std::size_t Capacity() const
 		{
@@ -291,7 +310,68 @@ namespace jointcal {
 			return w;
 		}
 
-		Weights W() const { return MakeWeights(cfg); }
+		Weights W() const
+		{
+			Weights w = MakeWeights(cfg);
+			constexpr double kAdaptStartR = 0.55 * kDeg;
+			constexpr double kAdaptStartT = 0.006;
+			if (estSigR_ > kAdaptStartR) w.sigR = cfg.sigR * (estSigR_ / kAdaptStartR);
+			if (estSigT_ > kAdaptStartT) w.sigT = cfg.sigT * (estSigT_ / kAdaptStartT);
+			return w;
+		}
+
+		double JumpThresholdScale() const
+		{
+			const Weights w = W();
+			const double ratioR = w.sigR > 0.0 ? estSigR_ / w.sigR : 1.0;
+			const double ratioT = w.sigT > 0.0 ? estSigT_ / w.sigT : 1.0;
+			const double ratio = std::max(ratioR, ratioT);
+			return std::clamp(ratio * ratio, 1.0, 4.0);
+		}
+
+		static double BatchHeadTurn(It a, It b)
+		{
+			if (a == b) return 0.0;
+			const Mat3 R0t = a->R.transpose();
+			double maxTurn = 0.0;
+			for (It it = a; it != b; ++it) {
+				maxTurn = std::max(maxTurn, Log(it->R * R0t).norm());
+			}
+			return maxTurn;
+		}
+
+		void UpdateNoiseFloor(It a, It b)
+		{
+			const std::size_t count = static_cast<std::size_t>(b - a);
+			if (count < 2) return;
+			std::vector<Vec3> ers, ets;
+			ers.reserve(count);
+			ets.reserve(count);
+			Vec3 meanR = Vec3::Zero(), meanT = Vec3::Zero();
+			Vec3 er = Vec3::Zero(), et = Vec3::Zero();
+			for (It it = a; it != b; ++it) {
+				Residual(*it, st_, er, et);
+				ers.push_back(er);
+				ets.push_back(et);
+				meanR += er;
+				meanT += et;
+			}
+			meanR /= static_cast<double>(count);
+			meanT /= static_cast<double>(count);
+			std::vector<double> nr, nt;
+			nr.reserve(count);
+			nt.reserve(count);
+			const double bessel = std::sqrt(static_cast<double>(count) / static_cast<double>(count - 1));
+			for (std::size_t i = 0; i < count; ++i) {
+				nr.push_back((ers[i] - meanR).norm() * bessel);
+				nt.push_back((ets[i] - meanT).norm() * bessel);
+			}
+			const double batchR = std::clamp(Median(nr) / 1.5382, cfg.sigR, kMaxNoiseFloorR);
+			const double batchT = std::clamp(Median(nt) / 1.5382, cfg.sigT, kMaxNoiseFloorT);
+			constexpr double kNoiseEwmaAlpha = 0.05;
+			estSigR_ = std::clamp(estSigR_ + kNoiseEwmaAlpha * (batchR - estSigR_), cfg.sigR, kMaxNoiseFloorR);
+			estSigT_ = std::clamp(estSigT_ + kNoiseEwmaAlpha * (batchT - estSigT_), cfg.sigT, kMaxNoiseFloorT);
+		}
 
 		static Mat6 PivotBlock(const Vec3& a, double varRot, double varPos)
 		{
@@ -351,10 +431,19 @@ namespace jointcal {
 			StaticInit(a, b, cand);
 			const Vec3 Y = Vec3::UnitY();
 			Vec3 y = cand.Rc * up;
-			y.normalize();
-			const Vec3 ax = y.cross(Y);
-			const double sn = ax.norm();
-			if (sn > 1e-12) cand.Rc = Exp(ax / sn * std::atan2(sn, y.dot(Y))) * cand.Rc;
+			const double yn = y.norm();
+			if (yn > 1e-12) {
+				y /= yn;
+				const Vec3 ax = y.cross(Y);
+				const double sn = ax.norm();
+				const double cs = y.dot(Y);
+				if (sn > 1e-12) {
+					cand.Rc = Exp(ax / sn * std::atan2(sn, cs)) * cand.Rc;
+				}
+				else if (cs < -0.999999) {
+					cand.Rc = Exp(Vec3::UnitX() * 3.14159265358979323846) * cand.Rc;
+				}
+			}
 			MedianTranslation(a, b, cand);
 			if (!Finite(cand) || !(varTilt > 0)) return false;
 			Mat6 Pxx = Mat6::Zero();
@@ -392,15 +481,16 @@ namespace jointcal {
 			return true;
 		}
 
-		void Predict(double dt, const Vec3& qbar)
+		void Predict(double dt, const Vec3& qbar, double mountNoiseScale = 1.0)
 		{
 			const Vec3 a = st_.Rc * qbar;
 			P_.block<6, 6>(0, 0) += PivotBlock(a, cfg.qRc * dt, cfg.qHead * dt);
 			if (!cfg.lockRelative) {
+				const double s = std::clamp(mountNoiseScale, 0.0, 1.0);
 				for (int i = 6; i < 9; ++i)
-					P_(i, i) += cfg.qXr * dt;
+					P_(i, i) += cfg.qXr * dt * s;
 				for (int i = 9; i < 12; ++i)
-					P_(i, i) += cfg.qXt * dt;
+					P_(i, i) += cfg.qXt * dt * s;
 			}
 		}
 
@@ -417,6 +507,7 @@ namespace jointcal {
 		bool TripsOnLatest(const State& cand, const Mat12& P) const
 		{
 			const Weights w = W();
+			const double thrScale = JumpThresholdScale();
 			Mat6x12 G = Mat6x12::Zero();
 			Vec6 gg = Vec6::Zero();
 			const Off nb = static_cast<Off>(hist_.size());
@@ -429,7 +520,7 @@ namespace jointcal {
 				G += H.topRows<6>();
 				gg += g.head<6>();
 				if (j == cfg.wins[wi]) {
-					if (Score(G, gg, P) > cfg.thr[wi]) return true;
+					if (Score(G, gg, P) > cfg.thr[wi] * thrScale) return true;
 					++wi;
 				}
 			}
@@ -447,12 +538,49 @@ namespace jointcal {
 
 		void AdoptMount(const MountCandidate& cand, double wald, bool physical)
 		{
-			st_ = cand.r.state;
+			bool refreshed = false;
+			const Off recent = std::min<Off>(4 * kBatchOff, static_cast<Off>(ring_.size()));
+			if (recent >= kBatchOff) {
+				const It b = ring_.end();
+				const It a = b - recent;
+				Vec3 meanEr = Vec3::Zero(), meanEt = Vec3::Zero();
+				Vec3 er = Vec3::Zero(), et = Vec3::Zero();
+				for (It it = a; it != b; ++it) {
+					Residual(*it, cand.r.state, er, et);
+					meanEr += er;
+					meanEt += et;
+				}
+				const double invN = 1.0 / static_cast<double>(recent);
+				const double driftRot = std::clamp(0.15 * kDeg + (meanEr * invN).norm(), 0.15 * kDeg, 2.5 * kDeg);
+				const double driftPos = std::clamp(0.002 + (meanEt * invN).norm(), 0.002, 0.040);
+				Mat12 Pprior = cand.P;
+				const Vec3 pivot = cand.r.state.Rc * MeanQ(a, b);
+				Pprior.block<6, 6>(0, 0) += PivotBlock(pivot, driftRot * driftRot, driftPos * driftPos);
+				Pprior = 0.5 * (Pprior + Pprior.transpose()).eval();
+				Eigen::LLT<Mat12> lprior(Pprior);
+				if (lprior.info() == Eigen::Success) {
+					const Mat12 priorInfo = lprior.solve(Mat12::Identity());
+					const State keepSt = st_;
+					const Mat12 keepP = P_;
+					st_ = cand.r.state;
+					if (Update(a, b, priorInfo, 3)) {
+						refreshed = true;
+					}
+					else {
+						st_ = keepSt;
+						P_ = keepP;
+					}
+				}
+			}
+			if (!refreshed) {
+				st_ = cand.r.state;
+				P_ = cand.P;
+			}
 			if (physical) verifiedMount_ = st_;
-			P_ = cand.P;
 			armed_ = false;
 			checkingSlip_ = false;
 			trusted_ = true;
+			sessionConfirmed_ = true;
 			hist_.clear();
 			jumpEvidence_ = 0;
 			job_.reset();
@@ -501,7 +629,6 @@ namespace jointcal {
 		template <typename Iter> static double FixedMountCost(const FilterConfig& cfg, Iter a, Iter b, int stride, State fit)
 		{
 			StaticInit(a, b, fit);
-			MedianTranslation(a, b, fit);
 			const Weights w = MakeWeights(cfg);
 			Mat12 H;
 			Vec12 g;
@@ -569,6 +696,7 @@ namespace jointcal {
 			}
 			armed_ = false;
 			trusted_ = true;
+			sessionConfirmed_ = true;
 			job_.reset();
 			ev_ = {FilterEvent::MountConfirm, cand.m, wald};
 			return true;
@@ -694,7 +822,7 @@ namespace jointcal {
 			const It b = ring_.end();
 			const It a = b - kBatchOff;
 			const double tNow = (b - 1)->t;
-			const double dt = hasPrev_ ? std::max(tNow - tPrev_, 0.0) : 0.0;
+			const double dt = hasPrev_ ? std::min(std::max(tNow - tPrev_, 0.0), kMaxStepDt) : 0.0;
 			tPrev_ = tNow;
 			hasPrev_ = true;
 			++batches_;
@@ -705,7 +833,10 @@ namespace jointcal {
 				}
 				return;
 			}
-			Predict(dt, MeanQ(a, b));
+			const double headTurn = BatchHeadTurn(a, b);
+			const bool softLockMount = trusted_ && sessionConfirmed_ && !armed_ && !checkingSlip_ && headTurn < 1.5 * kDeg &&
+			                           !BatchOffset(a, b, st_, 0.004, 0.5 * kDeg);
+			Predict(dt, MeanQ(a, b), softLockMount ? 0.25 : 1.0);
 			Mat12 H = Mat12::Zero();
 			Vec12 g = Vec12::Zero();
 			Accumulate(a, b, 1, st_, W(), H, g);
@@ -719,13 +850,14 @@ namespace jointcal {
 			std::size_t fired = cfg.wins.size(), wi = 0;
 			double firedStat = 0;
 			const std::size_t n = hist_.size();
+			const double thrScale = JumpThresholdScale();
 			for (std::size_t j = 1; j <= n && wi < cfg.wins.size(); ++j) {
 				const std::pair<Mat6x12, Vec6>& h = hist_[n - j];
 				G += h.first;
 				gg += h.second;
 				if (static_cast<int>(j) == cfg.wins[wi]) {
 					const double T = Score(G, gg, P_);
-					if (fired == cfg.wins.size() && T > cfg.thr[wi]) {
+					if (fired == cfg.wins.size() && T > cfg.thr[wi] * thrScale) {
 						fired = wi;
 						firedStat = T;
 					}
@@ -750,7 +882,10 @@ namespace jointcal {
 				}
 			}
 			Eigen::LLT<Mat12> lp(P_);
-			if (lp.info() != Eigen::Success || !Update(a, b, lp.solve(Mat12::Identity()), 1)) ok_ = false;
+			if (lp.info() != Eigen::Success || !Update(a, b, lp.solve(Mat12::Identity()), 1))
+				ok_ = false;
+			else
+				UpdateNoiseFloor(a, b);
 			if (trusted_ && !armed_ && !checkingSlip_ && batches_ % cfg.checkEvery == 0) {
 				State withVerifiedMount = st_;
 				withVerifiedMount.Rx = verifiedMount_.Rx;
@@ -768,7 +903,7 @@ namespace jointcal {
 			if (armed_ || checkingSlip_) AdvanceMountCheck();
 		}
 
-		bool have_ = false, armed_ = false, trusted_ = false, ok_ = true, hasPrev_ = false;
+		bool have_ = false, armed_ = false, trusted_ = false, sessionConfirmed_ = false, ok_ = true, hasPrev_ = false;
 		bool checkingSlip_ = false;
 		bool checkingRecentSlip_ = false;
 		int pending_ = 0;
@@ -777,6 +912,8 @@ namespace jointcal {
 		MountConsumption mountConsumption_, replayMountConsumption_;
 		bool replayMountTiming_ = false;
 		double tPrev_ = 0;
+		double estSigR_ = kNoiseFloorR;
+		double estSigT_ = kNoiseFloorT;
 		uint64_t generation_ = 0;
 		FilterEvent ev_;
 		State st_;

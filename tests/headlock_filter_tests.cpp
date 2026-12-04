@@ -1461,6 +1461,39 @@ namespace {
 		CHECK(peakStep <= 0.0502 + 1e-9 && peakTurn <= kBridgeRadiansPerSecond * kBridgeFrameSeconds + 1e-9);
 		CHECK(filter.Rebases() == 0 && !filter.Bridging());
 	}
+
+	void TestNegativeTimeSkewAndDeepPoseHistory()
+	{
+		PoseHistory<int> history;
+		for (int i = 0; i < 120; ++i) {
+			history.Push(1.0 + i * 0.001, i);
+		}
+		const auto* match = history.Nearest(1.0 + 0.099);
+		CHECK(match != nullptr && match->pose == 99);
+		const auto* older = history.Nearest(1.0 + 0.010);
+		CHECK(older != nullptr && older->pose == 10);
+
+		Filter f;
+		Params prm;
+		prm.tauLead = 0.0;
+		prm.settleSeconds = 0.05;
+		f.Configure(prm);
+		f.Reset();
+		const double omega = 100.0 * kDeg;
+		const double skew = -0.015;
+		for (int i = 0; i < 40; ++i) {
+			const double ta = 10.0 + i * 0.01;
+			const double tb = ta - skew;
+			Input in;
+			in.ta = ta;
+			in.tb = tb;
+			in.trackerOk = true;
+			in.hmd = {d::Exp({0.0, omega * ta, 0.0}), {0.0, 1.6, 0.0}};
+			in.tracker = {d::Exp({0.0, omega * tb, 0.0}), {0.0, 1.6, 0.0}};
+			f.Step(in);
+		}
+		CHECK(f.InnovationDeg() < 0.1);
+	}
 }
 
 static bool VerifyReturningMount()
@@ -1542,6 +1575,7 @@ int main()
 	TestOddInputs();
 	TestLongRunStaysFinite();
 	TestDeltaFrozenWhenHeldBitwise();
+	TestNegativeTimeSkewAndDeepPoseHistory();
 	if (failures == 0) std::printf("headlock filter tests passed\n");
 	return failures == 0 ? 0 : 1;
 }

@@ -5,6 +5,9 @@
 #include <Eigen/Dense>
 #include <openvr.h>
 
+#include <algorithm>
+#include <cmath>
+
 inline vr::HmdQuaternion_t operator*(const vr::HmdQuaternion_t& lhs, const vr::HmdQuaternion_t& rhs)
 {
 	return {(lhs.w * rhs.w) - (lhs.x * rhs.x) - (lhs.y * rhs.y) - (lhs.z * rhs.z),
@@ -25,7 +28,8 @@ inline Eigen::Vector3d AxisFromRotationMatrix3(const Eigen::Matrix3d& rot)
 
 inline double AngleFromRotationMatrix3(const Eigen::Matrix3d& rot)
 {
-	return acos((rot(0, 0) + rot(1, 1) + rot(2, 2) - 1.0) / 2.0);
+	const double c = std::clamp((rot(0, 0) + rot(1, 1) + rot(2, 2) - 1.0) / 2.0, -1.0, 1.0);
+	return std::acos(c);
 }
 
 inline Eigen::Vector4d QuaternionNear(const Eigen::Quaterniond& q, const Eigen::Vector4d& reference)

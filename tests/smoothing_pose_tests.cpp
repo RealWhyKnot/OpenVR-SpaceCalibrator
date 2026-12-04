@@ -88,7 +88,6 @@ namespace {
 		CHECK(Near(after.qRotation.z, before.qRotation.z));
 		for (int i = 0; i < 3; ++i) {
 			CHECK(Near(after.vecAngularVelocity[i], before.vecAngularVelocity[i]));
-			CHECK(Near(after.vecAngularAcceleration[i], before.vecAngularAcceleration[i]));
 		}
 		CHECK(Near(after.poseTimeOffset, before.poseTimeOffset));
 	}
@@ -104,6 +103,7 @@ namespace {
 		for (int i = 0; i < 3; ++i) {
 			CHECK(Near(pose.vecVelocity[i], raw.vecVelocity[i] * 0.25));
 			CHECK(Near(pose.vecAcceleration[i], raw.vecAcceleration[i] * 0.25));
+			CHECK(Near(pose.vecAngularAcceleration[i], raw.vecAngularAcceleration[i] * 0.25));
 		}
 	}
 
@@ -118,6 +118,7 @@ namespace {
 		for (int i = 0; i < 3; ++i) {
 			CHECK(Near(pose.vecVelocity[i], 0.0));
 			CHECK(Near(pose.vecAcceleration[i], 0.0));
+			CHECK(Near(pose.vecAngularAcceleration[i], 0.0));
 		}
 	}
 

@@ -1677,17 +1677,19 @@ namespace {
 		pose.poseIsValid = false;
 		submit(0, false);
 		pose.poseIsValid = true;
-		submit(1, true);
+		submit(0, true);
 		pose.deviceIsConnected = false;
-		submit(1, false);
+		submit(0, false);
 		pose.deviceIsConnected = true;
-		submit(2, true);
+		submit(1, true);
 		pose.vecPosition[0] += 0.083;
-		submit(3, true);
+		submit(2, true);
 		pose.vecPosition[0] += 0.013;
-		submit(3, true);
+		submit(2, true);
 		frame += 12;
-		submit(4, true);
+		submit(2, true);
+		frame += 50;
+		submit(3, true);
 	}
 
 	void TestDoubleRecenterOutputLimit()

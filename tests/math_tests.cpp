@@ -446,6 +446,60 @@ namespace {
 		}
 	}
 
+	void TestCtorAndClearInvariantsAndEdgeGuards()
+	{
+		CalibrationCalc freshCalc;
+		CHECK(!freshCalc.enableStaticRecalibration);
+
+		CalibrationContext ctx;
+		ctx.relativePosCalibrated = true;
+		ctx.Clear();
+		CHECK(!ctx.relativePosCalibrated);
+		Eigen::AffineCompact3d pose;
+		bool trusted = true;
+		CHECK(!ctx.MountSeed(false, pose, trusted));
+		CHECK(!trusted);
+
+		Eigen::Matrix3d over = Eigen::Matrix3d::Identity() * 1.0000001;
+		CHECK(std::isfinite(AngleFromRotationMatrix3(over)));
+		CHECK(AngleFromRotationMatrix3(over) == 0.0);
+
+		CalibrationCalc invalidOnly;
+		for (int i = 0; i < 12; ++i) {
+			Sample s;
+			s.valid = false;
+			invalidOnly.PushSample(s);
+		}
+		CHECK(!invalidOnly.ComputeOneshot(true));
+		CHECK(!invalidOnly.isValid());
+		CHECK(AllFinite(invalidOnly.Transformation()));
+
+		const Eigen::AffineCompact3d yawCal =
+		    Eigen::Translation3d(0.4, -0.1, 0.7) * Eigen::AngleAxisd(42.0 * EIGEN_PI / 180.0, Eigen::Vector3d::UnitY());
+		const Eigen::AffineCompact3d mount = Eigen::Translation3d(0.05, 0.02, -0.04) * Eigen::AffineCompact3d::Identity();
+		CalibrationCalc yawCalc;
+		yawCalc.solveTilt = false;
+		for (int i = 0; i < 40; ++i) {
+			const double theta = (90.0 * EIGEN_PI / 180.0) * (static_cast<double>(i) / 39.0);
+			const Eigen::AffineCompact3d ref = Eigen::Translation3d(0.2 * std::cos(theta), 1.5, 0.2 * std::sin(theta)) *
+			                                   Eigen::AngleAxisd(theta, Eigen::Vector3d::UnitX());
+			const Eigen::AffineCompact3d target = yawCal.inverse() * ref * mount;
+			yawCalc.PushSample(Sample(Pose(ref), Pose(target), i * 0.02));
+		}
+		CHECK(yawCalc.ComputeOneshot(false));
+		CHECK(MaxAbs(yawCalc.Transformation().linear() - yawCal.linear()) < 1e-6);
+
+		Scenario fly = MakeScenario(100, 77);
+		for (size_t i = 0; i < fly.samples.size(); i += 10) {
+			fly.samples[i].target.trans += Eigen::Vector3d(2.0, -2.0, 2.0);
+		}
+		CalibrationCalc flyCalc;
+		flyCalc.solveTilt = false;
+		PushAll(flyCalc, fly.samples);
+		CHECK(flyCalc.ComputeOneshot(true));
+		CHECK((flyCalc.Transformation().translation() - fly.calibration.translation()).norm() < 0.005);
+	}
+
 }
 
 int main()
@@ -471,6 +525,7 @@ int main()
 	TestPoseChecksStayInsideDeviceArray();
 	TestPruneLogsKeepsRecentFilesUnderTheSizeCap();
 	TestUpdateVersionEdges();
+	TestCtorAndClearInvariantsAndEdgeGuards();
 
 	if (failures == 0) {
 		std::printf("math_tests: all tests passed\n");

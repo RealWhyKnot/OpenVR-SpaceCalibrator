@@ -49,13 +49,6 @@ static double FiniteOr(const picojson::value& node, double fallback)
 	return value;
 }
 
-static float FloatOr(const picojson::value& node, float fallback)
-{
-	double value = 0.0;
-	if (!ReadFinite(node, value) || !FitsFloat(value)) return fallback;
-	return (float)value;
-}
-
 static bool BoolOr(const picojson::value& node, bool fallback)
 {
 	return node.is<bool>() ? node.get<bool>() : fallback;
@@ -140,16 +133,9 @@ static void VisitAlignmentParams(CalibrationContext& ctx, std::function<void(con
 	if (FitsFloat(tmp)) ctx.continuousCalibrationThreshold = (float)tmp;
 }
 
-static void LoadAlignmentParams(CalibrationContext& ctx, picojson::value& value)
+static void LoadAlignmentParams(CalibrationContext& ctx, picojson::value&)
 {
 	ctx.ResetConfig();
-
-	if (!value.is<picojson::object>()) {
-		return;
-	}
-	auto& obj = value.get<picojson::object>();
-
-	VisitAlignmentParams(ctx, [&](auto name, auto& param) { ReadFinite(obj[name], param); });
 }
 
 static picojson::object SaveAlignmentParams(CalibrationContext& ctx)
@@ -190,17 +176,9 @@ static void LoadSmoothingParams(CalibrationContext& ctx, picojson::value& value)
 		if (fingers["strength"].is<double>()) {
 			ctx.fingerSmoothing.strength = ClampStrength(fingers["strength"].get<double>());
 		}
-		double mask = 0.0;
-		if (ReadFinite(fingers["mask"], mask) && mask >= 0.0 && mask <= 65535.0) {
-			ctx.fingerSmoothing.fingerMask = (uint16_t)mask & protocol::kAllFingersMask;
-		}
-		if (fingers["per_finger"].is<picojson::array>()) {
-			auto& perFinger = fingers["per_finger"].get<picojson::array>();
-			for (size_t i = 0; i < perFinger.size() && i < 10; ++i) {
-				if (perFinger[i].is<double>()) {
-					ctx.fingerSmoothing.perFinger[i] = ClampStrength(perFinger[i].get<double>());
-				}
-			}
+		ctx.fingerSmoothing.fingerMask = protocol::kAllFingersMask;
+		for (int i = 0; i < 10; ++i) {
+			ctx.fingerSmoothing.perFinger[i] = 0;
 		}
 	}
 
@@ -255,13 +233,6 @@ static std::string RequireString(picojson::object& obj, const char* name)
 		throw std::runtime_error(std::string(name) + " is not a string");
 	}
 	return node.get<std::string>();
-}
-
-static CalibrationContext::Speed ClampSpeed(double value)
-{
-	if (value <= (double)CalibrationContext::FAST) return CalibrationContext::FAST;
-	if (value >= (double)CalibrationContext::VERY_SLOW) return CalibrationContext::VERY_SLOW;
-	return (CalibrationContext::Speed)(int)value;
 }
 
 namespace {
@@ -424,18 +395,18 @@ static void ParseProfile(CalibrationContext& ctx, std::istream& stream)
 	LoadAlignmentParams(ctx, obj["alignment_params"]);
 	LoadSmoothingParams(ctx, obj["smoothing"]);
 	ctx.quashTargetInContinuous = BoolOr(obj["quash_target_in_continuous"], false);
-	ctx.requireTriggerPressToApply = BoolOr(obj["require_trigger_press_to_apply"], false);
-	ctx.ignoreOutliers = BoolOr(obj["ignore_outliers"], false);
+	ctx.requireTriggerPressToApply = false;
+	ctx.ignoreOutliers = false;
 	ctx.continuousCalibrationOffset(0) = FiniteOr(obj["continuous_calibration_target_offset_x"], 0.0);
 	ctx.continuousCalibrationOffset(1) = FiniteOr(obj["continuous_calibration_target_offset_y"], 0.0);
 	ctx.continuousCalibrationOffset(2) = FiniteOr(obj["continuous_calibration_target_offset_z"], 0.0);
-	ctx.enableStaticRecalibration = BoolOr(obj["static_calibration"], ctx.enableStaticRecalibration);
-	ctx.jitterThreshold = FloatOr(obj["jitter_threshold"], ctx.jitterThreshold);
-	ctx.maxRelativeErrorThreshold = FloatOr(obj["max_relative_error_threshold"], ctx.maxRelativeErrorThreshold);
-	ctx.calibrationSpeed = ClampSpeed(FiniteOr(obj["calibration_speed"], CalibrationContext::FAST));
+	ctx.enableStaticRecalibration = false;
+	ctx.jitterThreshold = 3.0f;
+	ctx.maxRelativeErrorThreshold = 0.005f;
+	ctx.calibrationSpeed = CalibrationContext::FAST;
 	ctx.chaperone = LoadChaperone(obj["chaperone"]);
-	ctx.lockRelativePosition = BoolOr(obj["lock_relative_position"], false);
-	ctx.continuousUseFilter = BoolOr(obj["continuous_use_filter"], true);
+	ctx.lockRelativePosition = false;
+	ctx.continuousUseFilter = true;
 	ctx.calibrationMode = ModeOr(obj["calibration_mode"]);
 	ctx.filterMount = Eigen::AffineCompact3d::Identity();
 	ctx.filterMountTrusted = false;

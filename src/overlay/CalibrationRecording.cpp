@@ -226,6 +226,9 @@ namespace calrec {
 				PutFlag(out, flag);
 			PutNumber(out, continuity.driverBasisDeadline);
 			PutNumber(out, continuity.rebaseDeadline);
+			PutNumber(out, checkpoint.estSigR);
+			PutNumber(out, checkpoint.estSigT);
+			PutFlag(out, checkpoint.sessionConfirmed);
 		}
 
 		bool ReadFilterHistory(LineReader& reader, jointcal::FilterCheckpoint& checkpoint, CalibrationCalc::FilterContinuity& continuity)
@@ -287,7 +290,10 @@ namespace calrec {
 			if (!reader.AtEnd() && !reader.Flag(continuity.recoveringRebase)) return false;
 			if (!reader.AtEnd() && (!reader.Number(continuity.driverBasisDeadline) || !std::isfinite(continuity.driverBasisDeadline)))
 				return false;
-			if (!reader.AtEnd()) return reader.Number(continuity.rebaseDeadline) && std::isfinite(continuity.rebaseDeadline);
+			if (!reader.AtEnd() && (!reader.Number(continuity.rebaseDeadline) || !std::isfinite(continuity.rebaseDeadline))) return false;
+			if (!reader.AtEnd() && (!reader.Number(checkpoint.estSigR) || !std::isfinite(checkpoint.estSigR))) return false;
+			if (!reader.AtEnd() && (!reader.Number(checkpoint.estSigT) || !std::isfinite(checkpoint.estSigT))) return false;
+			if (!reader.AtEnd() && !reader.Flag(checkpoint.sessionConfirmed)) return false;
 			return true;
 		}
 

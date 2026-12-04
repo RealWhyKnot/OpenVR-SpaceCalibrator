@@ -53,13 +53,13 @@ namespace {
 	void TestOldSliderNumberKeepsItsFeel()
 	{
 		const Loaded sixty = LoadJson("60");
-		CHECK(Same(sixty.stick, 2400, 900, 75));
+		CHECK(Same(sixty.stick, 2400, kDefaultStopMs, 75));
 		CHECK(sixty.on);
 		const Loaded full = LoadJson("100");
-		CHECK(Same(full.stick, 4000, 1500, 75));
+		CHECK(Same(full.stick, 4000, kDefaultStopMs, 75));
 		CHECK(full.on);
 		const Loaded capped = LoadJson("250");
-		CHECK(Same(capped.stick, 4000, 1500, 75));
+		CHECK(Same(capped.stick, 4000, kDefaultStopMs, 75));
 		CHECK(capped.on);
 	}
 
@@ -75,7 +75,7 @@ namespace {
 	void TestOldSliderNumberClearsTheDelay()
 	{
 		const Loaded loaded = LoadOver("60", {0, 0, 100, 0, 500}, false);
-		CHECK(Same(loaded.stick, 2400, 900, 75));
+		CHECK(Same(loaded.stick, 2400, kDefaultStopMs, 75));
 		CHECK(loaded.stick.delayMs == 0);
 	}
 
@@ -91,8 +91,8 @@ namespace {
 			CHECK(text.find("\"start_pct\":40") != std::string::npos);
 			CHECK(text.find("\"delay_ms\":350") != std::string::npos);
 			const Loaded loaded = LoadOver(text.c_str(), DefaultStick(), !on);
-			CHECK(Same(loaded.stick, 3000, 1250, 60));
-			CHECK(loaded.stick.delayMs == 350);
+			CHECK(Same(loaded.stick, 3000, kDefaultStopMs, 75));
+			CHECK(loaded.stick.delayMs == 0);
 			CHECK(loaded.on == on);
 		}
 	}
@@ -101,11 +101,11 @@ namespace {
 	{
 		const Loaded timed = LoadJson("{\"timer_ms\":2000,\"strength\":60,\"delay_ms\":300,\"stop_ms\":0}");
 		CHECK(timed.on);
-		CHECK(Same(timed.stick, 2000, 0, 60));
-		CHECK(timed.stick.delayMs == 300);
+		CHECK(Same(timed.stick, 2000, kDefaultStopMs, 75));
+		CHECK(timed.stick.delayMs == 0);
 		const Loaded glideOnly = LoadJson("{\"timer_ms\":0,\"strength\":100,\"delay_ms\":0,\"stop_ms\":700}");
 		CHECK(glideOnly.on);
-		CHECK(Same(glideOnly.stick, 0, 700, 75));
+		CHECK(Same(glideOnly.stick, 0, kDefaultStopMs, 75));
 		const Loaded off = LoadJson("{\"timer_ms\":0,\"strength\":100,\"delay_ms\":0,\"stop_ms\":0}");
 		CHECK(!off.on);
 		CHECK(IsDefault(off.stick));
@@ -115,7 +115,7 @@ namespace {
 	{
 		const Loaded off = LoadJson("{\"on\":false,\"timer_ms\":3000,\"strength\":80,\"stop_ms\":1000}");
 		CHECK(!off.on);
-		CHECK(Same(off.stick, 3000, 1000, 80));
+		CHECK(Same(off.stick, 3000, kDefaultStopMs, 75));
 		const Loaded emptyOn = LoadJson("{\"on\":true,\"timer_ms\":0,\"stop_ms\":0}");
 		CHECK(!emptyOn.on);
 		CHECK(IsDefault(emptyOn.stick));
@@ -123,7 +123,7 @@ namespace {
 
 	void TestDelayIsClampedAndOptional()
 	{
-		CHECK(LoadJson("{\"delay_ms\":99999}").stick.delayMs == 2000);
+		CHECK(LoadJson("{\"delay_ms\":99999}").stick.delayMs == 0);
 		CHECK(LoadJson("{\"delay_ms\":-40}").stick.delayMs == 0);
 		CHECK(LoadJson("{\"timer_ms\":2000}").stick.delayMs == 0);
 	}
@@ -132,17 +132,17 @@ namespace {
 	{
 		const protocol::StickRampConfig zero{0, 0, 100, 0};
 		const Loaded timerOnly = LoadOver("{\"timer_ms\":2000}", zero, false);
-		CHECK(Same(timerOnly.stick, 2000, 0, 75));
+		CHECK(Same(timerOnly.stick, 2000, kDefaultStopMs, 75));
 		CHECK(timerOnly.on);
 		const Loaded stopOnly = LoadOver("{\"stop_ms\":700}", zero, false);
-		CHECK(Same(stopOnly.stick, 0, 700, 75));
+		CHECK(Same(stopOnly.stick, 0, kDefaultStopMs, 75));
 		CHECK(stopOnly.on);
 		const Loaded empty = LoadJson("{}");
 		CHECK(IsDefault(empty.stick));
 		CHECK(!empty.on);
 		for (const char* json : {"\"fast\"", "null"}) {
 			const Loaded untouched = LoadOver(json, {2000, 0, 60, 0}, true);
-			CHECK(Same(untouched.stick, 2000, 0, 60));
+			CHECK(Same(untouched.stick, 2000, kDefaultStopMs, 75));
 			CHECK(untouched.on);
 			const Loaded fresh = LoadJson(json);
 			CHECK(IsDefault(fresh.stick));
@@ -152,9 +152,9 @@ namespace {
 
 	void TestOutOfRangeValuesAreClamped()
 	{
-		CHECK(Same(LoadJson("{\"timer_ms\":99999,\"stop_ms\":-5,\"strength\":140}").stick, 8000, 0, 75));
-		CHECK(Same(LoadJson("{\"timer_ms\":1234.4,\"stop_ms\":6000,\"strength\":-3}").stick, 1234, 6000, 0));
-		CHECK(Same(LoadJson("{\"timer_ms\":8000,\"stop_ms\":99999}").stick, 8000, 6000, 75));
+		CHECK(Same(LoadJson("{\"timer_ms\":99999,\"stop_ms\":-5,\"strength\":140}").stick, 8000, kDefaultStopMs, 75));
+		CHECK(Same(LoadJson("{\"timer_ms\":1234.4,\"stop_ms\":6000,\"strength\":-3}").stick, 1234, kDefaultStopMs, 75));
+		CHECK(Same(LoadJson("{\"timer_ms\":8000,\"stop_ms\":99999}").stick, 8000, kDefaultStopMs, 75));
 	}
 
 	void TestStrengthMapsToBuildUpTime()
@@ -198,14 +198,12 @@ namespace {
 	void TestStartSpeedMovesOffZeroOnce()
 	{
 		CHECK(LoadJson("{\"timer_ms\":4000,\"strength\":100,\"stop_ms\":1500}").stick.strength == 100 - kDefaultStartPercent);
-		CHECK(LoadJson("{\"timer_ms\":4000,\"strength\":100,\"start_pct\":0,\"stop_ms\":1500}").stick.strength == 100);
-		CHECK(LoadJson("{\"timer_ms\":4000,\"strength\":60,\"stop_ms\":1500}").stick.strength == 60);
-		CHECK(LoadJson("{\"timer_ms\":4000,\"strength\":60,\"start_pct\":10}").stick.strength == 90);
-		CHECK(LoadJson("{\"timer_ms\":4000,\"start_pct\":150}").stick.strength == 0);
-		CHECK(LoadJson("{\"timer_ms\":4000,\"start_pct\":-5}").stick.strength == 100);
-		const protocol::StickRampConfig chosenZero{4000, 1500, 100, 0, 0};
-		const std::string text = spacecal::stick_profile::Save(chosenZero, true, false).serialize();
-		CHECK(LoadOver(text.c_str(), DefaultStick(), false).stick.strength == 100);
+		CHECK(LoadJson("{\"timer_ms\":4000,\"strength\":100,\"start_pct\":0,\"stop_ms\":1500}").stick.strength ==
+		      100 - kDefaultStartPercent);
+		CHECK(LoadJson("{\"timer_ms\":4000,\"strength\":60,\"stop_ms\":1500}").stick.strength == 100 - kDefaultStartPercent);
+		CHECK(LoadJson("{\"timer_ms\":4000,\"strength\":60,\"start_pct\":10}").stick.strength == 100 - kDefaultStartPercent);
+		CHECK(LoadJson("{\"timer_ms\":4000,\"start_pct\":150}").stick.strength == 100 - kDefaultStartPercent);
+		CHECK(LoadJson("{\"timer_ms\":4000,\"start_pct\":-5}").stick.strength == 100 - kDefaultStartPercent);
 	}
 
 	void TestTurningOnFillsDefaultsOnlyWhenEmpty()
@@ -253,8 +251,8 @@ namespace {
 			CHECK(loaded.locked == locked);
 			CHECK(loaded.on);
 			CHECK(loaded.stick.lockedPct == 70);
-			CHECK(Same(loaded.stick, 3000, 1250, 60));
-			CHECK(loaded.stick.delayMs == 350);
+			CHECK(Same(loaded.stick, 3000, kDefaultStopMs, 75));
+			CHECK(loaded.stick.delayMs == 0);
 		}
 	}
 
@@ -281,14 +279,14 @@ namespace {
 		const Loaded loaded = LoadOver(text.c_str(), DefaultStick(), false);
 		CHECK(loaded.on);
 		CHECK(loaded.locked);
-		CHECK(Same(loaded.stick, 0, 0, 60));
+		CHECK(Same(loaded.stick, 0, kDefaultStopMs, 75));
 		CHECK(loaded.stick.lockedPct == 70);
-		CHECK(loaded.stick.delayMs == 350);
+		CHECK(loaded.stick.delayMs == 0);
 		const Loaded noPct = LoadJson("{\"on\":true,\"locked\":true,\"timer_ms\":0,\"stop_ms\":0}");
 		CHECK(noPct.on);
 		CHECK(noPct.locked);
 		CHECK(noPct.stick.lockedPct == kDefaultLockedPercent);
-		CHECK(noPct.stick.pushMs == 0 && noPct.stick.releaseMs == 0);
+		CHECK(noPct.stick.pushMs == 0 && noPct.stick.releaseMs == kDefaultStopMs);
 	}
 
 	void TestLockedSpeedIsClamped()

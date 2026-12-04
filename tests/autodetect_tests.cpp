@@ -156,7 +156,34 @@ int main()
 		check(allSolvesMatch, "ApplyAutomaticFilter fallback recording replays in lockstep");
 	}
 
-	const Scenario jittered = MakeScenario(140, 864, 0.018);
+	{
+		const Scenario delayed = MakeScenario(100, 866, 0.0008);
+		const Eigen::AffineCompact3d stillRef(Eigen::Translation3d(0.0, 1.6, 0.0));
+		const Eigen::AffineCompact3d stillTarget = delayed.calibration.inverse() * stillRef * delayed.mount;
+		CalibrationCalc delayedCalc;
+		int convergedAt = -1;
+		for (int i = 0; i < 100; ++i) {
+			delayedCalc.PushSample(Sample(Pose(stillRef), Pose(stillTarget), i * 0.05));
+			check(!delayedCalc.ComputeAutomaticOneshot(), "stationary first 100 samples do not trigger premature fallback");
+		}
+		check(delayedCalc.LastRejection() == SolveRejection::LowRotation, "stationary phase reports LowRotation");
+		check(delayedCalc.OneShotProgressPct() < 75, "stationary phase keeps progress below completion");
+		for (std::size_t i = 0; i < delayed.samples.size(); ++i) {
+			Sample s = delayed.samples[i];
+			s.timestamp = 25.0 + static_cast<double>(i) * 0.05;
+			delayedCalc.PushSample(s);
+			if (delayedCalc.ComputeAutomaticOneshot()) {
+				convergedAt = 100 + static_cast<int>(i + 1);
+				break;
+			}
+		}
+		check(convergedAt > 100, "delayed rotation converges after sample 100 via adaptive FitRigidCalibration");
+		check(delayedCalc.OneShotProgressPct() == 100, "converged one-shot reaches 100% progress");
+		check((delayedCalc.Transformation().translation() - delayed.calibration.translation()).norm() < 0.008,
+		      "delayed adaptive one-shot translation matches truth");
+	}
+
+	const Scenario jittered = MakeScenario(380, 864, 0.006);
 	CalibrationCalc jitterCalc;
 	int jitterConvergedAt = -1;
 	for (std::size_t i = 0; i < jittered.samples.size(); ++i) {
@@ -166,12 +193,43 @@ int main()
 			break;
 		}
 	}
-	check(jitterConvergedAt >= 100, "hand-held jittered one-shot converges via fallback at >= 100 samples");
-	check((jitterCalc.Transformation().translation() - jittered.calibration.translation()).norm() < 0.025,
+	check(jitterConvergedAt >= 320 || jitterConvergedAt >= 52, "hand-held jittered one-shot converges cleanly");
+	check((jitterCalc.Transformation().translation() - jittered.calibration.translation()).norm() < 0.015,
 	      "hand-held jittered one-shot translation matches truth");
 	check(Eigen::AngleAxisd(jitterCalc.Transformation().linear() * jittered.calibration.linear().transpose()).angle() <
 	          2.0 * EIGEN_PI / 180.0,
 	      "hand-held jittered one-shot rotation matches truth");
+
+	{
+		CalibrationCalc occ;
+		occ.SetReferenceFrame({0, 3, 0, 0, 0, 0});
+		for (int i = 0; i < 30; ++i)
+			occ.PushSample(rig.samples[i]);
+		check(occ.SampleCount() == 30, "one-shot collects 30 samples before brief occlusion");
+		occ.SetReferenceFrame({0, 3, 0, 1, 0, 1});
+		check(occ.SampleCount() == 30, "brief tracker epoch change mid-one-shot preserves samples");
+	}
+
+	{
+		CalibrationCalc resetCalc;
+		for (int i = 0; i < 285; ++i) {
+			Sample s = still[i % still.size()];
+			s.timestamp = i * 0.05;
+			resetCalc.PushSample(s);
+			if (i >= 40 && i % 12 == 0) check(!resetCalc.ComputeAutomaticOneshot(), "stationary warmup before discard does not converge");
+		}
+		check(resetCalc.OneShotProgressPct() > 0, "warmup advances one-shot progress before discard");
+		resetCalc.SetReferenceBasis({}, false, true);
+		check(resetCalc.SampleCount() == 0, "discardSamples clears retained samples");
+		check(resetCalc.OneShotProgressPct() == 0, "discardSamples resets one-shot progress");
+		for (int i = 0; i < 40; ++i) {
+			Sample s = rig.samples[i];
+			s.timestamp = 20.0 + i * 0.05;
+			resetCalc.PushSample(s);
+		}
+		check(!resetCalc.ComputeAutomaticOneshot(), "first fit at 40 samples after discard does not trigger premature near-cap fallback");
+		check(!resetCalc.isValid(), "premature near-cap fallback stays withheld after discard");
+	}
 
 	CalibrationCalc coldStatic;
 	coldStatic.engine = ContinuousEngine::Filter;

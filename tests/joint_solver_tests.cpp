@@ -516,6 +516,53 @@ namespace {
 		CHECK(!jointcal::WellDetermined(js.begin(), js.end(), 1, noisy));
 	}
 
+	void TestGlobalInit360DegreeTurnWithOutliers()
+	{
+		const jointcal::Mat3 trueRc =
+		    (Eigen::AngleAxisd(1.1, Eigen::Vector3d::UnitY()) * Eigen::AngleAxisd(0.05, Eigen::Vector3d::UnitX())).toRotationMatrix();
+		const jointcal::Vec3 trueTc(0.6, -0.25, 0.9);
+		const jointcal::Mat3 trueRx = Eigen::AngleAxisd(2.2, Eigen::Vector3d(0.4, -0.7, 0.5).normalized()).toRotationMatrix();
+		const jointcal::Vec3 trueX(0.04, -0.09, 0.12);
+
+		for (double outlierFrac : {0.0, 0.15}) {
+			std::mt19937 rng(outlierFrac > 0.0 ? 702 : 701);
+			std::normal_distribution<double> gauss(0.0, 1.0);
+			std::uniform_real_distribution<double> uni(0.0, 1.0);
+			std::vector<jointcal::Sample> samples;
+			constexpr int N = 180;
+			samples.reserve(N);
+			for (int i = 0; i < N; ++i) {
+				const double yaw = 2.0 * EIGEN_PI * static_cast<double>(i) / static_cast<double>(N);
+				const double pitch = 0.45 * std::sin(2.0 * yaw);
+				const double roll = 0.25 * std::cos(3.0 * yaw);
+				jointcal::Sample s;
+				s.R = (Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitY()) * Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitX()) *
+				       Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitZ()))
+				          .toRotationMatrix();
+				s.p = jointcal::Vec3(0.4 * std::cos(yaw), 1.6 + 0.1 * std::sin(2.0 * yaw), 0.4 * std::sin(yaw));
+				s.Q = trueRc.transpose() * s.R * trueRx;
+				s.q = trueRc.transpose() * (s.R * trueX + s.p - trueTc);
+				s.t = i * 0.05;
+				if (outlierFrac > 0.0 && uni(rng) < outlierFrac) {
+					const Eigen::Vector3d axis(gauss(rng), gauss(rng), gauss(rng));
+					s.Q = jointcal::Exp(axis.normalized() * 0.8) * s.Q;
+					s.q += jointcal::Vec3(2.0, -1.5, 1.8);
+				}
+				samples.push_back(s);
+			}
+			jointcal::State initState;
+			CHECK(jointcal::GlobalInit(samples.begin(), samples.end(), 1, initState));
+			const double initErrDeg = RotErrorDeg(initState.Rc, trueRc);
+			CHECK(initErrDeg < 2.0);
+			const jointcal::SolveResult r = jointcal::JointSolve(samples);
+			CHECK(r.ok);
+			CHECK(RotErrorDeg(r.state.Rc, trueRc) < 0.1);
+			CHECK((r.state.tc - trueTc).norm() < 0.002);
+			CHECK(RotErrorDeg(r.state.Rx, trueRx) < 0.1);
+			CHECK((r.state.x - trueX).norm() < 0.002);
+		}
+	}
+
 }
 
 int main()
@@ -533,6 +580,7 @@ int main()
 	TestDegenerateMotionRejected();
 	TestRealisticHeadMotionAccepted();
 	TestWellDeterminedGuards();
+	TestGlobalInit360DegreeTurnWithOutliers();
 
 	if (failures == 0) {
 		std::printf("joint_solver_tests: all tests passed\n");

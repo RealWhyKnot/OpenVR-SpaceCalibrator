@@ -165,7 +165,7 @@ namespace spacecal {
 		static constexpr int kSettleBatches = 4;
 		static constexpr double kSettleSigmaRotDeg = 1.0;
 		static constexpr double kSettleSigmaPosMm = 30.0;
-		static constexpr double kSettleStepRotDeg = 0.1;
+		static constexpr double kSettleStepRotDeg = 0.05;
 		static constexpr double kSettleStepPosMm = 1.5;
 		static constexpr double kSlipRotDeg = 2.0;
 		static constexpr double kSlipPosMm = 15.0;
@@ -449,7 +449,10 @@ namespace spacecal {
 			const bool restart = o.restarted;
 			bool quiet = usable && !restart && havePrev_;
 			if (usable && havePrev_) {
-				const double stepMm = (o.calibration.translation() - prevCalibration_.translation()).norm() * 1000.0;
+				const Eigen::Vector3d point = (o.havePair && o.tracker.translation().allFinite())
+				                                  ? Eigen::Vector3d(o.tracker.translation())
+				                                  : Eigen::Vector3d(Eigen::Vector3d::Zero());
+				const double stepMm = (o.calibration * point - prevCalibration_ * point).norm() * 1000.0;
 				const double stepDeg = RotationDeg(o.calibration.rotation(), prevCalibration_.rotation());
 				quiet = quiet && stepMm <= kSettleStepPosMm && stepDeg <= kSettleStepRotDeg;
 			}
@@ -549,17 +552,17 @@ namespace spacecal {
 		{
 			const Eigen::AffineCompact3d sample = o.hmd * lockedMount_ * o.tracker.inverse();
 			if (!sample.matrix().allFinite()) return;
-			const Eigen::Quaterniond q(sample.rotation());
+			const Eigen::Quaterniond q = Eigen::Quaterniond(sample.rotation()).normalized();
 			if (impliedCount_ == 0) {
-				impliedRot_ = q.normalized();
+				impliedRot_ = q;
 				impliedPos_ = sample.translation();
 				impliedCount_ = 1;
 				impliedTime_ = o.time;
 				return;
 			}
-			const double dt = std::max(o.time - impliedTime_, 0.0);
+			const double dt = std::clamp(o.time - impliedTime_, 0.0, 1.0);
 			impliedTime_ = o.time;
-			const double a = std::clamp(dt / kImpliedTauSeconds, 0.0, 1.0);
+			const double a = 1.0 - std::exp(-dt / kImpliedTauSeconds);
 			impliedPos_ += a * (sample.translation() - impliedPos_);
 			impliedRot_ = impliedRot_.slerp(a, q).normalized();
 			++impliedCount_;

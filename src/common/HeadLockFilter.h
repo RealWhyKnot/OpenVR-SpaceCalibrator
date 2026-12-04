@@ -71,7 +71,7 @@ namespace spacecal::headlock {
 		}
 
 	private:
-		std::array<Entry, 16> entries_;
+		std::array<Entry, 128> entries_;
 		std::size_t next_ = 0, count_ = 0;
 	};
 
@@ -1066,7 +1066,7 @@ namespace spacecal::headlock {
 			}
 
 			const double age = rawPair.ta - in.tb;
-			const double clampedAge = age < 0.0 ? 0.0 : (age > 0.05 ? 0.05 : age);
+			const double clampedAge = age < -kPairSkewSeconds ? -kPairSkewSeconds : (age > 0.05 ? 0.05 : age);
 			const double shift = clampedAge - prm_.tauLead;
 			const Quat qbAl = detail::Mul(detail::Exp(detail::Scale(wb, shift)), qb);
 			const Vec3 pbAl = detail::Add(pb, detail::Scale(vb, shift));
@@ -1326,8 +1326,10 @@ namespace spacecal::headlock {
 		{
 			const Pose desired = result.out;
 			const Pose& previous = haveBridgeDesired_ ? bridgeDesired_ : motionDesired;
-			const Vec3 base = detail::Add(lastOutput_.p, detail::Sub(motionDesired.p, previous.p));
-			const Quat rotation = detail::Normalize(detail::Mul(lastOutput_.q, detail::Mul(detail::Conj(previous.q), motionDesired.q)));
+			const Quat carryRot = detail::Normalize(detail::Mul(lastOutput_.q, detail::Conj(previous.q)));
+			const Vec3 deltaPos = detail::Sub(motionDesired.p, previous.p);
+			const Vec3 base = detail::Add(lastOutput_.p, confirmedBridge_ ? detail::Rotate(carryRot, deltaPos) : deltaPos);
+			const Quat rotation = detail::Normalize(detail::Mul(carryRot, motionDesired.q));
 			const Vec3 residual = detail::Sub(base, desired.p);
 			const Vec3 turn = detail::Log(detail::Mul(rotation, detail::Conj(desired.q)));
 			const double metres = detail::Norm(residual), radians = detail::Norm(turn);

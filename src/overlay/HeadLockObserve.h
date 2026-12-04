@@ -30,7 +30,14 @@ namespace spacecal {
 			o.mount.translation() = state.x;
 			const jointcal::Mat12& P = filter.Covariance();
 			const double rot = std::max({P(0, 0), P(1, 1), P(2, 2)});
-			const double pos = std::max({P(3, 3), P(4, 4), P(5, 5)});
+			const Eigen::Vector3d headPoint = (pair && pair->valid && pair->target.trans.allFinite())
+			                                      ? Eigen::Vector3d(state.Rc * pair->target.trans)
+			                                      : Eigen::Vector3d(Eigen::Vector3d::Zero());
+			Eigen::Matrix<double, 3, 6> Ja;
+			Ja.leftCols<3>() = -jointcal::Hat(headPoint);
+			Ja.rightCols<3>() = Eigen::Matrix3d::Identity();
+			const Eigen::Matrix3d Phead = Ja * P.topLeftCorner<6, 6>() * Ja.transpose();
+			const double pos = std::max({Phead(0, 0), Phead(1, 1), Phead(2, 2)});
 			if (rot > 0.0 && std::isfinite(rot)) o.sigmaRotDeg = std::sqrt(rot) / jointcal::kDeg;
 			if (pos > 0.0 && std::isfinite(pos)) o.sigmaPosMm = std::sqrt(pos) * 1000.0;
 		}

@@ -859,6 +859,26 @@ namespace {
 		CHECK(!IsStickAxisPath(nullptr));
 	}
 
+	void TestStepPushGuardsZeroAcceleration()
+	{
+		AxisFilter filter;
+		filter.target = 1.0;
+		filter.input = 1.0;
+		filter.stage1 = 0.0;
+		filter.stage2 = 0.0;
+		const Ramp zeroHeld{4.0, 1.5, 0.0, 0.0, 1.0, 1.0};
+		StepPush(filter, 0.011, zeroHeld);
+		CHECK(std::isfinite(filter.stage2) && std::isfinite(filter.velocity));
+		CHECK(filter.stage2 == 1.0);
+
+		AxisFilter tiny;
+		tiny.target = 1e-320;
+		tiny.input = 1e-320;
+		const Ramp longPush{8.0, 1.5, 1.0, 0.0, 1.0, 1.0};
+		StepPush(tiny, 0.011, longPush);
+		CHECK(std::isfinite(tiny.stage2) && std::isfinite(tiny.velocity));
+	}
+
 }
 
 int main()
@@ -912,6 +932,7 @@ int main()
 	TestLockedTurnStopGlidesFromTheCap();
 	TestBuildUpOutputIsTheFilterItself();
 	TestStickPaths();
+	TestStepPushGuardsZeroAcceleration();
 
 	if (failures == 0) {
 		std::printf("stick_tests: all tests passed\n");

@@ -230,50 +230,140 @@ namespace jointcal {
 
 	template <typename It> bool GlobalInit(It first, It last, int stride, State& st)
 	{
-		Mat3 MR = Mat3::Zero(), MQ = Mat3::Zero();
-		int n = 0, i = 0;
-		for (It it = first; it != last; ++it, ++i) {
-			if (i % stride) continue;
-			MR += it->R;
-			MQ += it->Q;
-			++n;
+		std::vector<const Sample*> pts;
+		pts.reserve(static_cast<std::size_t>(std::distance(first, last)) / static_cast<std::size_t>(std::max(stride, 1)) + 1);
+		int idx = 0;
+		for (It it = first; it != last; ++it, ++idx) {
+			if (idx % stride) continue;
+			pts.push_back(&(*it));
 		}
+		const std::size_t n = pts.size();
 		if (n < 8) return false;
-		const Mat3 Rbar = ProjectSO3(MR), Qbar = ProjectSO3(MQ);
+
+		auto accumulatePairs = [&](double minAngle, Mat3& M, std::size_t& used) {
+			M.setZero();
+			used = 0;
+			auto consider = [&](std::size_t i, std::size_t j) {
+				const Vec3 wR = Log(pts[i]->R * pts[j]->R.transpose());
+				const Vec3 wQ = Log(pts[i]->Q * pts[j]->Q.transpose());
+				const double nr = wR.norm(), nq = wQ.norm();
+				if (!(nr > minAngle && nr < 2.7 && nq > minAngle && nq < 2.7)) return;
+				if (!(std::fabs(nr - nq) < 0.15 * std::max(nr, nq) + 0.05)) return;
+				M.noalias() += wR * wQ.transpose();
+				++used;
+			};
+			if (n <= 32) {
+				for (std::size_t i = 1; i < n; ++i) {
+					for (std::size_t j = 0; j < i; ++j)
+						consider(i, j);
+				}
+			}
+			else {
+				constexpr std::size_t kBaseLags[] = {1, 2, 4, 8, 16, 32};
+				for (std::size_t lag : kBaseLags) {
+					if (lag >= n) break;
+					for (std::size_t i = lag; i < n; ++i)
+						consider(i, i - lag);
+				}
+				const std::size_t quarter = n / 4;
+				if (quarter > 32 && quarter < n) {
+					for (std::size_t i = quarter; i < n; ++i)
+						consider(i, i - quarter);
+				}
+			}
+		};
+
 		Mat3 M = Mat3::Zero();
-		i = 0;
-		for (It it = first; it != last; ++it, ++i) {
-			if (i % stride) continue;
-			M += Log(it->R * Rbar.transpose()) * Log(it->Q * Qbar.transpose()).transpose();
-		}
+		std::size_t used = 0;
+		accumulatePairs(0.15, M, used);
+		if (used < 3) accumulatePairs(0.02, M, used);
+		if (used == 0) return false;
+
 		Eigen::JacobiSVD<Mat3> svd(M, Eigen::ComputeFullU | Eigen::ComputeFullV);
-		if (!(svd.singularValues()(1) > 1e-12 * n)) return false;
+		if (!(svd.singularValues()(1) > 1e-12 * static_cast<double>(used))) return false;
 		Mat3 D = Mat3::Identity();
 		D(2, 2) = (svd.matrixU() * svd.matrixV().transpose()).determinant() < 0 ? -1.0 : 1.0;
 		st.Rc = svd.matrixU() * D * svd.matrixV().transpose();
-		Mat3 MX = Mat3::Zero(), SR = Mat3::Zero();
-		Vec3 sd = Vec3::Zero(), sRd = Vec3::Zero();
-		i = 0;
-		for (It it = first; it != last; ++it, ++i) {
-			if (i % stride) continue;
-			MX += it->R.transpose() * st.Rc * it->Q;
-			const Vec3 d = it->p - st.Rc * it->q;
-			SR += it->R;
-			sd += d;
-			sRd += it->R.transpose() * d;
-		}
+
+		Mat3 MX = Mat3::Zero();
+		for (const Sample* s : pts)
+			MX.noalias() += s->R.transpose() * st.Rc * s->Q;
 		st.Rx = ProjectSO3(MX);
-		Mat6 A = Mat6::Zero();
-		A.block<3, 3>(0, 0) = n * Mat3::Identity();
-		A.block<3, 3>(0, 3) = -SR;
-		A.block<3, 3>(3, 0) = -SR.transpose();
-		A.block<3, 3>(3, 3) = n * Mat3::Identity();
-		Vec6 b = Vec6::Zero();
-		b.head<3>() = sd;
-		b.tail<3>() = -sRd;
-		const Vec6 sol = A.completeOrthogonalDecomposition().solve(b);
-		st.tc = sol.head<3>();
-		st.x = sol.tail<3>();
+
+		std::vector<double> rotErrs;
+		rotErrs.reserve(n);
+		for (const Sample* s : pts)
+			rotErrs.push_back(Log(st.Rx.transpose() * s->R.transpose() * st.Rc * s->Q).norm());
+		std::vector<double> rotErrsCopy = rotErrs;
+		const double rotGate = std::max(0.10, 2.5 * Median(rotErrsCopy));
+
+		Mat3 MXInlier = Mat3::Zero();
+		std::size_t rotInliers = 0;
+		for (std::size_t k = 0; k < n; ++k) {
+			if (rotErrs[k] <= rotGate) {
+				MXInlier.noalias() += pts[k]->R.transpose() * st.Rc * pts[k]->Q;
+				++rotInliers;
+			}
+		}
+		if (rotInliers >= 8) st.Rx = ProjectSO3(MXInlier);
+
+		auto solveTranslation = [&](const std::vector<bool>& mask, Vec3& tcOut, Vec3& xOut) {
+			Mat3 SR = Mat3::Zero();
+			Vec3 sd = Vec3::Zero(), sRd = Vec3::Zero();
+			std::size_t count = 0;
+			for (std::size_t k = 0; k < n; ++k) {
+				if (!mask[k]) continue;
+				const Sample* s = pts[k];
+				const Vec3 d = s->p - st.Rc * s->q;
+				SR += s->R;
+				sd += d;
+				sRd += s->R.transpose() * d;
+				++count;
+			}
+			if (count < 4) return false;
+			Mat6 A = Mat6::Zero();
+			A.block<3, 3>(0, 0) = static_cast<double>(count) * Mat3::Identity();
+			A.block<3, 3>(0, 3) = -SR;
+			A.block<3, 3>(3, 0) = -SR.transpose();
+			A.block<3, 3>(3, 3) = static_cast<double>(count) * Mat3::Identity();
+			Vec6 b = Vec6::Zero();
+			b.head<3>() = sd;
+			b.tail<3>() = -sRd;
+			const Vec6 sol = A.completeOrthogonalDecomposition().solve(b);
+			if (!sol.allFinite()) return false;
+			tcOut = sol.head<3>();
+			xOut = sol.tail<3>();
+			return true;
+		};
+
+		std::vector<bool> mask(n, true);
+		if (rotInliers >= 8) {
+			for (std::size_t k = 0; k < n; ++k)
+				mask[k] = rotErrs[k] <= rotGate;
+		}
+		if (!solveTranslation(mask, st.tc, st.x)) return false;
+
+		std::vector<double> transErrs;
+		transErrs.reserve(n);
+		for (const Sample* s : pts)
+			transErrs.push_back((s->R.transpose() * (st.Rc * s->q + st.tc - s->p) - st.x).norm());
+		std::vector<double> transErrsCopy = transErrs;
+		const double transGate = std::max(0.025, 2.5 * Median(transErrsCopy));
+		std::vector<bool> refinedMask(n, false);
+		std::size_t transInliers = 0;
+		for (std::size_t k = 0; k < n; ++k) {
+			if (mask[k] && transErrs[k] <= transGate) {
+				refinedMask[k] = true;
+				++transInliers;
+			}
+		}
+		if (transInliers >= 8) {
+			Vec3 tcRefined, xRefined;
+			if (solveTranslation(refinedMask, tcRefined, xRefined)) {
+				st.tc = tcRefined;
+				st.x = xRefined;
+			}
+		}
 		return Finite(st);
 	}
 
@@ -298,7 +388,7 @@ namespace jointcal {
 		for (; iters < maxIter;) {
 			++iters;
 			Mat12 Hd = H;
-			Hd.diagonal() += lambda * H.diagonal();
+			Hd.diagonal() += lambda * H.diagonal().cwiseMax(1e-6);
 			Eigen::LLT<Mat12> llt(Hd);
 			if (llt.info() != Eigen::Success || !Hd.allFinite()) {
 				lambda *= 10;
@@ -307,13 +397,17 @@ namespace jointcal {
 			}
 			const Vec12 d = -llt.solve(g);
 			if (!d.allFinite()) break;
+			const bool stepTiny = d.segment<3>(0).norm() < 1e-8 && d.segment<3>(3).norm() < 1e-8 && d.segment<3>(6).norm() < 1e-8 &&
+			                      d.segment<3>(9).norm() < 1e-8;
+			if (lambda <= 1e-2 && stepTiny) {
+				converged = true;
+				break;
+			}
 			State cand = st;
 			Retract(cand, d);
 			const double c2 = Cost(first, last, stride, cand, w);
 			if (c2 <= cost) {
 				st = cand;
-				const bool stepTiny = d.segment<3>(0).norm() < 1e-8 && d.segment<3>(3).norm() < 1e-8 && d.segment<3>(6).norm() < 1e-8 &&
-				                      d.segment<3>(9).norm() < 1e-8;
 				const bool flat = cost - c2 <= 1e-12 * std::max(cost, 1e-300);
 				cost = Accumulate(first, last, stride, st, w, H, g);
 				lambda = std::max(lambda * 0.1, 1e-10);
@@ -353,11 +447,11 @@ namespace jointcal {
 		else if (!GlobalInit(first, last, stride, r.state))
 			return r;
 		if (!Finite(r.state)) return r;
-		Weights w;
-		bool conv = Minimize(first, last, stride, r.state, w, 20, r.iterations, r.cost);
-		RobustScale(first, last, stride, r.state, r.sigR, r.sigT);
+		bool conv = false;
 		if (robust) {
-			for (int round = 0; round < 2; ++round) {
+			RobustScale(first, last, stride, r.state, r.sigR, r.sigT);
+			for (int round = 0; round < 3; ++round) {
+				Weights w;
 				w.sigR = r.sigR;
 				w.sigT = r.sigT;
 				w.huberK = huberK;
@@ -366,6 +460,11 @@ namespace jointcal {
 				r.iterations += it;
 				RobustScale(first, last, stride, r.state, r.sigR, r.sigT);
 			}
+		}
+		else {
+			Weights w;
+			conv = Minimize(first, last, stride, r.state, w, 20, r.iterations, r.cost);
+			RobustScale(first, last, stride, r.state, r.sigR, r.sigT);
 		}
 		r.converged = conv;
 		r.ok = conv && ValidState(r.state) && std::isfinite(r.cost) && std::isfinite(r.sigR) && std::isfinite(r.sigT);

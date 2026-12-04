@@ -24,47 +24,39 @@ namespace spacecal::stick_profile {
 	inline void Load(protocol::StickRampConfig& stick, bool& on, bool& locked, picojson::value& value)
 	{
 		locked = false;
+		bool emptyTimed = false;
 		if (value.is<double>()) {
 			const uint8_t legacy = ClampPercent(value.get<double>());
 			stick.pushMs = spacecal::stick::LegacyPushMs(legacy);
-			stick.releaseMs = spacecal::stick::LegacyReleaseMs(legacy);
-			stick.delayMs = 0;
-			stick.strength = (uint8_t)(100 - spacecal::stick_settings::kDefaultStartPercent);
-			on = true;
+			emptyTimed = stick.pushMs == 0;
+			on = !emptyTimed;
 		}
 		else if (value.is<picojson::object>()) {
 			auto& ramp = value.get<picojson::object>();
 			bool timed = false;
+			bool hasStop = false;
 			if (ramp["timer_ms"].is<double>()) {
 				stick.pushMs = ClampMs(ramp["timer_ms"].get<double>(), spacecal::stick::kMaxPushSeconds);
 				timed |= stick.pushMs > 0;
 			}
-			if (ramp["strength"].is<double>()) {
-				stick.strength = ClampPercent(ramp["strength"].get<double>());
-			}
-			if (ramp["delay_ms"].is<double>()) {
-				stick.delayMs = ClampMs(ramp["delay_ms"].get<double>(), spacecal::stick::kMaxDelaySeconds);
-			}
 			if (ramp["stop_ms"].is<double>()) {
-				stick.releaseMs = ClampMs(ramp["stop_ms"].get<double>(), spacecal::stick::kMaxReleaseSeconds);
-				timed |= stick.releaseMs > 0;
-			}
-			if (ramp["start_pct"].is<double>()) {
-				stick.strength = (uint8_t)(100 - ClampPercent(ramp["start_pct"].get<double>()));
-			}
-			else if (stick.strength == 100) {
-				stick.strength = (uint8_t)(100 - spacecal::stick_settings::kDefaultStartPercent);
+				hasStop = ClampMs(ramp["stop_ms"].get<double>(), spacecal::stick::kMaxReleaseSeconds) > 0;
+				timed |= hasStop;
 			}
 			on = ramp["on"].is<bool>() ? ramp["on"].get<bool>() : timed;
 			if (ramp["locked_pct"].is<double>()) {
 				stick.lockedPct = spacecal::stick_settings::ClampLockedPercent(ClampPercent(ramp["locked_pct"].get<double>()));
 			}
 			locked = ramp["locked"].is<bool>() && ramp["locked"].get<bool>();
+			emptyTimed = stick.pushMs == 0 && !hasStop;
 		}
+		stick.delayMs = 0;
+		stick.releaseMs = spacecal::stick_settings::kDefaultStopMs;
+		stick.strength = (uint8_t)(100 - spacecal::stick_settings::kDefaultStartPercent);
 		if (stick.lockedPct < spacecal::stick_settings::kMinLockedPercent || stick.lockedPct > 100) {
 			stick.lockedPct = (uint8_t)spacecal::stick_settings::kDefaultLockedPercent;
 		}
-		if (!locked && spacecal::stick_settings::IsEmpty(stick)) {
+		if (!locked && emptyTimed) {
 			stick = spacecal::stick_settings::DefaultStick();
 			on = false;
 			locked = false;

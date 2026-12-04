@@ -134,15 +134,15 @@ struct CalibrationContext
 
 	void ResetConfig()
 	{
-		alignmentSpeedParams.thr_rot_tiny = 0.49f * (EIGEN_PI / 180.0f);
+		alignmentSpeedParams.thr_rot_tiny = 0.25f * (EIGEN_PI / 180.0f);
 		alignmentSpeedParams.thr_rot_small = 0.5f * (EIGEN_PI / 180.0f);
 		alignmentSpeedParams.thr_rot_large = 5.0f * (EIGEN_PI / 180.0f);
 
-		alignmentSpeedParams.thr_trans_tiny = 0.98f / 1000.0;
+		alignmentSpeedParams.thr_trans_tiny = 0.5f / 1000.0;
 		alignmentSpeedParams.thr_trans_small = 1.0f / 1000.0;
 		alignmentSpeedParams.thr_trans_large = 20.0f / 1000.0;
 
-		alignmentSpeedParams.align_speed_tiny = 1.0f;
+		alignmentSpeedParams.align_speed_tiny = 0.85f;
 		alignmentSpeedParams.align_speed_small = 1.0f;
 		alignmentSpeedParams.align_speed_large = 2.0f;
 
@@ -199,7 +199,7 @@ struct CalibrationContext
 		enabled = false;
 		validProfile = false;
 		refToTargetPose = Eigen::AffineCompact3d::Identity();
-		relativePosCalibrated = true;
+		relativePosCalibrated = false;
 		filterMount = Eigen::AffineCompact3d::Identity();
 		filterMountTrusted = false;
 		mountHeadset = {};
@@ -332,6 +332,7 @@ inline void CancelCalibration()
 	CalCtx.state = CalibrationState::None;
 	CalCtx.RestoreSelectionBeforeCommit();
 	CalCtx.failureReason.clear();
+	CalCtx.activeBlocker.clear();
 	CalCtx.Log("Calibration cancelled\n");
 }
 

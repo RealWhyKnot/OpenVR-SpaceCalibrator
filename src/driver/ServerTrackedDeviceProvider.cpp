@@ -272,8 +272,13 @@ namespace {
 		if (t.updateTranslation && !(Finite(t.translation.v[0]) && Finite(t.translation.v[1]) && Finite(t.translation.v[2]))) {
 			return false;
 		}
-		if (t.updateRotation && !(Finite(t.rotation.w) && Finite(t.rotation.x) && Finite(t.rotation.y) && Finite(t.rotation.z))) {
-			return false;
+		if (t.updateRotation) {
+			if (!(Finite(t.rotation.w) && Finite(t.rotation.x) && Finite(t.rotation.y) && Finite(t.rotation.z))) {
+				return false;
+			}
+			const double norm = std::sqrt(t.rotation.w * t.rotation.w + t.rotation.x * t.rotation.x + t.rotation.y * t.rotation.y +
+			                              t.rotation.z * t.rotation.z);
+			if (!(norm > 1e-6)) return false;
 		}
 		if (t.updateScale && !(Finite(t.scale) && t.scale > 0.0)) return false;
 		return true;
@@ -289,29 +294,22 @@ ServerTrackedDeviceProvider::GetTransformDeltaSize(const protocol::AlignmentSpee
 	const auto src_pose = src * deviceWorldPose;
 	const auto target_pose = target * deviceWorldPose;
 
-	const auto trans_delta = (src_pose.translation - target_pose.translation).squaredNorm();
-	const auto rot_delta = src_pose.rotation.angularDistance(target_pose.rotation);
+	const double trans_delta = (src_pose.translation - target_pose.translation).norm();
+	const double rot_delta = src_pose.rotation.angularDistance(target_pose.rotation);
 
-	DeltaSize trans_level, rot_level;
-
-	if (trans_delta > alignmentSpeedParams.thr_trans_large)
-		trans_level = DeltaSize::LARGE;
-	else if (trans_delta > alignmentSpeedParams.thr_trans_small)
-		trans_level = DeltaSize::SMALL;
-	else
-		trans_level = DeltaSize::TINY;
-
-	if (rot_delta > alignmentSpeedParams.thr_rot_large)
-		rot_level = DeltaSize::LARGE;
-	else if (rot_delta > alignmentSpeedParams.thr_rot_small)
-		rot_level = DeltaSize::SMALL;
-	else
-		rot_level = DeltaSize::TINY;
-
-	if (trans_level == DeltaSize::TINY && rot_level == DeltaSize::TINY)
+	if (trans_delta <= alignmentSpeedParams.thr_trans_tiny && rot_delta <= alignmentSpeedParams.thr_rot_tiny) {
 		return DeltaSize::TINY;
-	else
-		return std::max(prior_delta, std::max(trans_level, rot_level));
+	}
+
+	DeltaSize level = DeltaSize::TINY;
+	if (trans_delta > alignmentSpeedParams.thr_trans_large || rot_delta > alignmentSpeedParams.thr_rot_large) {
+		level = DeltaSize::LARGE;
+	}
+	else if (trans_delta > alignmentSpeedParams.thr_trans_small || rot_delta > alignmentSpeedParams.thr_rot_small) {
+		level = DeltaSize::SMALL;
+	}
+
+	return std::max(prior_delta, level);
 }
 
 double ServerTrackedDeviceProvider::GetTransformRate(const protocol::AlignmentSpeedParams& alignmentSpeedParams, DeltaSize delta) const
@@ -326,14 +324,21 @@ double ServerTrackedDeviceProvider::GetTransformRate(const protocol::AlignmentSp
 void ServerTrackedDeviceProvider::BlendTransform(DeviceTransform& device, const IsoTransform& deviceWorldPose) const
 {
 	const double timestamp = blendClock ? blendClock() : ReadPerformanceTime();
-	double lerp = timestamp - device.lastPoll;
+	if (!device.hasLastPoll) {
+		device.lastPoll = timestamp;
+		device.hasLastPoll = true;
+		return;
+	}
+	const double rawDt = timestamp - device.lastPoll;
 	device.lastPoll = timestamp;
+	if (!(rawDt > 0.0) || !Finite(rawDt)) return;
 
-	lerp *= GetTransformRate(device.settings.alignment, device.currentRate);
-	if (lerp > 1.0) lerp = 1.0;
-	if (lerp < 0 || isnan(lerp)) lerp = 0;
+	const double dt = std::min(rawDt, 0.1);
+	const double rate = std::max(0.0, GetTransformRate(device.settings.alignment, device.currentRate));
+	const double alpha = 1.0 - std::exp(-rate * dt);
+	if (!(alpha > 0.0) || !Finite(alpha)) return;
 
-	device.transform = device.transform.interpolateAround(lerp, device.targetTransform, deviceWorldPose.translation);
+	device.transform = device.transform.interpolateAround(alpha, device.targetTransform, deviceWorldPose.translation);
 }
 
 void ServerTrackedDeviceProvider::ApplyTransform(DeviceTransform& device, vr::DriverPose_t& devicePose) const
@@ -915,6 +920,7 @@ void ServerTrackedDeviceProvider::ApplySmoothing(DeviceTransform& device, vr::Dr
 		devicePose.vecPosition[i] = device.filter.pos[i];
 		devicePose.vecVelocity[i] *= scale;
 		devicePose.vecAcceleration[i] *= scale;
+		devicePose.vecAngularAcceleration[i] *= scale;
 	}
 
 	const double rawRot[4] = {devicePose.qRotation.w, devicePose.qRotation.x, devicePose.qRotation.y, devicePose.qRotation.z};
@@ -942,7 +948,10 @@ void ServerTrackedDeviceProvider::SyncDeviceState(uint32_t openVRID, DeviceTrans
 	tf.quash = d.quash;
 	tf.scale = d.scale;
 	tf.targetTransform.translation = convert(d.translation);
-	tf.targetTransform.rotation = Eigen::Quaterniond(d.rotation[0], d.rotation[1], d.rotation[2], d.rotation[3]);
+	const Eigen::Quaterniond targetRot(d.rotation[0], d.rotation[1], d.rotation[2], d.rotation[3]);
+	const double targetRotNorm = targetRot.norm();
+	tf.targetTransform.rotation = (Finite(targetRotNorm) && targetRotNorm > 1e-6) ? Eigen::Quaterniond(targetRot.coeffs() / targetRotNorm)
+	                                                                              : Eigen::Quaterniond::Identity();
 	if (d.snapTranslationGen != tf.snapTranslationGen) {
 		tf.snapTranslationGen = d.snapTranslationGen;
 		tf.transform.translation = tf.targetTransform.translation;
@@ -961,10 +970,9 @@ void ServerTrackedDeviceProvider::NotePoseContinuity(DeviceTransform& device, co
                                                      protocol::PoseAdmission admission)
 {
 	namespace hl = spacecal::headlock;
+	constexpr double kTrackerOcclusionGapSeconds = 0.5;
 	if (admission != protocol::PoseAdmission::Ready) {
-		if (admission == protocol::PoseAdmission::RecoveringOrigin || !pose.deviceIsConnected ||
-		    (!hmd && (!pose.poseIsValid || pose.result != vr::TrackingResult_Running_OK)))
-			device.continuityInterrupted = true;
+		if (admission == protocol::PoseAdmission::RecoveringOrigin || !pose.deviceIsConnected) device.continuityInterrupted = true;
 		return;
 	}
 	const auto origin = HeadLockPose(toIsoWorldTransform(pose));
@@ -973,7 +981,7 @@ void ServerTrackedDeviceProvider::NotePoseContinuity(DeviceTransform& device, co
 	const double elapsed = QpcSeconds(now - device.lastReady);
 	const bool relocalized = !hmd && (hl::Distance(raw, device.lastRaw) > std::max(0.075, 3.0 * elapsed) ||
 	                                  hl::Turn(raw, device.lastRaw) > std::max(8.0 * hl::kDeg, 250.0 * hl::kDeg * elapsed));
-	const double gapSeconds = hmd ? hl::kGapSeconds : hl::kPairAgeSeconds;
+	const double gapSeconds = hmd ? hl::kGapSeconds : kTrackerOcclusionGapSeconds;
 	if (device.lastReady != 0 &&
 	    (device.continuityInterrupted || elapsed > gapSeconds || OriginDiscontinuous(origin, device.lastOrigin) || relocalized))
 		++device.continuityEpoch;
@@ -1037,9 +1045,11 @@ bool ServerTrackedDeviceProvider::HandleDevicePoseUpdated(uint32_t openVRID, vr:
 		pose.vecPosition[2] = -pose.vecWorldFromDriverTranslation[2];
 	}
 	else if (tf.enabled) {
-		pose.vecPosition[0] *= tf.scale;
-		pose.vecPosition[1] *= tf.scale;
-		pose.vecPosition[2] *= tf.scale;
+		for (int i = 0; i < 3; ++i) {
+			pose.vecPosition[i] *= tf.scale;
+			pose.vecVelocity[i] *= tf.scale;
+			pose.vecAcceleration[i] *= tf.scale;
+		}
 
 		auto deviceWorldPose = toIsoPose(pose);
 		tf.currentRate = GetTransformDeltaSize(settings.alignment, tf.currentRate, deviceWorldPose, tf.transform, tf.targetTransform);

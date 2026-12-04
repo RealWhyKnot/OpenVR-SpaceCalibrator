@@ -224,6 +224,30 @@ namespace {
 		CHECK(f.speedHat < 1e-6);
 	}
 
+	void TestIsotropicDiagonalMotionAndTrueDt()
+	{
+		const spacecal::OneEuroParams p = spacecal::ParamsFromStrength(80);
+		spacecal::PoseFilter f;
+		const double dt = 0.01;
+		const double dir[3] = {0.8, 0.6, 0.0};
+		for (int i = 0; i < 40; ++i) {
+			const double s = 0.01 * i;
+			const double pos[3] = {dir[0] * s, dir[1] * s, 0.0};
+			spacecal::Step(f, p, pos, dt);
+			if (i > 1) {
+				const double cross = std::fabs(f.pos[0] * dir[1] - f.pos[1] * dir[0]);
+				CHECK(cross < 1e-12);
+			}
+		}
+
+		spacecal::PoseFilter slow;
+		const double p0[3] = {0.0, 0.0, 0.0};
+		const double p1[3] = {0.1, 0.0, 0.0};
+		spacecal::Step(slow, p, p0, 0.1);
+		spacecal::Step(slow, p, p1, 0.1);
+		CHECK(slow.dxHat[0] <= 1.01);
+	}
+
 }
 
 int main()
@@ -239,6 +263,7 @@ int main()
 	TestRotationFollowsAFastTurn();
 	TestRotationReseedsAndRejectsBadInput();
 	TestRotationIgnoresQuaternionSign();
+	TestIsotropicDiagonalMotionAndTrueDt();
 	if (failures == 0) {
 		std::printf("all filter tests passed\n");
 	}
