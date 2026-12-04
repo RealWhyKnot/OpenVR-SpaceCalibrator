@@ -255,6 +255,9 @@ namespace vr {
 int main()
 {
 	try {
+		Require(ui::kDesktopWidth == 960 && ui::kDesktopHeight == 620, "desktop window default matches 960x620 geometry");
+		Require(ui::kDesktopMinWidth == 760 && ui::kDesktopMinHeight == 520, "desktop window floor matches 760x520 geometry");
+		Require(ui::kDashboardWidth == 1000 && ui::kDashboardHeight == 640, "dashboard texture matches 1000x640 geometry");
 		Require(InitGlfw(), "GLFW initializes for hidden presentation test");
 		glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
 		glfwWindowHint(GLFW_FOCUSED, GLFW_FALSE);

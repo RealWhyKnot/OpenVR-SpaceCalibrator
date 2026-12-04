@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "UiCommon.h"
+#include "Style.h"
 #include "Widgets.h"
 #include "Configuration.h"
 #include "Updater.h"
@@ -7,6 +8,8 @@
 
 #include <imgui/imgui.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -14,19 +17,17 @@ static std::string UpdateFailureNote(const std::string& error)
 {
 	int code = 0;
 	if (sscanf_s(error.c_str(), "request failed: %d", &code) == 1 && (code == 12002 || code == 12007 || code == 12029 || code == 12030)) {
-		return "Couldn't reach GitHub to check for updates. Check your internet connection, then press Check now. (error " +
-		       std::to_string(code) + ")";
+		return "Can't reach GitHub (error " + std::to_string(code) + "). Press Check now to retry.";
 	}
 	const std::string helper = "could not start the update helper: ";
 	if (error.rfind(helper, 0) == 0) {
-		return "The update installer couldn't start (error " + error.substr(helper.size()) +
-		       "). Press Check now to retry, or download it from GitHub releases.";
+		return "Update installer couldn't start (error " + error.substr(helper.size()) + "). Press Check now.";
 	}
 	const std::string write = "could not write ";
 	if (error.rfind(write, 0) == 0) {
-		return "Couldn't save the update helper to " + error.substr(write.size()) + ". Press Check now to try again.";
+		return "Couldn't save the update installer. Press Check now to retry.";
 	}
-	return "Update check failed (" + error + "). Press Check now to try again.";
+	return "Update check failed. Press Check now to retry.";
 }
 
 void DrawUpdatePrompt()
@@ -40,15 +41,15 @@ void DrawUpdatePrompt()
 		shown = true;
 	}
 
-	auto& io = ImGui::GetIO();
+	const ImGuiIO& io = ImGui::GetIO();
 	ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-	ImGui::SetNextWindowSize(ImVec2(620.0f, 0.0f), ImGuiCond_Always);
+	ImGui::SetNextWindowSize(ImVec2(std::min(560.0f, io.DisplaySize.x - 48.0f), 0.0f), ImGuiCond_Always);
 	const ImGuiWindowFlags flags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
 	                               ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize;
 	if (!ImGui::BeginPopupModal("Update available", nullptr, flags)) {
 		return;
 	}
-	ImGuiStyle& style = ImGui::GetStyle();
+	const ImGuiStyle& style = ImGui::GetStyle();
 	ImGui::Spacing();
 	ImGui::Text("Space Calibrator %s", UpdaterCtx.available.tag.c_str());
 	ImGui::TextDisabled("Installed: v" SPACECAL_VERSION_STRING " (" SPACECAL_CHANNEL ")");
@@ -58,7 +59,7 @@ void DrawUpdatePrompt()
 	ImGui::Separator();
 	ImGui::Spacing();
 	const ImVec2 button((ImGui::GetContentRegionAvail().x - style.ItemSpacing.x * 2.0f) / 3.0f, 0.0f);
-	if (ui::ActionButton("Later", ui::ActionKind::Secondary, button) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+	if (ui::ActionButton("Later", ui::ActionKind::Secondary, button) || ui::PopupEscapePressed()) {
 		UpdaterCtx.Later();
 		ImGui::CloseCurrentPopup();
 	}
@@ -78,42 +79,74 @@ void DrawUpdatePrompt()
 
 void DrawUpdatesPanel()
 {
-	const bool dev = UpdaterCtx.Channel() == spacecal::UpdateChannel::Dev;
+	const bool dev = UpdaterCtx.Channel() == spacecal::UpdateChannel::Dev && UpdaterCtx.state == UpdateState::Idle;
 	if (dev) {
 		ui::SectionHeading("Updates");
 		ImGui::TextDisabled("Update checks are off in development builds.");
+		return;
+	}
+
+	const ImGuiStyle& style = ImGui::GetStyle();
+	const float rowTop = ImGui::GetCursorPosY();
+	const float buttonHeight = ImGui::GetFrameHeight();
+	const float sectionHeight = ui::fontSection ? ui::fontSection->FontSize : ImGui::GetFontSize();
+	const float headingOffset = std::max(0.0f, std::floor((buttonHeight - sectionHeight) * 0.5f));
+	const float avail = ImGui::GetContentRegionAvail().x;
+	const float rowLeft = ImGui::GetCursorScreenPos().x;
+	const float rowRight = rowLeft + avail;
+
+	const float checkWidth = ImGui::CalcTextSize("Check now").x + style.FramePadding.x * 2.0f;
+	const bool available = UpdaterCtx.state == UpdateState::Available;
+	const float updateWidth = available ? ImGui::CalcTextSize("Update").x + style.FramePadding.x * 2.0f + style.ItemSpacing.x : 0.0f;
+	const float actionsWidth = checkWidth + updateWidth;
+
+	ImGui::PushFont(ui::fontSection);
+	const float headingWidth = ImGui::CalcTextSize("Updates").x;
+	ImGui::PopFont();
+	const bool sameLine = (rowRight - actionsWidth) >= (rowLeft + headingWidth + style.ItemSpacing.x);
+
+	if (sameLine) ImGui::SetCursorPosY(rowTop + headingOffset);
+	ui::SectionHeading("Updates");
+
+	if (sameLine) {
+		ImGui::SetCursorPosY(rowTop);
+		ui::SameLineAt(rowRight - actionsWidth);
+	}
+	ui::BeginDisabledLook(UpdaterCtx.state == UpdateState::Checking);
+	if (ui::ActionButton("Check now")) {
+		UpdaterCtx.StartCheck(true);
+	}
+	ui::EndDisabledLook();
+	if (available) {
+		ImGui::SameLine();
+		if (ui::ActionButton("Update", ui::ActionKind::Primary)) {
+			UpdaterCtx.Update();
+		}
+	}
+	if (sameLine) {
+		ImGui::SetCursorPosY(rowTop + buttonHeight + style.ItemSpacing.y);
+	}
+
+	if (ImGui::Checkbox("Check at startup", &UpdaterCtx.settings.checkOnStartup)) SaveUpdateSettings(UpdaterCtx.settings);
+	if (ImGui::Checkbox("Install automatically", &UpdaterCtx.settings.autoInstall)) SaveUpdateSettings(UpdaterCtx.settings);
+	ui::Tooltip("Updates install after SteamVR closes.");
+	if (UpdaterCtx.state == UpdateState::Failed) {
+		ui::Note("update_failed", ui::NoteTone::Error, UpdateFailureNote(UpdaterCtx.error).c_str());
+	}
+	else if (UpdaterCtx.state == UpdateState::Staged) {
+		ImGui::TextDisabled("Update installs on SteamVR exit.");
 	}
 	else {
-		ImGui::AlignTextToFramePadding();
-		ui::SectionHeading("Updates");
-		ImGui::SameLine();
-		ui::BeginDisabledLook(UpdaterCtx.state == UpdateState::Checking);
-		if (ui::ActionButton("Check now")) {
-			UpdaterCtx.StartCheck(true);
+		std::string status = UpdaterCtx.StatusText();
+		if (!status.empty()) {
+			const unsigned char first = static_cast<unsigned char>(status[0]);
+			if (first >= 'a' && first <= 'z') status[0] = static_cast<char>(first - ('a' - 'A'));
+			ImGui::PushStyleColor(ImGuiCol_Text, ui::Colors().textMuted);
+			ui::TextFit(status.c_str(), ImGui::GetContentRegionAvail().x);
+			ImGui::PopStyleColor();
 		}
-		ui::EndDisabledLook();
-		if (UpdaterCtx.state == UpdateState::Available) {
-			ImGui::SameLine();
-			if (ui::ActionButton("Update", ui::ActionKind::Primary)) {
-				UpdaterCtx.Update();
-			}
-		}
-		if (ImGui::Checkbox("Check at startup", &UpdaterCtx.settings.checkOnStartup)) SaveUpdateSettings(UpdaterCtx.settings);
-		if (ImGui::Checkbox("Install automatically", &UpdaterCtx.settings.autoInstall)) SaveUpdateSettings(UpdaterCtx.settings);
-		ui::Tooltip("Updates install after SteamVR closes.");
-		if (UpdaterCtx.state == UpdateState::Failed) {
-			ui::Note("update_failed", ui::NoteTone::Error, UpdateFailureNote(UpdaterCtx.error).c_str());
-		}
-		else {
-			std::string status = UpdaterCtx.StatusText();
-			if (!status.empty()) {
-				ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-				ui::TextWrapped("%s", status.c_str());
-				ImGui::PopStyleColor();
-			}
-		}
-		if (!UpdaterCtx.lastRunNote.empty()) {
-			ui::Note("update_last_run", ui::NoteTone::Pending, UpdaterCtx.lastRunNote.c_str());
-		}
+	}
+	if (!UpdaterCtx.lastRunNote.empty()) {
+		ui::Note("update_last_run", ui::NoteTone::Pending, UpdaterCtx.lastRunNote.c_str());
 	}
 }

@@ -13,40 +13,51 @@
 namespace ui {
 
 	namespace {
-		constexpr ImVec2 kNotePadding(kSectionGap, 6.0f);
+		constexpr ImVec2 kNotePadding(kSectionGap, 8.0f);
+		constexpr float kNoteAccentBarWidth = 3.0f;
 		constexpr float kProseEms = 34.0f;
 		constexpr std::string_view kEllipsis = "...";
 		std::string fitStorage;
 		std::string fitLabel;
+		ImVector<NoteTone> noteToneStack;
+		ImVector<bool> disabledLookStack;
 	}
 
-	const char* const kCalibrationSpeedTips[3] = {
-	    "Collects 100 samples, which takes at least 5 seconds. Continuous calibration works from the latest 100.",
-	    "Collects 250 samples, which takes at least 12.5 seconds. Continuous calibration works from the latest 250.",
-	    "Collects 500 samples, which takes at least 25 seconds. Continuous calibration works from the latest 500.",
-	};
-
-	bool BeginPanel(const char* id, float width)
+	bool BeginPanel(const char* id, float width, float minHeight)
 	{
-		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(kSectionGap, kPanelPaddingY));
+		if (minHeight > 0.0f) {
+			ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, minHeight), ImVec2(FLT_MAX, FLT_MAX));
+		}
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(kPanelPaddingX, kPanelPaddingY));
+		ImGui::PushStyleColor(ImGuiCol_ChildBg, Colors().bgSurface);
 		const bool open = ImGui::BeginChild(id, ImVec2(width, 0.0f),
 		                                    ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize,
 		                                    ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+		ImGui::PopStyleColor();
 		ImGui::PopStyleVar();
 		return open;
 	}
 
 	void EndPanel()
 	{
+		ImGui::PushStyleColor(ImGuiCol_Border, Colors().borderSubtle);
 		ImGui::EndChild();
+		ImGui::PopStyleColor();
 	}
 
-	void TextHeading(const char* text)
+	void TextHeading(const char* text, float rightActionHeight)
 	{
+		const float headingHeight = fontHeading ? fontHeading->FontSize : ImGui::GetFontSize();
+		if (rightActionHeight > headingHeight) {
+			const float offset = std::floor((rightActionHeight - headingHeight) * 0.5f);
+			ImGui::SetCursorPosY(ImGui::GetCursorPosY() + offset);
+		}
 		ImGui::PushFont(fontHeading);
 		ImGui::TextUnformatted(text);
 		ImGui::PopFont();
-		ImGui::Spacing();
+		if (rightActionHeight <= 0.0f) {
+			ImGui::Dummy(ImVec2(0.0f, 8.0f));
+		}
 	}
 
 	void SectionHeading(const char* text)
@@ -54,6 +65,13 @@ namespace ui {
 		ImGui::PushFont(fontSection);
 		ImGui::TextUnformatted(text);
 		ImGui::PopFont();
+	}
+
+	void Hairline()
+	{
+		ImGui::Dummy(ImVec2(0.0f, 4.0f));
+		ImGui::Separator();
+		ImGui::Dummy(ImVec2(0.0f, 4.0f));
 	}
 
 	void NextSectionColumn()
@@ -64,14 +82,57 @@ namespace ui {
 
 	bool ActionButton(const char* label, ActionKind kind, const ImVec2& size)
 	{
-		if (kind == ActionKind::Primary || (GImGui->CurrentItemFlags & ImGuiItemFlags_Disabled) != 0) return ImGui::Button(label, size);
-		const auto& colors = ImGui::GetStyle().Colors;
-		const bool destructive = kind == ActionKind::Destructive;
-		ImGui::PushStyleColor(ImGuiCol_Button, destructive ? ImVec4(0.43f, 0.20f, 0.22f, 1.0f) : colors[ImGuiCol_FrameBg]);
-		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, destructive ? ImVec4(0.51f, 0.24f, 0.26f, 1.0f) : colors[ImGuiCol_FrameBgHovered]);
-		ImGui::PushStyleColor(ImGuiCol_ButtonActive, destructive ? ImVec4(0.56f, 0.27f, 0.29f, 1.0f) : colors[ImGuiCol_FrameBgActive]);
+		if ((GImGui->CurrentItemFlags & ImGuiItemFlags_Disabled) != 0) return ImGui::Button(label, size);
+		const Palette& p = Colors();
+		if (kind == ActionKind::Primary) {
+			ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+			ImGui::PushStyleColor(ImGuiCol_Button, p.accent);
+			ImGui::PushStyleColor(ImGuiCol_ButtonHovered, p.accentHover);
+			ImGui::PushStyleColor(ImGuiCol_ButtonActive, p.accentActive);
+			ImGui::PushStyleColor(ImGuiCol_Text, p.textOnAccent);
+			const bool pressed = ImGui::Button(label, size);
+			ImGui::PopStyleColor(4);
+			ImGui::PopStyleVar();
+			return pressed;
+		}
+		if (kind == ActionKind::Destructive) {
+			ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+			ImGui::PushStyleColor(ImGuiCol_Button, p.danger);
+			ImGui::PushStyleColor(ImGuiCol_ButtonHovered, p.dangerHover);
+			ImGui::PushStyleColor(ImGuiCol_ButtonActive, p.dangerActive);
+			ImGui::PushStyleColor(ImGuiCol_Text, p.textOnAccent);
+			const bool pressed = ImGui::Button(label, size);
+			ImGui::PopStyleColor(4);
+			ImGui::PopStyleVar();
+			return pressed;
+		}
+		ImGui::PushStyleColor(ImGuiCol_Button, p.bgControl);
+		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, p.bgControlHover);
+		ImGui::PushStyleColor(ImGuiCol_ButtonActive, p.bgControlActive);
 		const bool pressed = ImGui::Button(label, size);
 		ImGui::PopStyleColor(3);
+		return pressed;
+	}
+
+	bool NavButton(const char* label, bool active, const ImVec2& size)
+	{
+		const Palette& p = Colors();
+		ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+		ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
+		ImGui::PushStyleColor(ImGuiCol_Button, active ? p.bgSurfaceRaised : ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, active ? p.bgControlHover : p.bgSurface);
+		ImGui::PushStyleColor(ImGuiCol_ButtonActive, active ? p.bgControlActive : p.bgSurfaceRaised);
+		ImGui::PushStyleColor(ImGuiCol_Text, active ? p.textPrimary : p.textNavInactive);
+		const bool pressed = ImGui::Button(label, size);
+		const ImVec2 rectMin = ImGui::GetItemRectMin();
+		const ImVec2 rectMax = ImGui::GetItemRectMax();
+		ImGui::PopStyleColor(4);
+		ImGui::PopStyleVar(2);
+		if (active) {
+			const float centerY = (rectMin.y + rectMax.y) * 0.5f;
+			ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(rectMin.x + 2.0f, centerY - 10.0f), ImVec2(rectMin.x + 5.0f, centerY + 10.0f),
+			                                          ImGui::GetColorU32(p.accentBright), 1.5f);
+		}
 		return pressed;
 	}
 
@@ -80,18 +141,42 @@ namespace ui {
 		return ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x;
 	}
 
-	bool CheckboxWithDescription(const char* label, const char* description, bool* value)
+	static ImGuiContext* popupStateContext = nullptr;
+	static int prevPopupFrame = -1;
+	static int prevOpenPopupDepth = 0;
+
+	void RecordPopupState()
 	{
-		bool changed = ImGui::Checkbox(label, value);
-		if (description && description[0]) {
-			const float indent = CheckboxLabelIndent();
-			ImGui::Indent(indent);
-			ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-			TextWrapped("%s", description);
-			ImGui::PopStyleColor();
-			ImGui::Unindent(indent);
-		}
-		return changed;
+		popupStateContext = GImGui;
+		prevPopupFrame = GImGui ? GImGui->FrameCount : -1;
+		prevOpenPopupDepth = GImGui ? GImGui->OpenPopupStack.Size : 0;
+	}
+
+	static int PrevOpenPopupDepth()
+	{
+		if (!GImGui || popupStateContext != GImGui || prevPopupFrame + 1 != GImGui->FrameCount) return 0;
+		return prevOpenPopupDepth;
+	}
+
+	bool AnyPopupOpenOrClosing()
+	{
+		return (GImGui && GImGui->OpenPopupStack.Size > 0) || PrevOpenPopupDepth() > 0;
+	}
+
+	bool PopupHasActiveChild()
+	{
+		return ImGui::IsAnyItemActive() || GImGui->OpenPopupStack.Size > GImGui->BeginPopupStack.Size ||
+		       PrevOpenPopupDepth() > GImGui->BeginPopupStack.Size;
+	}
+
+	bool PopupEscapePressed(bool hadActiveChild)
+	{
+		if (hadActiveChild) return false;
+		if (ImGui::IsAnyItemActive()) return false;
+		if (GImGui->OpenPopupStack.Size > GImGui->BeginPopupStack.Size) return false;
+		if (PrevOpenPopupDepth() > GImGui->BeginPopupStack.Size) return false;
+		if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) return false;
+		return ImGui::IsKeyPressed(ImGuiKey_Escape, false);
 	}
 
 	bool ConfirmPopup(const char* title, const char* text, const char* action, ActionKind kind)
@@ -113,7 +198,7 @@ namespace ui {
 			}
 			ImGui::SameLine();
 			if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-			if (ActionButton("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+			if (ActionButton("Cancel") || PopupEscapePressed()) {
 				ImGui::CloseCurrentPopup();
 			}
 			ImGui::EndPopup();
@@ -125,7 +210,7 @@ namespace ui {
 	{
 		if (!ImGui::IsItemHovered(flags)) return;
 		if (ImGui::BeginTooltip()) {
-			ImGui::PushFont(nullptr);
+			ImGui::PushFont(fontBody);
 			ImGui::PushTextWrapPos(ImGui::GetFontSize() * 20.0f);
 			ImGui::TextUnformatted(text);
 			ImGui::PopTextWrapPos();
@@ -153,18 +238,20 @@ namespace ui {
 
 	ImVec4 StatusColor(NoteTone tone)
 	{
+		const Palette& p = Colors();
 		switch (tone) {
-			case NoteTone::Ok: return ImVec4(0.44f, 0.86f, 0.53f, 1.0f);
-			case NoteTone::Pending: return ImVec4(1.0f, 0.76f, 0.40f, 1.0f);
-			case NoteTone::Error: return ImVec4(1.0f, 0.62f, 0.62f, 1.0f);
+			case NoteTone::Ok: return p.statusOk;
+			case NoteTone::Pending: return p.statusPending;
+			case NoteTone::Error: return p.statusError;
+			case NoteTone::Info: return p.statusInfo;
 		}
-		return ImGui::GetStyleColorVec4(ImGuiCol_Text);
+		return p.textPrimary;
 	}
 
 	ImVec4 NoteTint(NoteTone tone)
 	{
 		ImVec4 tint = StatusColor(tone);
-		tint.w = 0.16f;
+		tint.w = 0.12f;
 		return tint;
 	}
 
@@ -175,6 +262,7 @@ namespace ui {
 			ImGui::PopStyleVar();
 			return false;
 		}
+		noteToneStack.push_back(tone);
 		const float minRowHeight = minTextHeight > 0.0f ? minTextHeight + ImGui::GetStyle().CellPadding.y * 2.0f : 0.0f;
 		ImGui::TableNextRow(ImGuiTableRowFlags_None, minRowHeight);
 		ImGui::TableSetColumnIndex(0);
@@ -184,8 +272,14 @@ namespace ui {
 
 	void EndNote()
 	{
+		const NoteTone tone = noteToneStack.empty() ? NoteTone::Info : noteToneStack.back();
+		if (!noteToneStack.empty()) noteToneStack.pop_back();
 		ImGui::EndTable();
 		ImGui::PopStyleVar();
+		const ImVec2 rectMin = ImGui::GetItemRectMin();
+		const ImVec2 rectMax = ImGui::GetItemRectMax();
+		ImGui::GetWindowDrawList()->AddRectFilled(rectMin, ImVec2(rectMin.x + kNoteAccentBarWidth, rectMax.y),
+		                                          ImGui::GetColorU32(StatusColor(tone)));
 	}
 
 	void Note(const char* id, NoteTone tone, const char* text, std::span<const std::string> reserveFor)
@@ -202,26 +296,22 @@ namespace ui {
 		}
 	}
 
-	static ImVector<bool> disabledLookStack;
-
 	void BeginDisabledLook(bool disabled)
 	{
 		const bool push = disabled && (GImGui->CurrentItemFlags & ImGuiItemFlags_Disabled) == 0;
 		disabledLookStack.push_back(push);
 		if (push) {
-			const ImVec4 fill(0.16f, 0.18f, 0.21f, 1.0f);
-			const ImVec4 label(0.62f, 0.64f, 0.67f, 1.0f);
-			const ImVec4 border(0.45f, 0.47f, 0.50f, 1.0f);
+			const Palette& p = Colors();
 			ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 1.0f);
 			ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
-			ImGui::PushStyleColor(ImGuiCol_Button, fill);
-			ImGui::PushStyleColor(ImGuiCol_ButtonHovered, fill);
-			ImGui::PushStyleColor(ImGuiCol_ButtonActive, fill);
-			ImGui::PushStyleColor(ImGuiCol_FrameBg, fill);
-			ImGui::PushStyleColor(ImGuiCol_Text, label);
-			ImGui::PushStyleColor(ImGuiCol_Border, border);
-			ImGui::PushStyleColor(ImGuiCol_CheckMark, label);
-			ImGui::PushStyleColor(ImGuiCol_SliderGrab, label);
+			ImGui::PushStyleColor(ImGuiCol_Button, p.bgDisabled);
+			ImGui::PushStyleColor(ImGuiCol_ButtonHovered, p.bgDisabled);
+			ImGui::PushStyleColor(ImGuiCol_ButtonActive, p.bgDisabled);
+			ImGui::PushStyleColor(ImGuiCol_FrameBg, p.bgDisabled);
+			ImGui::PushStyleColor(ImGuiCol_Text, p.textDisabled);
+			ImGui::PushStyleColor(ImGuiCol_Border, p.borderSubtle);
+			ImGui::PushStyleColor(ImGuiCol_CheckMark, p.textDisabled);
+			ImGui::PushStyleColor(ImGuiCol_SliderGrab, p.textDisabled);
 		}
 		ImGui::BeginDisabled(disabled);
 	}
@@ -354,6 +444,11 @@ namespace ui {
 		ImGui::SetCursorScreenPos(ImVec2(screenX, ImGui::GetCursorScreenPos().y));
 	}
 
+	void CardGap()
+	{
+		ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (kSectionGap - ImGui::GetStyle().ItemSpacing.y));
+	}
+
 	void GroupGap()
 	{
 		ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y));
@@ -368,4 +463,5 @@ namespace ui {
 		ImGui::PopStyleVar();
 		return open;
 	}
+
 }

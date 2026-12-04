@@ -11,13 +11,6 @@ inline constexpr ImGuiWindowFlags bareWindowFlags = ImGuiWindowFlags_NoTitleBar 
                                                     ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
                                                     ImGuiWindowFlags_NoCollapse;
 
-inline void TextWithWidth(const char* label, const char* text, float width)
-{
-	ImGui::BeginChild(label, ImVec2(width, ImGui::GetTextLineHeightWithSpacing()));
-	ImGui::TextUnformatted(text);
-	ImGui::EndChild();
-}
-
 void DrawUpdatePrompt();
 void DrawUpdatesPanel();
 void DrawRawPoseTable();
@@ -29,14 +22,15 @@ void DrawLearnPage();
 void DrawAboutPage();
 void DrawBaseStationsPage();
 void CCal_DrawSettings();
+void OpenSavedCalibrationEditor();
 void BuildProfileEditor();
 const VRState& LoadVRState();
 void InvalidateVRStateCache();
 void BuildSystemSelection(const VRState& state);
 void BuildDeviceSelections(const VRState& state);
+void DrawIdentifyDevicesButton();
 DeviceSelection CalibrationDeviceSelection(const VRState& state, bool oneShot, bool running);
 void BeginChooseDevices(const DeviceSelection& selection);
 void UseChosenDevices();
 void ResetChosenDevices();
-void CommitDeviceSelection();
 void TickIdentifyPulses();

@@ -9,10 +9,11 @@
 
 namespace ui {
 
-	bool BeginPanel(const char* id, float width = 0.0f);
+	bool BeginPanel(const char* id, float width = 0.0f, float minHeight = 0.0f);
 	void EndPanel();
-	void TextHeading(const char* text);
+	void TextHeading(const char* text, float rightActionHeight = 0.0f);
 	void SectionHeading(const char* text);
+	void Hairline();
 	void NextSectionColumn();
 
 	enum class ActionKind
@@ -23,19 +24,23 @@ namespace ui {
 	};
 
 	bool ActionButton(const char* label, ActionKind kind = ActionKind::Secondary, const ImVec2& size = {});
+	bool NavButton(const char* label, bool active, const ImVec2& size);
 	float CheckboxLabelIndent();
-	bool CheckboxWithDescription(const char* label, const char* description, bool* value);
 	bool ConfirmPopup(const char* title, const char* text, const char* action, ActionKind kind = ActionKind::Primary);
+	void RecordPopupState();
+	bool PopupHasActiveChild();
+	bool PopupEscapePressed(bool hadActiveChild = false);
+	bool AnyPopupOpenOrClosing();
 	void Tooltip(const char* text, ImGuiHoveredFlags flags = 0);
 	float ProseWidth(float availWidth);
 	void TextWrapped(const char* fmt, ...) IM_FMTARGS(1);
-	extern const char* const kCalibrationSpeedTips[3];
 
 	enum class NoteTone
 	{
 		Ok,
 		Pending,
 		Error,
+		Info,
 	};
 
 	ImVec4 StatusColor(NoteTone tone);
@@ -55,6 +60,7 @@ namespace ui {
 	bool BeginComboFit(const char* id, const char* preview, ImGuiComboFlags flags = 0);
 	bool ComboFit(const char* id, int* current, std::span<const char* const> items);
 	void SameLineAt(float screenX);
+	void CardGap();
 	void GroupGap();
 	bool TreeNode(const char* label, ImGuiTreeNodeFlags flags = 0);
 
