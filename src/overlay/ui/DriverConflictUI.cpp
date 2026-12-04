@@ -1,5 +1,7 @@
 #include "stdafx.h"
 #include "UiCommon.h"
+#include "Presentation.h"
+#include "Style.h"
 #include "Widgets.h"
 #include "DriverConflictState.h"
 #include "VRSession.h"
@@ -22,9 +24,9 @@ namespace {
 		ShellExecuteW(nullptr, L"explore", widePath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 	}
 
-	void DisabledWrapped(const std::string& text)
+	void MutedWrapped(const std::string& text)
 	{
-		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+		ImGui::PushStyleColor(ImGuiCol_Text, ui::Colors().textMuted);
 		ui::TextWrapped("%s", text.c_str());
 		ImGui::PopStyleColor();
 	}
@@ -44,10 +46,9 @@ namespace {
 	{
 		for (size_t i = 0; i < ctx.report.rivals.size(); ++i) {
 			const spacecal::RivalDriver& rival = ctx.report.rivals[i];
-			DisabledWrapped(rival.path);
+			MutedWrapped(rival.path);
 			if (rival.kind == spacecal::RivalKind::RuntimeFolder) {
-				ui::TextWrapped("SteamVR loads this one from its folder, so it can't be unregistered. Remove or rename the folder, or "
-				                "delete it from Settings.");
+				ui::TextWrapped("SteamVR loads this copy from its folder. Remove or rename that folder.");
 				ImGui::PushID(static_cast<int>(i));
 				if (ui::ActionButton("Open folder")) {
 					OpenInExplorer(rival.path);
@@ -63,14 +64,12 @@ namespace {
 		ui::NoteTone tone = ui::NoteTone::Pending;
 		switch (ctx.staleFix) {
 			case spacecal::StaleDriverFix::None: return;
-			case spacecal::StaleDriverFix::PendingOnClose: text = "A newer build is staged. It goes in when SteamVR closes."; break;
+			case spacecal::StaleDriverFix::PendingOnClose: text = "A newer build is staged. It installs when SteamVR closes."; break;
 			case spacecal::StaleDriverFix::LoadsOnRestart:
-				text = "SteamVR is running a Space Calibrator driver from another build. The matching one is already installed and loads "
-				       "next time SteamVR starts.";
+				text = "SteamVR is running an older driver build. Restart SteamVR to load the matching copy.";
 				break;
 			case spacecal::StaleDriverFix::NeedsInstall:
-				text = "SteamVR is running a Space Calibrator driver from another build, and the installed one doesn't match this app "
-				       "either. Close SteamVR and reinstall Space Calibrator. If you built it from source, run build.ps1 again.";
+				text = "SteamVR is running a different driver build. Close SteamVR and reinstall Space Calibrator.";
 				tone = ui::NoteTone::Error;
 				break;
 		}
@@ -80,9 +79,10 @@ namespace {
 			                  ctx.builds.loaded.empty() ? "unknown" : ctx.builds.loaded.c_str(),
 			                  ctx.builds.onDisk.empty() ? "unknown" : ctx.builds.onDisk.c_str(), ctx.builds.app.c_str());
 		}
+		ui::CardGap();
 	}
 
-} // namespace
+}
 
 void DrawDriverConflictPanel()
 {
@@ -93,64 +93,61 @@ void DrawDriverConflictPanel()
 	if (!blocking && ctx.dismissed) return;
 
 	const auto tone = blocking ? ui::NoteTone::Error : ui::NoteTone::Pending;
-	ImGui::PushStyleColor(ImGuiCol_Text, ui::StatusColor(tone));
-	ui::SectionHeading(blocking ? "Wrong Space Calibrator driver" : "Another Space Calibrator driver is installed");
-	ImGui::PopStyleColor();
-
-	if (blocking && ctx.report.ownDriverStale) {
-		ui::TextWrapped("SteamVR's driver is from a different build than this app. Close SteamVR and reinstall, or rerun install.ps1 "
-		                "if you built from source.");
-		const std::string dll = ctx.OwnDriverDllPath();
-		if (!dll.empty()) {
-			const std::string stamp = ctx.OwnDriverDllStamp();
-			if (!stamp.empty()) {
-				DisabledWrapped(DriverDateLine(stamp));
-			}
-			DisabledWrapped(dll);
-		}
-	}
-	else if (blocking) {
-		ui::TextWrapped("A different Space Calibrator driver is registered with SteamVR and answered first, so calibration can't run.");
-		DrawRivals(ctx);
-		if (!ctx.report.ownRegistered) {
-			ui::TextWrapped("This copy isn't registered either. After the other driver is gone, reinstall, or run install.ps1 if you "
-			                "built from source.");
-		}
-	}
-	else {
-		ui::TextWrapped("A second Space Calibrator driver is registered with SteamVR. It works now, but if the other driver answers "
-		                "after a reconnect, calibration breaks.");
-		DrawRivals(ctx);
-	}
-
-	if (blocking && !VRSess.statusText.empty()) {
-		DisabledWrapped(VRSess.statusText);
-	}
-
-	if (ctx.fixQueued) {
-		ui::TextWrapped("Queued. The other driver is unregistered once SteamVR closes.");
-	}
-	else if (ctx.report.CanUnregister()) {
-		if (ui::ActionButton("Unregister the other driver", ui::ActionKind::Primary)) {
-			ctx.QueueUnregister();
-		}
-		if (ImGui::IsItemHovered(0)) {
-			ImGui::SetTooltip("Takes it out of SteamVR's driver list once SteamVR closes. No files are deleted and no administrator "
-			                  "rights are needed.");
-		}
-		if (!blocking) {
-			ImGui::SameLine();
-			if (ui::ActionButton("Not now")) {
-				ctx.dismissed = true;
-			}
-		}
-	}
-
-	if (!ctx.fixError.empty()) {
-		ImGui::PushStyleColor(ImGuiCol_Text, ui::StatusColor(ui::NoteTone::Error));
-		ui::TextWrapped("%s", ctx.fixError.c_str());
+	if (ui::BeginNote("driver_conflict_card", tone)) {
+		ImGui::PushStyleColor(ImGuiCol_Text, ui::StatusColor(tone));
+		ui::SectionHeading(blocking ? "Wrong Space Calibrator driver" : "Another Space Calibrator driver is installed");
 		ImGui::PopStyleColor();
+
+		if (blocking && ctx.report.ownDriverStale) {
+			ui::TextWrapped("SteamVR's driver is from another build. Close SteamVR and reinstall Space Calibrator.");
+			const std::string dll = ctx.OwnDriverDllPath();
+			if (!dll.empty()) {
+				const std::string stamp = ctx.OwnDriverDllStamp();
+				if (!stamp.empty()) MutedWrapped(DriverDateLine(stamp));
+				MutedWrapped(dll);
+			}
+		}
+		else if (blocking) {
+			ui::TextWrapped("Another Space Calibrator driver answered SteamVR first, so calibration cannot run.");
+			DrawRivals(ctx);
+			if (!ctx.report.ownRegistered) {
+				ui::TextWrapped("Reinstall Space Calibrator after removing the other driver.");
+			}
+		}
+		else {
+			ui::TextWrapped("A second Space Calibrator driver is registered. Unregister it so calibration stays reliable.");
+			DrawRivals(ctx);
+		}
+
+		if (blocking && !VRSess.statusText.empty()) {
+			MutedWrapped(VRSess.statusText);
+		}
+
+		if (ctx.fixQueued) {
+			ui::TextWrapped("Queued. The other driver unregisters when SteamVR closes.");
+		}
+		else if (ctx.report.CanUnregister()) {
+			ImGui::Spacing();
+			if (ui::ActionButton("Unregister the other driver", ui::ActionKind::Primary)) {
+				ctx.QueueUnregister();
+			}
+			ui::Tooltip("Removes it from SteamVR's driver list when SteamVR closes. No files are deleted.");
+			if (!blocking) {
+				ImGui::SameLine();
+				if (ui::ActionButton("Not now")) {
+					ctx.dismissed = true;
+				}
+			}
+		}
+
+		if (!ctx.fixError.empty()) {
+			ImGui::PushStyleColor(ImGuiCol_Text, ui::StatusColor(ui::NoteTone::Error));
+			ui::TextWrapped("%s", ctx.fixError.c_str());
+			ImGui::PopStyleColor();
+		}
+
+		ui::EndNote();
 	}
 
-	ImGui::Spacing();
+	ui::CardGap();
 }

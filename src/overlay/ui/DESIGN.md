@@ -1,15 +1,41 @@
-# Space Calibrator
+# Space Calibrator UI
 
-VR users open the dashboard to align tracking spaces or restore a headset tracker. The desktop uses the same ImGui pages in a resizable window.
+VR users open Space Calibrator on desktop or inside the SteamVR dashboard to align mixed tracking spaces, manage base stations, and tune tracker smoothing.
 
-Keep the dark desktop style. The navigation bar keeps all six pages one click away. Use icons with the labels when they fit and mark the current destination with an underline. Each destination opens at its heading. The footer shows the SteamVR connection and the installed version.
+Direction: crisp, quiet dark desktop utility with cool-slate tinted neutrals, flat elevated cards, and one clear primary action per screen.
 
-The desktop opens at 900 × 480 and can shrink to 720 × 472. The dashboard has its own 1000 × 480 texture and larger controls, with a fitted mirror while it is open. At wider desktop sizes the work area is centered and capped at 1040 pixels. Keep the work at the top and let users choose how much desktop space to give the window.
+## Geometry and Shell
 
-Calibration puts the reference and tracker beside mode, status and the main action when the body has at least 768 pixels. Below that width the devices sit next to each other above the controls. Choose devices stays at the top in both layouts. The status reserves room for recovery instructions and progress so the action stays in place from detection through calibration. Long device names use an ellipsis with a full-name tooltip.
+- Desktop window: `960 x 620` default, `760 x 520` minimum, resizable.
+- VR dashboard texture: `1000 x 640`, with an aspect-preserving mirror in the desktop window while the dashboard is open.
+- Left navigation rail: full window height, `208 px` on desktop and `224 px` in VR (`bgRail`, `1 px` right border `borderSubtle`). Shows the app title, primary pages (`Calibration`, `Base stations`, `Smoothing`, `Settings`), a hairline divider, reference pages (`Learn`, `About`), and a bottom pinned footer with SteamVR connection status, version (or staged update notice), and `VR dashboard active` in overlay mode.
+- Active navigation item: `bgSurfaceRaised` fill with a `3 x 20 px` rounded `accentBright` left bar.
+- Main content pane (`content`): fills remaining width and full window height with `24 x 20 px` padding (`16 x 16 px` below `600 px` pane width) and caps inner page width at `920 px` on wide windows.
 
-Base stations puts shared power controls at the top and shows each station's status and controls in the list. Open channel choices or power automation when needed. Smoothing keeps tracker and finger controls together beside joystick acceleration. Sliders stop at 272 pixels for trackers and fingers and 240 pixels for sticks.
+## Typography, Spacing, and Radii
 
-Settings puts tracking and saved calibration beside play area bounds and updates. Saved calibration edits open in a dialog. Diagnostic controls sit below both columns, with raw poses opening across the full width. The Settings and Smoothing grids stack below 648 pixels of body width. Learn groups task guides and keeps a way back to the guide list. About shows the version, contributors and license.
+Two pre-rasterized Inter + Material Icons font sets avoid scaling blur:
 
-Style.cpp defines the palette, Inter at 22 pixels for text, 24 for sections and 30 for page headings. The page shell uses 16-pixel horizontal padding. Main controls are 40 pixels high on desktop and 42 in the dashboard. Use the shared ImGui widgets and Material glyphs. Blue marks the main action or selected mode, gray marks secondary actions, and red marks destructive confirmations.
+- Desktop (`runningInOverlay == false`): `13 px` small, `16 px` body (+ `16 px` merged icons, `GlyphOffset(0, 2)`), `19 px` section, `24 px` page heading. `FramePadding(12, 8)` produces `32 px` controls. Scrollbar `12 px`.
+- VR dashboard (`runningInOverlay == true`): `15 px` small, `18 px` body (+ `18 px` merged icons, `GlyphOffset(0, 2.5)`), `21 px` section, `26 px` page heading. `FramePadding(14, 9)` produces `36 px` controls. Scrollbar `16 px`.
+- Spacing steps: `4, 8, 12, 16, 24 px` (`ItemSpacing = 8`, `kSectionGap = 16`, `kPanelPadding = 16`).
+- Radii: `8 px` cards and popups, `6 px` controls and nav items, `4 px` slider grabs.
+
+## Color Tokens (`ui::Colors()` in `Style.h` / `Style.cpp`)
+
+No page or widget hardcodes `ImVec4` colors; every surface, border, text, and status color reads from `ui::Colors()`:
+
+- Surfaces: `bgRail` `#101318`, `bgCanvas` `#151920`, `bgSurface` `#1B2029`, `bgSurfaceRaised` `#222833`, `bgSunken` `#12161C`, `bgControl` `#252C38` (hover `#2E3645`, active `#364052`), `bgDisabled` `#181D25`.
+- Borders: `borderSubtle` `#2A313E` (cards, hairlines, rail edge), `borderControl` `#616E84` (`3.15:1` on `bgSurface` for inputs, checkboxes, and secondary buttons).
+- Text: `textPrimary` `#EDF1F7`, `textNavInactive` `#B8C1D1`, `textMuted` `#9AA5B8` (`>= 5.5:1` on all surfaces), `textDisabled` `#8893A6`, `textOnAccent` `#F8FAFC`.
+- Accent and focus: `accent` `#2563C8` (hover `#2E70DB`, active `#1D51A8`), `accentBright` `#5898FF` (active rail bar, focus ring `ImGuiCol_NavHighlight`, checkmarks, slider grabs).
+- Semantic status: `statusOk` `#4ADE80` (`statusOkFill` `#1B6B3A`), `statusPending` `#F6BD52`, `statusError` `#F87C7C`, `statusInfo` `#6BA6FF`, `danger` `#9E2A32` (hover `#B5333C`, active `#872229`).
+
+## Screens
+
+- **Calibration**: Header with right-aligned `Choose devices`; Devices card (2 equal columns with model, tracking status, and system/serial line); Calibration Mode & Action card (sunken segmented `One-Shot | Continuous | Head-Lock` control with neutral raised active state, 1-line summary, reserved-height tone-tinted status banner with determinate progress and blocker guidance, sole Primary CTA + inline `Head-Lock options`); compact Active Alignment summary card with 1-click `Edit`. `Choose devices` opens centered with 2-column space pickers, bordered 5-row lists, and `Identify devices`.
+- **Base stations**: Header with `Wake all` (Primary) and `Sleep all` / `Standby all` (Secondary); conditional channel conflict banner; calm empty/BLE-off card; card per station with responsive Power + Tools button row and `36 x 36 px` rounded-square 8x2 channel picker; inline `Power automation` card below stations (enabling auto-enables wake, sleep on exit, and standby when none were set).
+- **Smoothing**: Two cards: Tracker & Index finger smoothing (2 equal columns `>= 440 px`) and Joystick acceleration (Left stick | Right stick `>= 440 px` with consistent `BeginDisabledLook`).
+- **Settings**: Conditional driver conflict card; matched-height 2-column grid (`>= 600 px`) with Tracking (tucked `Playspace overrides` disclosure) + Saved calibration on the left and Play area bounds + Updates on the right; full-width Diagnostics & Maintenance card with `Debug logs`, `Show raw poses`, and one unified `Reset offsets & smoothing` button (resets offsets, scale, and smoothing). `Edit saved calibration` opens centered with a 3-column grid including `Playspace scale` (`%.4f`).
+- **Learn**: Desktop master-detail split (`196 px` topic card + article card `>= 560 px`, stacked below) showing the selected guide immediately with concise steps.
+- **About**: Three cards: App header card (version tag and 9-word tagline), Runtime status card (2x2 live metadata: `SteamVR`, `Driver`, `Profile`, `Updates`), and Credits & License card (2 columns `>= 440 px`, stacked below).

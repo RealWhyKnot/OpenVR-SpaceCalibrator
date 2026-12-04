@@ -260,6 +260,20 @@ namespace {
 		AutomationState fresh;
 		CHECK(EvaluateAutomation(fresh, false, true, noWake) == AutomationAction::None);
 		CHECK(EvaluateAutomation(fresh, true, false, noWake) == AutomationAction::None);
+
+		AutomationSettings defaults;
+		SetPowerManagementEnabled(defaults, true);
+		CHECK(defaults.powerManagement && defaults.wakeOnStart && defaults.sleepOnExit && defaults.useStandby);
+
+		SetPowerManagementEnabled(defaults, false);
+		CHECK(!defaults.powerManagement && defaults.wakeOnStart && defaults.sleepOnExit && defaults.useStandby);
+
+		AutomationSettings custom;
+		custom.wakeOnStart = true;
+		custom.sleepOnExit = false;
+		custom.useStandby = false;
+		SetPowerManagementEnabled(custom, true);
+		CHECK(custom.powerManagement && custom.wakeOnStart && !custom.sleepOnExit && !custom.useStandby);
 	}
 
 	void TestStartupWake()

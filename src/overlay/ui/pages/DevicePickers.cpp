@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "AutoDetectController.h"
 #include "ui/UiCommon.h"
+#include "ui/Style.h"
 #include "ui/Widgets.h"
 #include "AppWindow.h"
 #include "Calibration.h"
@@ -97,9 +98,9 @@ namespace {
 
 	void PlaceholderCombo(const char* id, const char* preview)
 	{
-		ImGui::BeginDisabled();
+		ui::BeginDisabledLook(true);
 		if (ui::BeginComboFit(id, preview)) ImGui::EndCombo();
-		ImGui::EndDisabled();
+		ui::EndDisabledLook();
 	}
 
 	const char* StandbyLabel(const StandbyDevice& device)
@@ -135,98 +136,108 @@ void BuildSystemSelection(const VRState& state)
 {
 	DeviceSelection& selection = PendingSelection();
 
-	ImGuiStyle& style = ImGui::GetStyle();
-	float paneWidth = (ImGui::GetWindowContentRegionWidth() - style.ItemSpacing.x) * 0.5f;
+	ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(6.0f, 4.0f));
+	if (ImGui::BeginTable("SystemSelection", 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX)) {
+		ImGui::TableNextRow();
+		ImGui::TableSetColumnIndex(0);
+		ImGui::TextDisabled("Reference space");
+		ImGui::TableSetColumnIndex(1);
+		ImGui::TextDisabled("Target space");
 
-	TextWithWidth("ReferenceSystemLabel", "Reference space", paneWidth);
-	ImGui::SameLine();
-	TextWithWidth("TargetSystemLabel", "Target space", paneWidth);
-
-	if (state.trackingSystems.empty()) {
-		ImGui::PushItemWidth(paneWidth);
-		PlaceholderCombo("##ReferenceTrackingSystem", "No devices");
-		ImGui::SameLine();
-		PlaceholderCombo("##TargetTrackingSystem", "No devices");
-		ImGui::PopItemWidth();
-		return;
-	}
-
-	int currentReferenceSystem = -1;
-	int currentTargetSystem = -1;
-	int firstReferenceSystemNotTargetSystem = -1;
-
-	static std::vector<const char*> referenceSystems;
-	static std::vector<const char*> referenceSystemsUi;
-	referenceSystems.clear();
-	referenceSystemsUi.clear();
-	for (const std::string& str : state.trackingSystems) {
-		if (str == selection.referenceTrackingSystem) {
-			currentReferenceSystem = (int)referenceSystems.size();
+		ImGui::TableNextRow();
+		if (state.trackingSystems.empty()) {
+			ImGui::TableSetColumnIndex(0);
+			ImGui::SetNextItemWidth(-FLT_MIN);
+			PlaceholderCombo("##ReferenceTrackingSystem", "No devices");
+			ImGui::TableSetColumnIndex(1);
+			ImGui::SetNextItemWidth(-FLT_MIN);
+			PlaceholderCombo("##TargetTrackingSystem", "No devices");
+			ImGui::EndTable();
+			ImGui::PopStyleVar();
+			return;
 		}
-		else if (firstReferenceSystemNotTargetSystem == -1 && str != selection.targetTrackingSystem) {
-			firstReferenceSystemNotTargetSystem = (int)referenceSystems.size();
-		}
-		referenceSystems.push_back(str.c_str());
-		referenceSystemsUi.push_back(GetPrettyTrackingSystemName(str));
-	}
 
-	if (currentReferenceSystem == -1 && selection.referenceTrackingSystem == "") {
-		if (CalCtx.state == CalibrationState::ContinuousStandby) {
-			auto iter = std::find(state.trackingSystems.begin(), state.trackingSystems.end(), selection.referenceStandby.trackingSystem);
-			if (iter != state.trackingSystems.end()) {
-				currentReferenceSystem = (int)(iter - state.trackingSystems.begin());
+		int currentReferenceSystem = -1;
+		int currentTargetSystem = -1;
+		int firstReferenceSystemNotTargetSystem = -1;
+
+		static std::vector<const char*> referenceSystems;
+		static std::vector<const char*> referenceSystemsUi;
+		referenceSystems.clear();
+		referenceSystemsUi.clear();
+		for (const std::string& str : state.trackingSystems) {
+			if (str == selection.referenceTrackingSystem) {
+				currentReferenceSystem = (int)referenceSystems.size();
+			}
+			else if (firstReferenceSystemNotTargetSystem == -1 && str != selection.targetTrackingSystem) {
+				firstReferenceSystemNotTargetSystem = (int)referenceSystems.size();
+			}
+			referenceSystems.push_back(str.c_str());
+			referenceSystemsUi.push_back(GetPrettyTrackingSystemName(str));
+		}
+
+		if (currentReferenceSystem == -1 && selection.referenceTrackingSystem.empty()) {
+			if (CalCtx.state == CalibrationState::ContinuousStandby) {
+				auto iter =
+				    std::find(state.trackingSystems.begin(), state.trackingSystems.end(), selection.referenceStandby.trackingSystem);
+				if (iter != state.trackingSystems.end()) {
+					currentReferenceSystem = (int)(iter - state.trackingSystems.begin());
+				}
+			}
+			else {
+				currentReferenceSystem = firstReferenceSystemNotTargetSystem;
 			}
 		}
-		else {
-			currentReferenceSystem = firstReferenceSystemNotTargetSystem;
+
+		ImGui::TableSetColumnIndex(0);
+		ImGui::SetNextItemWidth(-FLT_MIN);
+		ui::ComboFit("##ReferenceTrackingSystem", &currentReferenceSystem, referenceSystemsUi);
+
+		if (currentReferenceSystem != -1 && currentReferenceSystem < (int)referenceSystems.size()) {
+			AssignIfDifferent(selection.referenceTrackingSystem, referenceSystems[currentReferenceSystem]);
+			if (selection.referenceTrackingSystem == selection.targetTrackingSystem) selection.targetTrackingSystem.clear();
 		}
-	}
 
-	ImGui::PushItemWidth(paneWidth);
-	ui::ComboFit("##ReferenceTrackingSystem", &currentReferenceSystem, referenceSystemsUi);
-
-	if (currentReferenceSystem != -1 && currentReferenceSystem < (int)referenceSystems.size()) {
-		AssignIfDifferent(selection.referenceTrackingSystem, referenceSystems[currentReferenceSystem]);
-		if (selection.referenceTrackingSystem == selection.targetTrackingSystem) selection.targetTrackingSystem.clear();
-	}
-
-	if (selection.targetTrackingSystem == "") {
-		if (CalCtx.state == CalibrationState::ContinuousStandby) {
-			auto iter = std::find(state.trackingSystems.begin(), state.trackingSystems.end(), selection.targetStandby.trackingSystem);
-			if (iter != state.trackingSystems.end()) {
-				currentTargetSystem = (int)(iter - state.trackingSystems.begin());
+		if (selection.targetTrackingSystem.empty()) {
+			if (CalCtx.state == CalibrationState::ContinuousStandby) {
+				auto iter = std::find(state.trackingSystems.begin(), state.trackingSystems.end(), selection.targetStandby.trackingSystem);
+				if (iter != state.trackingSystems.end()) {
+					currentTargetSystem = (int)(iter - state.trackingSystems.begin());
+				}
+			}
+			else {
+				currentTargetSystem = 0;
 			}
 		}
+
+		static std::vector<const char*> targetSystems;
+		static std::vector<const char*> targetSystemsUi;
+		targetSystems.clear();
+		targetSystemsUi.clear();
+		for (const std::string& str : state.trackingSystems) {
+			if (str != selection.referenceTrackingSystem) {
+				if (!str.empty() && str == selection.targetTrackingSystem) currentTargetSystem = (int)targetSystems.size();
+				targetSystems.push_back(str.c_str());
+				targetSystemsUi.push_back(GetPrettyTrackingSystemName(str));
+			}
+		}
+
+		ImGui::TableSetColumnIndex(1);
+		ImGui::SetNextItemWidth(-FLT_MIN);
+		if (!targetSystemsUi.empty()) {
+			ui::ComboFit("##TargetTrackingSystem", &currentTargetSystem, targetSystemsUi);
+		}
 		else {
-			currentTargetSystem = 0;
+			PlaceholderCombo("##TargetTrackingSystem", "No second tracking system");
 		}
-	}
 
-	static std::vector<const char*> targetSystems;
-	static std::vector<const char*> targetSystemsUi;
-	targetSystems.clear();
-	targetSystemsUi.clear();
-	for (const std::string& str : state.trackingSystems) {
-		if (str != selection.referenceTrackingSystem) {
-			if (str != "" && str == selection.targetTrackingSystem) currentTargetSystem = (int)targetSystems.size();
-			targetSystems.push_back(str.c_str());
-			targetSystemsUi.push_back(GetPrettyTrackingSystemName(str));
+		if (currentTargetSystem != -1 && currentTargetSystem < (int)targetSystems.size()) {
+			AssignIfDifferent(selection.targetTrackingSystem, targetSystems[currentTargetSystem]);
 		}
-	}
 
-	ImGui::SameLine();
-	if (!targetSystemsUi.empty()) {
-		ui::ComboFit("##TargetTrackingSystem", &currentTargetSystem, targetSystemsUi);
+		ImGui::EndTable();
 	}
-	else {
-		PlaceholderCombo("##TargetTrackingSystem", "No second tracking system");
-	}
-
-	if (currentTargetSystem != -1 && currentTargetSystem < (int)targetSystems.size()) {
-		AssignIfDifferent(selection.targetTrackingSystem, targetSystems[currentTargetSystem]);
-	}
-
-	ImGui::PopItemWidth();
+	ImGui::PopStyleVar();
 }
 
 static bool DeviceIsSelectable(const VRDevice& device)
@@ -238,7 +249,7 @@ static void BuildDeviceSelection(const VRState& state, int& initialSelected, con
 {
 	int selected = initialSelected;
 	if (system.empty()) {
-		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+		ImGui::PushStyleColor(ImGuiCol_Text, ui::Colors().textMuted);
 		ui::TextWrapped(state.trackingSystems.empty() ? "Turn on your headset, controllers and trackers."
 		                                              : "Turn on the trackers you want to line up. Only one tracking system is connected.");
 		ImGui::PopStyleColor();
@@ -256,12 +267,11 @@ static void BuildDeviceSelection(const VRState& state, int& initialSelected, con
 		}
 
 		if (!matched) {
-			// Device is no longer present.
 			selected = -1;
 		}
 	}
 
-	bool standby = CalCtx.state == CalibrationState::ContinuousStandby;
+	const bool standby = CalCtx.state == CalibrationState::ContinuousStandby;
 
 	if (selected == -1 && (!standby && (standbyDevice.serial.empty() || standbyDevice.trackingSystem != system))) {
 		for (auto& device : state.devices) {
@@ -310,9 +320,8 @@ static void BuildDeviceSelection(const VRState& state, int& initialSelected, con
 		ImGui::PushID(device.serial.c_str());
 		ImGui::PushID(device.id);
 		if (!DeviceIsSelectable(device)) {
-			ImGui::PushStyleColor(ImGuiCol_Text, VRSess.state == VRConnectionState::Connected
-			                                         ? ui::StatusColor(ui::NoteTone::Error)
-													 : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+			ImGui::PushStyleColor(ImGuiCol_Text, VRSess.state == VRConnectionState::Connected ? ui::StatusColor(ui::NoteTone::Error)
+			                                                                                  : ui::Colors().textMuted);
 			ui::SelectableFit(DeviceLabel(device, true), device.id >= 0 && selected == device.id, ImGuiSelectableFlags_Disabled);
 			ImGui::PopStyleColor();
 		}
@@ -336,29 +345,45 @@ static void BuildDeviceSelection(const VRState& state, int& initialSelected, con
 void BuildDeviceSelections(const VRState& state)
 {
 	DeviceSelection& selection = PendingSelection();
+	const ImGuiStyle& style = ImGui::GetStyle();
+	const float listHeight = 2.0f * 12.0f + 5.0f * ImGui::GetTextLineHeightWithSpacing() - style.ItemSpacing.y;
+	const ImVec2 panePadding(12.0f, 12.0f);
 
-	ImGuiStyle& style = ImGui::GetStyle();
-	const ImVec2 paneSize((ImGui::GetWindowContentRegionWidth() - style.ItemSpacing.x) * 0.5f,
-	                      2.0f * style.WindowPadding.y + 5.0f * ImGui::GetTextLineHeightWithSpacing() - style.ItemSpacing.y);
+	ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(6.0f, 0.0f));
+	if (ImGui::BeginTable("DeviceLists", 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX)) {
+		ImGui::TableNextRow();
+		ImGui::TableSetColumnIndex(0);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, panePadding);
+		ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::Colors().bgSunken);
+		ImGui::BeginChild("left device pane", ImVec2(0.0f, listHeight), ImGuiChildFlags_Borders);
+		ImGui::PopStyleColor();
+		ImGui::PopStyleVar();
+		BuildDeviceSelection(state, selection.referenceID, selection.referenceTrackingSystem, selection.referenceStandby);
+		ImGui::PushStyleColor(ImGuiCol_Border, ui::Colors().borderSubtle);
+		ImGui::EndChild();
+		ImGui::PopStyleColor();
 
-	const ImVec2 panePadding(style.FramePadding.x, style.WindowPadding.y);
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, panePadding);
-	ImGui::BeginChild("left device pane", paneSize, ImGuiChildFlags_Borders);
+		ImGui::TableSetColumnIndex(1);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, panePadding);
+		ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::Colors().bgSunken);
+		ImGui::BeginChild("right device pane", ImVec2(0.0f, listHeight), ImGuiChildFlags_Borders);
+		ImGui::PopStyleColor();
+		ImGui::PopStyleVar();
+		BuildDeviceSelection(state, selection.targetID, selection.targetTrackingSystem, selection.targetStandby);
+		ImGui::PushStyleColor(ImGuiCol_Border, ui::Colors().borderSubtle);
+		ImGui::EndChild();
+		ImGui::PopStyleColor();
+
+		ImGui::EndTable();
+	}
 	ImGui::PopStyleVar();
-	BuildDeviceSelection(state, selection.referenceID, selection.referenceTrackingSystem, selection.referenceStandby);
-	ImGui::EndChild();
+}
 
-	ImGui::SameLine();
-
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, panePadding);
-	ImGui::BeginChild("right device pane", paneSize, ImGuiChildFlags_Borders);
-	ImGui::PopStyleVar();
-	BuildDeviceSelection(state, selection.targetID, selection.targetTrackingSystem, selection.targetStandby);
-	ImGui::EndChild();
-
-	ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
+void DrawIdentifyDevicesButton()
+{
+	DeviceSelection& selection = PendingSelection();
 	ui::BeginDisabledLook(VRSess.state != VRConnectionState::Connected || selection.referenceID < 0 || selection.targetID < 0);
-	if (ImGui::Button("Identify devices")) {
+	if (ui::ActionButton("Identify devices")) {
 		const double now = ImGui::GetTime();
 		identify.active = true;
 		identify.startedAt = now;
@@ -368,7 +393,6 @@ void BuildDeviceSelections(const VRState& state)
 		RequestImmediateRedraw();
 	}
 	ui::EndDisabledLook();
-	ImGui::PopStyleColor();
 }
 
 void TickIdentifyPulses()
@@ -428,12 +452,6 @@ void ResetChosenDevices()
 	AutoDetectController::Get().Resume();
 }
 
-void CommitDeviceSelection()
-{
-	CalCtx.CommitSelection(PendingSelection());
-	CopySelection(synced, CalCtx);
-}
-
 void InvalidateVRStateCache()
 {
 	cacheValid = false;
@@ -466,8 +484,6 @@ static VRState BuildVRState()
 			state.devices.push_back(device);
 		}
 	}
-
-	// Inject entries for continuous calibration targets which have yet to load
 
 	if (CalCtx.state == CalibrationState::ContinuousStandby) {
 		auto existing = std::find(trackingSystems.begin(), trackingSystems.end(), CalCtx.referenceTrackingSystem);

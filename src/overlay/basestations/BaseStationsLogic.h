@@ -296,6 +296,17 @@ namespace spacecal::basestations {
 		bool useStandby = false;
 	};
 
+	inline void SetPowerManagementEnabled(AutomationSettings& settings, bool enabled)
+	{
+		const bool enabling = enabled && !settings.powerManagement;
+		settings.powerManagement = enabled;
+		if (enabling && !settings.wakeOnStart && !settings.sleepOnExit) {
+			settings.wakeOnStart = true;
+			settings.sleepOnExit = true;
+			settings.useStandby = true;
+		}
+	}
+
 	enum class AutomationAction
 	{
 		None,

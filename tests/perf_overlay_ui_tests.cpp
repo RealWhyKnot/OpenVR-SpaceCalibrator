@@ -773,19 +773,25 @@ namespace current {
 	{
 		ImGuiIO& io = ImGui::GetIO();
 		if (noPowerOfTwoHeight) io.Fonts->Flags |= ImFontAtlasFlags_NoPowerOfTwoHeight;
-		ImFontConfig bodyConfig;
-		bodyConfig.OversampleH = oversampleH;
-		io.Fonts->AddFontFromMemoryCompressedTTF(InterFont_compressed_data, InterFont_compressed_size, 22.0f, &bodyConfig);
-		ImFontConfig iconConfig;
-		iconConfig.MergeMode = true;
-		iconConfig.GlyphMinAdvanceX = 22.0f;
-		iconConfig.GlyphOffset = ImVec2(0.0f, 3.0f);
-		iconConfig.OversampleH = oversampleH;
-		io.Fonts->AddFontFromMemoryCompressedTTF(IconFont_compressed_data, IconFont_compressed_size, 22.0f, &iconConfig, kIconGlyphRanges);
-		ImFontConfig headingConfig;
-		headingConfig.OversampleH = oversampleH;
-		io.Fonts->AddFontFromMemoryCompressedTTF(InterFont_compressed_data, InterFont_compressed_size, 30.0f, &headingConfig);
-		io.Fonts->AddFontFromMemoryCompressedTTF(InterFont_compressed_data, InterFont_compressed_size, 24.0f, &headingConfig);
+		auto loadSet = [&](float smallPx, float bodyPx, float iconOffsetY, float sectionPx, float headingPx) {
+			ImFontConfig bodyConfig;
+			bodyConfig.OversampleH = oversampleH;
+			io.Fonts->AddFontFromMemoryCompressedTTF(InterFont_compressed_data, InterFont_compressed_size, bodyPx, &bodyConfig);
+			ImFontConfig iconConfig;
+			iconConfig.MergeMode = true;
+			iconConfig.GlyphMinAdvanceX = bodyPx;
+			iconConfig.GlyphOffset = ImVec2(0.0f, iconOffsetY);
+			iconConfig.OversampleH = oversampleH;
+			io.Fonts->AddFontFromMemoryCompressedTTF(IconFont_compressed_data, IconFont_compressed_size, bodyPx, &iconConfig,
+			                                         kIconGlyphRanges);
+			ImFontConfig textConfig;
+			textConfig.OversampleH = oversampleH;
+			io.Fonts->AddFontFromMemoryCompressedTTF(InterFont_compressed_data, InterFont_compressed_size, smallPx, &textConfig);
+			io.Fonts->AddFontFromMemoryCompressedTTF(InterFont_compressed_data, InterFont_compressed_size, sectionPx, &textConfig);
+			io.Fonts->AddFontFromMemoryCompressedTTF(InterFont_compressed_data, InterFont_compressed_size, headingPx, &textConfig);
+		};
+		loadSet(13.0f, 16.0f, 2.0f, 19.0f, 24.0f);
+		loadSet(15.0f, 18.0f, 2.5f, 21.0f, 26.0f);
 	}
 
 }
@@ -1402,6 +1408,7 @@ namespace {
 		ResetCalibration();
 		displayHeight = 1700.0f;
 		ui::SetPage(ui::Page::Settings);
+		ClickItem("Playspace overrides", MainFrame);
 		const double scale = CalCtx.calibratedScale;
 		for (const char* invalid : {"0", "-2", "nan", "inf", "1e999"}) {
 			TypeInto("##value", 3, invalid, MainFrame);
@@ -1411,27 +1418,34 @@ namespace {
 		PERF_CHECK(CalCtx.calibratedScale == 1.25);
 		TypeInto("##value", 0, "0.5", MainFrame);
 		PERF_CHECK(CalCtx.continuousCalibrationOffset.x() == 0.5);
-		ClickItem("Reset tracking", MainFrame);
-		PERF_CHECK(CalCtx.calibratedScale == 1.0 && CalCtx.continuousCalibrationOffset.isZero());
+		CalCtx.smoothingParams.strength = 45;
+		ClickItem("Reset offsets & smoothing", MainFrame);
+		PERF_CHECK(PopupOpen("Reset settings?"));
+		ClickItem("Reset all", MainFrame);
+		PERF_CHECK(CalCtx.calibratedScale == 1.0 && CalCtx.continuousCalibrationOffset.isZero() && CalCtx.smoothingParams.strength == 0);
+		ClickItem("Playspace overrides", MainFrame);
 
 		CalCtx.validProfile = true;
 		CalCtx.calibratedRotation.y() = 10.0;
+		CalCtx.calibratedScale = 1.0;
 		ClickItem("Edit calibration", MainFrame);
 		PERF_CHECK(PopupOpen("Edit saved calibration") && CalCtx.state == CalibrationState::Editing);
 		TypeInto("##Yaw", 0, "30", MainFrame);
-		PERF_CHECK(CalCtx.calibratedRotation.y() == 30.0);
+		TypeInto("##Scale", 0, "1.5", MainFrame);
+		PERF_CHECK(CalCtx.calibratedRotation.y() == 30.0 && CalCtx.calibratedScale == 1.5);
 		ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, true);
 		MainFrame();
 		ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, false);
 		MainFrame();
 		PERF_CHECK(!PopupOpen("Edit saved calibration") && CalCtx.state == CalibrationState::None);
-		PERF_CHECK(CalCtx.calibratedRotation.y() == 10.0);
+		PERF_CHECK(CalCtx.calibratedRotation.y() == 10.0 && CalCtx.calibratedScale == 1.0);
 
 		ClickItem("Edit calibration", MainFrame);
 		TypeInto("##Yaw", 0, "30", MainFrame);
+		TypeInto("##Scale", 0, "1.25", MainFrame);
 		ClickItem("Save profile", MainFrame);
 		PERF_CHECK(!PopupOpen("Edit saved calibration") && CalCtx.state == CalibrationState::None);
-		PERF_CHECK(CalCtx.calibratedRotation.y() == 30.0);
+		PERF_CHECK(CalCtx.calibratedRotation.y() == 30.0 && CalCtx.calibratedScale == 1.25);
 		ResetCalibration();
 		displayHeight = 800.0f;
 	}
@@ -2409,12 +2423,208 @@ namespace {
 					if (action) {
 						if (actionTop < 0.0f) actionTop = action->rect.Min.y;
 						PERF_CHECK(action->rect.Min.y == actionTop);
-						PERF_CHECK(action->rect.GetHeight() >= 40.0f);
+						PERF_CHECK(action->rect.GetHeight() >= 36.0f);
 					}
 				}
 			}
 		}
+		displayWidth = 960.0f;
+		displayHeight = 620.0f;
+		ResetCalibration();
+		auto desktopFrame = [] {
+			BeginFrame();
+			BuildMainWindow(false);
+			ImGui::Render();
+		};
+		GImGui->TestEngineHookItems = true;
+		desktopFrame();
+		desktopFrame();
+		const auto* desktopAction = items::Find("Start calibration###Calibration action");
+		GImGui->TestEngineHookItems = false;
+		PERF_CHECK(desktopAction && desktopAction->rect.GetHeight() == 32.0f);
 		displayWidth = 1200.0f;
+		displayHeight = 800.0f;
+		ResetCalibration();
+	}
+
+	template <class Draw> void PressEscape(Draw&& draw)
+	{
+		ImGuiIO& io = ImGui::GetIO();
+		io.AddKeyEvent(ImGuiKey_Escape, true);
+		draw();
+		io.AddKeyEvent(ImGuiKey_Escape, false);
+		draw();
+	}
+
+	void TestUiReviewRegressions()
+	{
+		auto desktopFrame = [] {
+			BeginFrame();
+			BuildMainWindow(false);
+			ImGui::Render();
+		};
+
+		Connect();
+		ResetCalibration();
+		CalCtx.validProfile = true;
+		CalCtx.calibratedRotation.y() = 12.0;
+		CalCtx.calibratedScale = 1.0;
+		displayWidth = 960.0f;
+		displayHeight = 720.0f;
+		ui::SetPage(ui::Page::Settings);
+		desktopFrame();
+		ClickItem("Edit calibration", desktopFrame);
+		PERF_CHECK(PopupOpen("Edit saved calibration") && CalCtx.state == CalibrationState::Editing);
+		for (float width : {760.0f, 640.0f, 960.0f, 1280.0f, 960.0f}) {
+			displayWidth = width;
+			desktopFrame();
+			desktopFrame();
+			PERF_CHECK(PopupOpen("Edit saved calibration") && CalCtx.state == CalibrationState::Editing &&
+			           GImGui->OpenPopupStack.Size == 1);
+		}
+		PressEscape(desktopFrame);
+		PERF_CHECK(!PopupOpen("Edit saved calibration") && CalCtx.state == CalibrationState::None && GImGui->OpenPopupStack.Size == 0);
+
+		CalCtx.state = CalibrationState::Editing;
+		desktopFrame();
+		PERF_CHECK(CalCtx.state == CalibrationState::None);
+
+		ui::SetPage(ui::Page::Calibration);
+		displayWidth = 960.0f;
+		desktopFrame();
+		ClickItem("Choose devices", desktopFrame);
+		PERF_CHECK(PopupOpen("Choose devices") && GImGui->OpenPopupStack.Size == 1);
+		for (float width : {1280.0f, 760.0f, 960.0f}) {
+			displayWidth = width;
+			desktopFrame();
+			desktopFrame();
+			PERF_CHECK(PopupOpen("Choose devices") && GImGui->OpenPopupStack.Size == 1);
+		}
+		PressEscape(desktopFrame);
+		PERF_CHECK(!PopupOpen("Choose devices") && GImGui->OpenPopupStack.Size == 0);
+		ui::SetPage(ui::Page::Settings);
+		desktopFrame();
+
+		displayWidth = 1200.0f;
+		displayHeight = 800.0f;
+		ClickItem("Edit calibration", MainFrame);
+		PERF_CHECK(PopupOpen("Edit saved calibration") && CalCtx.state == CalibrationState::Editing);
+		ClickItem("##Yaw", MainFrame);
+		PERF_CHECK(ImGui::IsAnyItemActive());
+		PressEscape(MainFrame);
+		PERF_CHECK(PopupOpen("Edit saved calibration") && CalCtx.state == CalibrationState::Editing);
+		PERF_CHECK(!ImGui::IsAnyItemActive());
+		PressEscape(MainFrame);
+		PERF_CHECK(!PopupOpen("Edit saved calibration") && CalCtx.state == CalibrationState::None);
+
+		ui::SetPage(ui::Page::Calibration);
+		MainFrame();
+		ClickItem("Choose devices", MainFrame);
+		PERF_CHECK(PopupOpen("Choose devices"));
+		ImVec2 refComboCenter(-1000.0f, -1000.0f);
+		GImGui->TestEngineHookItems = true;
+		MainFrame();
+		if (ImGuiWindow* chooseWin = ImGui::FindWindowByName("Choose devices")) {
+			const ImGuiID tableId = ImHashStr("SystemSelection", 0, chooseWin->ID);
+			const ImGuiID comboId = ImHashStr("##ReferenceTrackingSystem", 0, tableId);
+			if (auto it = items::rects.find(comboId); it != items::rects.end()) {
+				refComboCenter = it->second.GetCenter();
+			}
+		}
+		GImGui->TestEngineHookItems = false;
+		PERF_CHECK(refComboCenter.x > 0.0f);
+		ClickAt(refComboCenter, MainFrame);
+		PERF_CHECK(GImGui->OpenPopupStack.Size >= 2);
+		PressEscape(MainFrame);
+		PERF_CHECK(PopupOpen("Choose devices") && GImGui->OpenPopupStack.Size == 1);
+		PressEscape(MainFrame);
+		PERF_CHECK(!PopupOpen("Choose devices"));
+
+		ResetCalibration();
+		CalCtx.calibrationMode = spacecal::CalibrationMode::HeadLock;
+		ui::SetPage(ui::Page::Calibration);
+		MainFrame();
+		MainFrame();
+		ClickItem("One-Shot", MainFrame);
+		CalCtx.state = CalibrationState::Continuous;
+		CalCtx.referenceID = 0;
+		CalCtx.targetID = 5;
+		GImGui->TestEngineHookItems = true;
+		MainFrame();
+		MainFrame();
+		const bool headLockOptionsShown = items::Find("Head-Lock options") != nullptr;
+		GImGui->TestEngineHookItems = false;
+		PERF_CHECK(headLockOptionsShown);
+
+		CalCtx.calibrationMode = spacecal::CalibrationMode::Continuous;
+		GImGui->TestEngineHookItems = true;
+		MainFrame();
+		MainFrame();
+		const bool continuousHidesOptions = items::Find("Head-Lock options") == nullptr;
+		GImGui->TestEngineHookItems = false;
+		PERF_CHECK(continuousHidesOptions);
+		ResetCalibration();
+
+		UpdaterCtx.available.tag = "v2099.1.1.0";
+		UpdaterCtx.state = UpdateState::Available;
+		ui::SetPage(ui::Page::Settings);
+		displayWidth = 760.0f;
+		displayHeight = 520.0f;
+		desktopFrame();
+		GImGui->TestEngineHookItems = true;
+		desktopFrame();
+		const items::Item* copyBtn = items::Find("Copy bounds");
+		const items::Item* checkBtn = items::Find("Check now");
+		const items::Item* updateBtn = nullptr;
+		if (checkBtn) {
+			for (const items::Item& item : items::list) {
+				if (item.label == "Update" && std::fabs(item.rect.Min.y - checkBtn->rect.Min.y) < 1.0f) {
+					updateBtn = &item;
+					break;
+				}
+			}
+		}
+		GImGui->TestEngineHookItems = false;
+		PERF_CHECK(copyBtn && checkBtn && updateBtn);
+		if (copyBtn && checkBtn && updateBtn) {
+			PERF_CHECK(checkBtn->rect.Max.x < updateBtn->rect.Min.x);
+			PERF_CHECK(checkBtn->rect.Min.y >= copyBtn->rect.Min.y - 1.0f);
+		}
+
+		displayWidth = 1100.0f;
+		displayHeight = 760.0f;
+		desktopFrame();
+		GImGui->TestEngineHookItems = true;
+		desktopFrame();
+		const items::Item* wideCopy = items::Find("Copy bounds");
+		const items::Item* wideCheck = items::Find("Check now");
+		const items::Item* wideUpdate = nullptr;
+		if (wideCheck) {
+			for (const items::Item& item : items::list) {
+				if (item.label == "Update" && std::fabs(item.rect.Min.y - wideCheck->rect.Min.y) < 1.0f) {
+					wideUpdate = &item;
+					break;
+				}
+			}
+		}
+		const items::Item* wideStartup = items::Find("Check at startup");
+		GImGui->TestEngineHookItems = false;
+		PERF_CHECK(wideCopy && wideCheck && wideUpdate && wideStartup);
+		if (wideCopy && wideCheck && wideUpdate && wideStartup) {
+			PERF_CHECK(wideCheck->rect.Max.x < wideUpdate->rect.Min.x);
+			PERF_CHECK(wideCheck->rect.Min.y > wideCopy->rect.Max.y);
+			PERF_CHECK(wideCheck->rect.Max.y < wideStartup->rect.Min.y);
+			PERF_CHECK(wideCheck->rect.Min.x > wideStartup->rect.Min.x + 80.0f);
+		}
+		const std::string settingsText = MainFrameText();
+		PERF_CHECK(settingsText.find("Update available: v2099.1.1.0") != std::string::npos);
+
+		if (PopupOpen("Update available")) PressEscape(desktopFrame);
+		UpdaterCtx.state = UpdateState::Idle;
+		UpdaterCtx.available.tag.clear();
+		displayWidth = 1200.0f;
+		displayHeight = 800.0f;
+		desktopFrame();
 		ResetCalibration();
 	}
 }
@@ -2441,6 +2651,7 @@ int main()
 	TestLayoutWidgets();
 	TestFitWidgets();
 	TestHeadLockStatusKeepsLayout();
+	TestUiReviewRegressions();
 	TestChaperoneCopyKeepsSavedBounds();
 	TestUpdatePromptWaitsForOtherPopups();
 	TestRawPosePanel();
