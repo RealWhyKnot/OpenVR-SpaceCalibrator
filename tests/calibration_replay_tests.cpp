@@ -3,12 +3,15 @@
 #include "Calibration.h"
 #include "CalibrationMetrics.h"
 #include "CalibrationRecording.h"
+#include "calibration_replay_score.h"
 #include "calibration_scenario.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -595,6 +598,101 @@ namespace {
 		}
 	}
 
+	void TestQuestProReconnectBaseShiftRecovery()
+	{
+		const std::string path = std::string(SPACECAL_TEST_FIXTURE_DIR) + "/questpro_vd_jump2_reconnect.txt";
+		std::ifstream in(path, std::ios::binary);
+		CHECK(in.is_open());
+		if (!in) return;
+
+		CalibrationCalc calc;
+		calrec::ReplayOptions options;
+		options.keepSamples = true;
+		options.guardPairs = true;
+		const calrec::ReplayReport report = calrec::Replay(in, calc, options);
+		CHECK(report.ok);
+		if (!report.ok) {
+			std::printf("  questpro reconnect: %s\n", report.error.c_str());
+			return;
+		}
+		CHECK(report.originRebases >= 1);
+		CHECK(report.filterRestarts >= 1);
+		CHECK(report.mountReplacements == 0);
+		CHECK(report.trackerQuarantines == 0);
+
+		size_t gapSample = report.kept.size();
+		for (size_t i = 1; i < report.kept.size(); ++i) {
+			if (report.kept[i].timestamp - report.kept[i - 1].timestamp > 30.0) {
+				gapSample = i;
+				break;
+			}
+		}
+		CHECK(gapSample < report.kept.size());
+
+		size_t firstPostGap = report.solves.size();
+		size_t firstRecordedHeld = report.solves.size();
+		size_t recordedRecovery = report.solves.size();
+		size_t firstReplayedRecovery = report.solves.size();
+		size_t finiteRmsCount = 0;
+		double maxAcceptedRmsMm = 0.0;
+		for (size_t i = 0; i < report.solves.size(); ++i) {
+			const calrec::ReplayedSolve& solve = report.solves[i];
+			if (solve.replayed.returned) {
+				CHECK(std::isfinite(solve.rmsMm));
+				if (std::isfinite(solve.rmsMm)) {
+					++finiteRmsCount;
+					maxAcceptedRmsMm = std::max(maxAcceptedRmsMm, solve.rmsMm);
+					CHECK(solve.rmsMm < 12.0);
+				}
+			}
+			if (solve.samplesBefore <= gapSample) continue;
+			if (firstPostGap == report.solves.size()) firstPostGap = i;
+			if (firstRecordedHeld == report.solves.size() && !solve.recorded.returned) firstRecordedHeld = i;
+			if (firstRecordedHeld < report.solves.size() && recordedRecovery == report.solves.size() && solve.recorded.returned) {
+				recordedRecovery = i;
+			}
+			if (firstReplayedRecovery == report.solves.size() && solve.replayed.returned) firstReplayedRecovery = i;
+		}
+
+		CHECK(finiteRmsCount > 0);
+		CHECK(firstPostGap < firstRecordedHeld);
+		CHECK(firstRecordedHeld < recordedRecovery);
+		CHECK(recordedRecovery < report.solves.size());
+		CHECK(firstReplayedRecovery >= firstPostGap);
+		CHECK(firstReplayedRecovery < recordedRecovery);
+
+		size_t postRecoveryAccepted = 0;
+		double maxPostStepMm = 0.0;
+		double maxPostStepDeg = 0.0;
+		double finalRmsMm = 0.0;
+		if (firstReplayedRecovery < report.solves.size()) {
+			Eigen::AffineCompact3d prev = report.solves[firstReplayedRecovery].replayed.transformation;
+			for (size_t i = firstReplayedRecovery + 1; i < report.solves.size(); ++i) {
+				const calrec::ReplayedSolve& solve = report.solves[i];
+				if (!solve.replayed.returned) continue;
+				++postRecoveryAccepted;
+				maxPostStepMm = std::max(maxPostStepMm, calrec::TranslationGapMm(prev, solve.replayed.transformation));
+				maxPostStepDeg = std::max(maxPostStepDeg, calrec::RotationGapDeg(prev, solve.replayed.transformation));
+				if (std::isfinite(solve.rmsMm)) finalRmsMm = solve.rmsMm;
+				prev = solve.replayed.transformation;
+			}
+		}
+		CHECK(postRecoveryAccepted > 0);
+		CHECK(maxPostStepMm < 5.0);
+		CHECK(maxPostStepDeg < 0.5);
+		CHECK(finalRmsMm > 0.0 && finalRmsMm < 5.0);
+
+		const calscore::Score score = calscore::ScoreReplay(report);
+		CHECK(score.accepted > 0);
+		CHECK(score.scoredSamples > 0);
+		CHECK(std::isfinite(score.wholeRmsMm) && score.wholeRmsMm < 60.0);
+
+		std::printf("  questpro reconnect: %zu solves, early recovery at #%zu (recorded #%zu), max RMS %.2f mm, final RMS %.2f mm, "
+		            "post-recovery step %.2f mm / %.3f deg, whole RMS %.2f mm\n",
+		            report.solves.size(), firstReplayedRecovery, recordedRecovery, maxAcceptedRmsMm, finalRmsMm, maxPostStepMm,
+		            maxPostStepDeg, score.wholeRmsMm);
+	}
+
 }
 
 int main()
@@ -613,6 +711,7 @@ int main()
 	TestMalformedRecordingsAreRejected();
 	TestLoggingOffAttachesNothing();
 	TestFilterStateNoiseFloorAndSessionConfirmedRoundTrip();
+	TestQuestProReconnectBaseShiftRecovery();
 
 	if (failures) {
 		std::printf("%d calibration replay check(s) failed\n", failures);
