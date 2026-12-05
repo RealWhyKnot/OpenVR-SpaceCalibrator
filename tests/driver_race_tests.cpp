@@ -21,6 +21,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -1123,6 +1124,182 @@ namespace {
 		g_provider.Cleanup();
 	}
 
+	void TestSeqlockConcurrentStress()
+	{
+		struct OddSizedPayload
+		{
+			uint32_t a = 0x11223344u;
+			uint32_t b = 0x88776655u;
+			uint8_t tail[3] = {1, 2, 3};
+		};
+		static_assert(sizeof(OddSizedPayload) % sizeof(uint64_t) != 0);
+
+		spacecal::Seqlock<OddSizedPayload> oddLock;
+		OddSizedPayload initial{};
+		initial.a = 0;
+		PERF_CHECK(spacecal::ReadSeqlockConsistent(oddLock, initial));
+		PERF_CHECK(initial.a == 0x11223344u && initial.b == 0x88776655u && initial.tail[0] == 1 && initial.tail[2] == 3);
+
+		struct CoherentPayload
+		{
+			uint64_t words[8] = {};
+			uint8_t tag = 0;
+		};
+		spacecal::Seqlock<CoherentPayload> lock;
+		std::atomic<bool> stop{false};
+		std::atomic<uint64_t> torn{0}, reads{0};
+		std::thread writer([&] {
+			uint64_t seq = 1;
+			while (!stop.load(std::memory_order_relaxed)) {
+				CoherentPayload p{};
+				for (uint64_t& w : p.words)
+					w = seq;
+				p.tag = static_cast<uint8_t>(seq & 0xFFu);
+				lock.Write(p);
+				++seq;
+			}
+		});
+		constexpr int kReaders = 4;
+		std::vector<std::thread> readers;
+		readers.reserve(kReaders);
+		for (int r = 0; r < kReaders; ++r) {
+			readers.emplace_back([&, r] {
+				uint32_t seen = UINT32_MAX;
+				uint64_t prev = 0;
+				uint64_t localReads = 0;
+				for (int i = 0; i < 250000; ++i) {
+					CoherentPayload out{};
+					const bool got = (r & 1) ? lock.ReadIfChanged(out, seen) : spacecal::ReadSeqlockConsistent(lock, out);
+					if (!got) continue;
+					++localReads;
+					const uint64_t expected = out.words[0];
+					bool ok = out.tag == static_cast<uint8_t>(expected & 0xFFu) && expected >= prev;
+					for (uint64_t w : out.words)
+						ok = ok && (w == expected);
+					if (!ok) torn.fetch_add(1, std::memory_order_relaxed);
+					prev = expected;
+				}
+				reads.fetch_add(localReads, std::memory_order_relaxed);
+			});
+		}
+		for (auto& t : readers)
+			t.join();
+		stop.store(true, std::memory_order_relaxed);
+		writer.join();
+		PERF_CHECK(torn.load() == 0);
+		PERF_CHECK(reads.load() > 0);
+	}
+
+	void TestTrackerSnapshotRingConcurrentWrap()
+	{
+		using Snapshot = ServerTrackedDeviceProvider::TrackerSnapshot;
+		using Ring = ServerTrackedDeviceProvider::TrackerSnapshotRing;
+		constexpr uint32_t kRingSize = static_cast<uint32_t>(ServerTrackedDeviceProvider::kTrackerSnapshotRingSize);
+
+		{
+			Ring ring;
+			for (uint32_t seq = 1; seq <= kRingSize + 4; ++seq) {
+				Snapshot snap;
+				snap.qpc = static_cast<int64_t>(seq);
+				snap.poseSeconds = static_cast<double>(seq) * 0.001;
+				snap.pos[0] = snap.pos[1] = snap.pos[2] = static_cast<double>(seq);
+				snap.healthy = 1;
+				snap.calibrated = 1;
+				ring.Write(snap);
+			}
+			uint32_t seen = UINT32_MAX;
+			uint32_t count = 0;
+			int64_t prevQpc = 0;
+			ring.Drain(seen, [&](const Snapshot& sample) {
+				++count;
+				PERF_CHECK(sample.qpc > prevQpc);
+				PERF_CHECK(sample.pos[0] == static_cast<double>(sample.qpc) && sample.pos[1] == sample.pos[0] &&
+				           sample.pos[2] == sample.pos[0]);
+				prevQpc = sample.qpc;
+			});
+			PERF_CHECK(count == kRingSize - 1);
+			PERF_CHECK(prevQpc == static_cast<int64_t>(kRingSize + 4));
+		}
+
+		Ring ring;
+		std::atomic<bool> done{false};
+		constexpr uint32_t kTotalWrites = 200000;
+		constexpr uint32_t kBurst = kRingSize * 2;
+		std::thread writer([&] {
+			for (uint32_t seq = 1; seq <= kTotalWrites; ++seq) {
+				Snapshot snap;
+				snap.qpc = static_cast<int64_t>(seq);
+				snap.poseSeconds = static_cast<double>(seq) * 0.001;
+				snap.pos[0] = snap.pos[1] = snap.pos[2] = static_cast<double>(seq);
+				snap.rot[0] = 1.0;
+				snap.rot[1] = snap.rot[2] = snap.rot[3] = static_cast<double>(seq) * 1e-6;
+				snap.healthy = 1;
+				snap.calibrated = 1;
+				ring.Write(snap);
+				if (seq % kBurst == 0) _mm_pause();
+			}
+			done.store(true, std::memory_order_release);
+		});
+
+		uint32_t seen = UINT32_MAX;
+		uint64_t delivered = 0;
+		uint64_t torn = 0;
+		uint64_t regressed = 0;
+		double lastPoseSeconds = -1.0;
+		int64_t lastQpc = 0;
+		const auto drain = [&] {
+			ring.Drain(seen, [&](const Snapshot& sample) {
+				++delivered;
+				const double expected = static_cast<double>(sample.qpc);
+				const double expectedRot = expected * 1e-6;
+				if (sample.qpc <= 0 || sample.pos[0] != expected || sample.pos[1] != expected || sample.pos[2] != expected ||
+				    sample.rot[0] != 1.0 || sample.rot[1] != expectedRot || sample.rot[2] != expectedRot || sample.rot[3] != expectedRot ||
+				    sample.poseSeconds != expected * 0.001 || sample.healthy != 1 || sample.calibrated != 1) {
+					++torn;
+				}
+				if (sample.poseSeconds < lastPoseSeconds || sample.qpc <= lastQpc) ++regressed;
+				lastPoseSeconds = sample.poseSeconds;
+				lastQpc = sample.qpc;
+			});
+		};
+		while (!done.load(std::memory_order_acquire)) {
+			drain();
+			for (int spin = 0; spin < 32; ++spin)
+				_mm_pause();
+		}
+		writer.join();
+		drain();
+		PERF_CHECK(delivered > 0);
+		PERF_CHECK(torn == 0);
+		PERF_CHECK(regressed == 0);
+	}
+
+	void TestIPCServerStopWithPendingClientIO()
+	{
+		auto localProvider = std::make_unique<ServerTrackedDeviceProvider>();
+		auto& server = (*localProvider).*Get(driver_access::ProviderServer{});
+		for (int cycle = 0; cycle < 20; ++cycle) {
+			PERF_CHECK(server.Run());
+			HANDLE client = INVALID_HANDLE_VALUE;
+			const ULONGLONG deadline = GetTickCount64() + 2000;
+			while (GetTickCount64() < deadline) {
+				client = CreateFileA(OPENVR_SPACECALIBRATOR_PIPE_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+				if (client != INVALID_HANDLE_VALUE) break;
+				Sleep(5);
+			}
+			PERF_CHECK(client != INVALID_HANDLE_VALUE);
+			Sleep(5);
+			server.Stop();
+			if (client != INVALID_HANDLE_VALUE) {
+				protocol::Request req(protocol::RequestHandshake);
+				protocol::Response resp{};
+				DWORD bytes = 0;
+				PERF_CHECK(!TransactNamedPipe(client, &req, sizeof(req), &resp, sizeof(resp), &bytes, nullptr));
+				CloseHandle(client);
+			}
+		}
+	}
+
 }
 
 int main(int argc, char** argv)
@@ -1151,6 +1328,9 @@ int main(int argc, char** argv)
 		TestRingHasOneWriterWhileReadersStayConnected();
 		TestTransformRace();
 		TestMailboxPrototype();
+		TestSeqlockConcurrentStress();
+		TestTrackerSnapshotRingConcurrentWrap();
+		TestIPCServerStopWithPendingClientIO();
 		TestGetGenericInterfaceAllocs();
 		TestWorkerStartupFailureCanRetry();
 		TestLogRotation();

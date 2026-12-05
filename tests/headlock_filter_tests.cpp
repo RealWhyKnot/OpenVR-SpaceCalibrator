@@ -1576,6 +1576,144 @@ namespace {
 		CHECK(meanPosMm < 3.0);
 		CHECK(meanRotDeg < 0.3);
 	}
+
+	void TestWirelessHmdTrailingTrackerBeyondPairSkew()
+	{
+		{
+			Rig rig(1401);
+			rig.traj = Traj::Random(rig.rng, 120.0);
+			rig.offRot = d::Exp({0.0, 1.5 * kDeg, 0.0});
+			rig.offTrans = {0.020, -0.010, 0.015};
+			rig.lead = 0.0;
+			Filter f;
+			Params prm;
+			prm.tauLead = 0.0;
+			f.Configure(prm);
+			f.Reset();
+			int pairSkewAfterWarmup = 0, updates = 0;
+			double tailPosMm = 0.0, tailRotDeg = 0.0;
+			constexpr int kSteps = 90 * 60;
+			for (int i = 0; i < kSteps; ++i) {
+				const double now = kStart + i * kDt;
+				const double ta = now - 0.059;
+				const double tb = now - 0.010;
+				Input in;
+				in.now = now;
+				in.ta = ta;
+				in.tb = tb;
+				in.trackerOk = true;
+				in.hmd = rig.Jitter(Offsetted(rig.traj.At(ta), rig.offRot, rig.offTrans), rig.hmdPos, rig.hmdRot);
+				in.tracker = rig.Jitter(rig.traj.At(tb), rig.trkPos, rig.trkRot);
+				const StepResult r = f.Step(in);
+				CHECK(OutSane(r.out));
+				if (r.updated) ++updates;
+				if (i >= 10 && r.hold == Hold::PairSkew) ++pairSkewAfterWarmup;
+				if (i >= 10 && r.hold == Hold::None) CHECK(std::fabs(f.LastPairSkewMs()) <= 12.0);
+				if (i >= kSteps - 270) {
+					const Pose truth = rig.traj.At(ta);
+					tailPosMm += PosErrMm(r.out, truth) / 270.0;
+					tailRotDeg += RotErrDeg(r.out, truth) / 270.0;
+				}
+			}
+			std::printf("wireless trailing tracker (-49 ms skew): %d updates, tail err %.2f mm / %.3f deg\n", updates, tailPosMm,
+			            tailRotDeg);
+			CHECK(pairSkewAfterWarmup == 0);
+			CHECK(updates > 90 * 50);
+			CHECK(tailPosMm < 2.0);
+			CHECK(tailRotDeg < 0.2);
+		}
+		{
+			Rig rig(1402);
+			rig.traj = Traj::Random(rig.rng, 90.0);
+			rig.offTrans = {0.018, 0.0, -0.012};
+			rig.lead = 0.0;
+			Filter f;
+			Params prm;
+			prm.tauLead = 0.0;
+			f.Configure(prm);
+			f.Reset();
+			int pairSkewAfterWarmup = 0, updates = 0;
+			constexpr double kHmdDt = 1.0 / 72.0;
+			constexpr double kTrkDt = 1.0 / 240.0;
+			double nextTrk = kStart - 0.010;
+			Pose latestTrk = rig.traj.At(nextTrk);
+			double latestTb = nextTrk;
+			for (int i = 0; i < 72 * 15; ++i) {
+				const double now = kStart + i * kHmdDt;
+				const double ta = now - 0.059;
+				while (nextTrk <= now - 0.010 + 1e-9) {
+					latestTrk = rig.traj.At(nextTrk);
+					latestTb = nextTrk;
+					f.PushTracker(latestTb, latestTrk);
+					nextTrk += kTrkDt;
+				}
+				Input in;
+				in.now = now;
+				in.ta = ta;
+				in.tb = latestTb;
+				in.trackerOk = true;
+				in.hmd = Offsetted(rig.traj.At(ta), rig.offRot, rig.offTrans);
+				in.tracker = latestTrk;
+				const StepResult r = f.Step(in);
+				if (r.updated) ++updates;
+				if (i >= 10 && r.hold == Hold::PairSkew) ++pairSkewAfterWarmup;
+			}
+			CHECK(pairSkewAfterWarmup == 0);
+			CHECK(updates > 72 * 10);
+		}
+		{
+			Filter f;
+			const Pose eye{{}, {0.1, 1.6, -0.2}};
+			const Pose jump{d::Exp({0.0, 20.0 * kDeg, 0.0}), {0.25, -0.05, 0.1}};
+			for (int i = 0; i < 120; ++i) {
+				const double now = 10.0 + i * kDt;
+				const double ta = now - 0.059;
+				const double tb = now - 0.010;
+				const Pose raw = i >= 30 ? Product(jump, eye) : eye;
+				Input in{ta, raw, tb, eye, true};
+				in.now = now;
+				f.Step(in);
+			}
+			CHECK(f.Rebases() == 1);
+			CHECK(f.DeltaMm() < 1.0);
+		}
+	}
+
+	void TestSafetyExitUpdatesLastOutput()
+	{
+		Filter f;
+		const Pose eye{{}, {0.2, 1.6, -0.3}};
+		for (int i = 0; i < 20; ++i) {
+			const double t = 1.0 + i * kDt;
+			Input in{t, eye, t, eye, true};
+			in.now = t;
+			f.Step(in);
+		}
+		const Pose bigOffset{d::Exp({0.0, 45.0 * kDeg, 0.0}), {0.8, 0.0, 0.0}};
+		f.BeginSafetyExit(bigOffset, 1.0 + 19 * kDt);
+		CHECK(f.SafetyExiting());
+		CHECK(f.HaveOutput());
+		Pose prev = f.LastOutput();
+		double maxStepMm = 0.0, maxStepDeg = 0.0;
+		for (int i = 20; i < 2000 && !f.ExitDone(); ++i) {
+			const double t = 1.0 + i * kDt;
+			Input in{t, eye, t, eye, false};
+			in.now = t;
+			const StepResult r = f.Step(in);
+			maxStepMm = std::max(maxStepMm, PosErrMm(prev, r.out));
+			maxStepDeg = std::max(maxStepDeg, RotErrDeg(prev, r.out));
+			if (!f.ExitDone()) {
+				CHECK(f.HaveOutput());
+				CHECK(Distance(f.LastOutput(), r.out) < 1e-12);
+				CHECK(Turn(f.LastOutput(), r.out) < 1e-12);
+			}
+			prev = r.out;
+		}
+		CHECK(f.ExitDone());
+		CHECK(!f.SafetyExiting());
+		CHECK(maxStepMm <= 1.2);
+		CHECK(maxStepDeg <= 0.2);
+	}
 }
 
 static bool VerifyReturningMount()
@@ -1659,6 +1797,8 @@ int main()
 	TestDeltaFrozenWhenHeldBitwise();
 	TestNegativeTimeSkewAndDeepPoseHistory();
 	TestQuestProVirtualDesktopNegativeSkewNoisy250Hz();
+	TestWirelessHmdTrailingTrackerBeyondPairSkew();
+	TestSafetyExitUpdatesLastOutput();
 	if (failures == 0) std::printf("headlock filter tests passed\n");
 	return failures == 0 ? 0 : 1;
 }

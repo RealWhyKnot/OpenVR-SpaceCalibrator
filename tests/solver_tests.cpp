@@ -236,6 +236,43 @@ namespace {
 		CHECK(wrong == 0);
 	}
 
+	void TestAutomaticOneshotClearsLowRotationOnceRotationSufficient()
+	{
+		const Scenario s = MakeScenario(100, 71, 0.0005);
+		CalibrationCalc calc;
+		calc.Clear();
+
+		const std::vector<Sample> still = StillSamples(s, 50);
+		for (size_t i = 0; i < still.size(); ++i) {
+			Sample sample = still[i];
+			sample.timestamp = i * 0.05;
+			calc.PushSample(sample);
+		}
+		CHECK(!calc.ComputeAutomaticOneshot());
+		CHECK(calc.LastRejection() == SolveRejection::LowRotation);
+		CHECK(!calc.RejectionDetail().empty());
+
+		for (size_t i = 0; i < 12; ++i) {
+			Sample sample = s.samples[i];
+			sample.timestamp = 3.0 + i * 0.05;
+			calc.PushSample(sample);
+		}
+		CHECK(!calc.ComputeAutomaticOneshot());
+		CHECK(calc.LastRejection() == SolveRejection::None);
+		CHECK(calc.RejectionDetail().empty());
+
+		bool converged = false;
+		for (size_t i = 12; i < s.samples.size() && !converged; ++i) {
+			Sample sample = s.samples[i];
+			sample.timestamp = 3.0 + i * 0.05;
+			calc.PushSample(sample);
+			if (calc.ComputeAutomaticOneshot()) converged = true;
+		}
+		CHECK(converged);
+		CHECK(calc.LastRejection() == SolveRejection::None);
+		CHECK(calc.RejectionDetail().empty());
+	}
+
 }
 
 int main()
@@ -250,6 +287,7 @@ int main()
 	TestAxisVarianceIgnoresQuaternionSign();
 	TestOutlierRejectionHandlesQuaternionSign();
 	TestYawOnlySolveIsARotation();
+	TestAutomaticOneshotClearsLowRotationOnceRotationSufficient();
 
 	if (failures == 0) {
 		std::printf("solver_tests: all tests passed\n");

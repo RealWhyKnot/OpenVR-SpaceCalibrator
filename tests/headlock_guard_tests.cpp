@@ -204,6 +204,8 @@ namespace {
 		auto& pose = sample.pose;
 		pose.poseIsValid = pose.deviceIsConnected = true;
 		pose.result = vr::TrackingResult_Running_OK;
+		pose.qRotation = {1, 0, 0, 0};
+		pose.qWorldFromDriverRotation = {1, 0, 0, 0};
 		const auto tick = [&](double time) {
 			spacecal::MatchedPoses pair;
 			const auto availability = reference.Match(tracker, time, pair);
@@ -237,6 +239,7 @@ namespace {
 		protocol::DriverPoseShmem::AugmentedPose hmd{}, tracker{};
 		hmd.pose.poseIsValid = hmd.pose.deviceIsConnected = true;
 		hmd.pose.result = vr::TrackingResult_Running_OK;
+		hmd.pose.qWorldFromDriverRotation = {1, 0, 0, 0};
 		tracker.pose = hmd.pose;
 		tracker.admission = protocol::PoseAdmission::Ready;
 		const auto tick = [&](int frame) {

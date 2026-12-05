@@ -264,6 +264,64 @@ namespace driver_test {
 			MEMORY_BASIC_INFORMATION protection{};
 			CHECK(VirtualQuery(table, &protection, sizeof(protection)) && protection.Protect == PAGE_READONLY);
 		}
+		size_t ForwardNonImageTestMethod(spacecal::hook_gate::Epoch, size_t (*original)(BindingTestObject*), BindingTestObject* object)
+		{
+			return original(object);
+		}
+
+		void TestNonImageExecutableTargetBinds()
+		{
+#if defined(_M_X64)
+			using namespace spacecal::method_hooks;
+			const auto release = [](void* address) {
+				VirtualFree(address, 0, MEM_RELEASE);
+			};
+			std::unique_ptr<void, decltype(release)> codePage(VirtualAlloc(nullptr, 64, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE),
+			                                                  release);
+			CHECK(codePage != nullptr);
+			if (!codePage) return;
+			const uint8_t trampoline[] = {0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3};
+			std::memcpy(codePage.get(), trampoline, sizeof(trampoline));
+			FlushInstructionCache(GetCurrentProcess(), codePage.get(), sizeof(trampoline));
+
+			std::array<void*, 1> vtable{codePage.get()};
+			BindingTestObject obj{vtable.data()};
+			CHECK(Install(&obj, 1, {Method<0, &ForwardNonImageTestMethod>}));
+			CHECK(vtable[0] != codePage.get());
+			const auto fn = reinterpret_cast<size_t (*)(BindingTestObject*)>(vtable[0]);
+			CHECK(fn(&obj) == 42);
+#endif
+		}
+
+		void TestOptionalInterfaceHookFailureAllowsStartup(vr::IServerTrackedDeviceProvider& provider)
+		{
+			PoseHost primary;
+			std::array<void*, 9> badInputTable{};
+			int nonExecutable = 0;
+			badInputTable.fill(&nonExecutable);
+			struct BrokenInput
+			{
+				void** table;
+			} brokenInput{badInputTable.data()};
+
+			CollisionContext context(&primary);
+			context.extendedInput = &brokenInput;
+			const auto query = reinterpret_cast<void*>(&FoldedContext::Query);
+			const auto handleMethod = reinterpret_cast<void*>(&FoldedContext::DriverHandle);
+			std::array<void*, 2> contextTable{query, handleMethod};
+			FoldedContext driverContext{contextTable.data(), &context};
+
+			const auto initResult = provider.Init(reinterpret_cast<vr::IVRDriverContext*>(&driverContext));
+			CHECK(initResult == vr::VRInitError_None);
+			if (initResult != vr::VRInitError_None) return;
+
+			protocol::DriverPoseShmem ring;
+			ring.Open(OPENVR_SPACECALIBRATOR_SHMEM_NAME);
+			ReadPoseCount(ring);
+			FeedPose(&primary, 0.0, false);
+			CHECK(primary.poses == 1 && ReadPoseCount(ring) == 1);
+			provider.Cleanup();
+		}
 	}
 
 	void TestFoldedInterfaceSlots(vr::IServerTrackedDeviceProvider& provider)
@@ -365,6 +423,9 @@ namespace driver_test {
 		provider.Cleanup();
 		sendInvalidPoses();
 		CHECK(legacy.poses == 1);
+
+		TestNonImageExecutableTargetBinds();
+		TestOptionalInterfaceHookFailureAllowsStartup(provider);
 	}
 
 }

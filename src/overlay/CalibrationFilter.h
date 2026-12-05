@@ -129,6 +129,7 @@ namespace jointcal {
 			softLocked_ = false;
 			pending_ = 0;
 			jumpEvidence_ = 0;
+			batchesSinceStart_ = 0;
 			batches_ = 0;
 			tPrev_ = 0;
 			estSigR_ = cfg.sigR;
@@ -166,6 +167,7 @@ namespace jointcal {
 		double NoiseFloorMm() const { return estSigT_ * 1000.0; }
 		double CurrentJumpThresholdScale() const { return JumpThresholdScale(); }
 		bool SoftLocked() const { return softLocked_; }
+		bool HasMountCheckWindow() const { return !cfg.ladder.empty() && ring_.size() >= static_cast<size_t>(cfg.ladder.front()); }
 		bool HasRecoveryWindow() const { return ring_.size() >= kRecoverySamples; }
 		const State& Get() const { return st_; }
 		const Mat12& Covariance() const { return P_; }
@@ -190,9 +192,12 @@ namespace jointcal {
 			ev_ = {};
 			if (boundary) {
 				++generation_;
+				batchesSinceStart_ = 0;
 				ring_.clear();
 				job_.reset();
 				checkingSlip_ = false;
+				estSigR_ = cfg.sigR;
+				estSigT_ = cfg.sigT;
 			}
 		}
 
@@ -259,6 +264,7 @@ namespace jointcal {
 			ev_ = snapshot.event;
 			ring_ = snapshot.samples;
 			hist_ = snapshot.innovations;
+			batchesSinceStart_ = static_cast<int>(ring_.size() / FilterConfig::kBatch);
 			estSigR_ = std::clamp(std::isfinite(snapshot.estSigR) ? snapshot.estSigR : cfg.sigR, cfg.sigR, kMaxNoiseFloorR);
 			estSigT_ = std::clamp(std::isfinite(snapshot.estSigT) ? snapshot.estSigT : cfg.sigT, cfg.sigT, kMaxNoiseFloorT);
 			sessionConfirmed_ = snapshot.sessionConfirmed;
@@ -305,6 +311,10 @@ namespace jointcal {
 		static constexpr double kJumpNoiseBaseT = 0.0035;
 		static constexpr double kMaxJumpThresholdScale = 2.0;
 		static constexpr double kMaxStepDt = 5.0;
+		static constexpr double kMaxVerifySigR = 1.2 * kDeg;
+		static constexpr double kMaxVerifySigT = 0.012;
+		static constexpr double kMaxVerifyP80R = 3.0 * kDeg;
+		static constexpr double kMaxVerifyP80T = 0.025;
 
 		std::size_t Capacity() const
 		{
@@ -409,13 +419,20 @@ namespace jointcal {
 			return A * d.asDiagonal() * A.transpose();
 		}
 
-		static Vec3 MeanQ(It a, It b)
+		template <typename Iter> static Vec3 MeanQ(Iter a, Iter b)
 		{
 			Vec3 m = Vec3::Zero();
 			int n = 0;
-			for (It it = a; it != b; ++it, ++n)
+			for (Iter it = a; it != b; ++it, ++n)
 				m += it->q;
 			return m / std::max(n, 1);
+		}
+
+		static bool FitWindowClean(It a, It b, const State& st)
+		{
+			double sigR = 0.0, sigT = 0.0;
+			RobustScale(a, b, 1, st, sigR, sigT);
+			return std::isfinite(sigR) && std::isfinite(sigT) && sigR <= kMaxVerifySigR && sigT <= kMaxVerifySigT;
 		}
 
 		static bool Guard(const State& cand, const Mat12& P)
@@ -492,6 +509,8 @@ namespace jointcal {
 			Eigen::LLT<Mat6> lx(Pxx);
 			if (lx.info() != Eigen::Success) return false;
 			info.block<6, 6>(6, 6) = lx.solve(Mat6::Identity());
+			const bool wasArmed = armed_;
+			const int sinceStart = batchesSinceStart_;
 			const State keep = st_;
 			const Mat12 keepP = P_;
 			st_ = std::move(cand);
@@ -500,13 +519,17 @@ namespace jointcal {
 				P_ = keepP;
 				return false;
 			}
+			const bool cleanRestart = !first && FitWindowClean(a, b, st_);
 			have_ = true;
 			hist_.clear();
 			jumpEvidence_ = 0;
+			batchesSinceStart_ = 0;
 			job_.reset();
 			checkingSlip_ = false;
 			softLocked_ = false;
 			if (!first) {
+				++generation_;
+				if (!wasArmed || (sinceStart >= cfg.checkEvery && cleanRestart)) ring_.erase(ring_.begin(), a);
 				estSigR_ = cfg.sigR;
 				estSigT_ = cfg.sigT;
 			}
@@ -646,6 +669,37 @@ namespace jointcal {
 			return (next.x - prior.x).norm() + 1e-10 >= 0.015 || Log(prior.Rx.transpose() * next.Rx).norm() + 1e-10 >= 2.0 * kDeg;
 		}
 
+		static bool CalibrationShifted(const State& a, const State& b, const Vec3& qMean)
+		{
+			const double pos = ((a.Rc * qMean + a.tc) - (b.Rc * qMean + b.tc)).norm();
+			const double rot = Log(a.Rc * b.Rc.transpose()).norm();
+			return pos > 0.015 || rot > 2.0 * kDeg;
+		}
+
+		template <typename Iter> static bool FitResidualsClean(Iter a, Iter b, int stride, const SolveResult& r)
+		{
+			if (!r.ok || !std::isfinite(r.sigR) || !std::isfinite(r.sigT)) return false;
+			if (r.sigR > kMaxVerifySigR || r.sigT > kMaxVerifySigT) return false;
+			std::vector<double> nr, nt;
+			const int step = std::max(stride, 1);
+			const std::size_t approx = static_cast<std::size_t>(std::distance(a, b)) / static_cast<std::size_t>(step) + 1;
+			nr.reserve(approx);
+			nt.reserve(approx);
+			int i = 0;
+			Vec3 er = Vec3::Zero(), et = Vec3::Zero();
+			for (Iter it = a; it != b; ++it, ++i) {
+				if (i % step) continue;
+				Residual(*it, r.state, er, et);
+				nr.push_back(er.norm());
+				nt.push_back(et.norm());
+			}
+			if (nr.empty()) return false;
+			const std::size_t idx = (nr.size() - 1) * 4 / 5;
+			std::nth_element(nr.begin(), nr.begin() + static_cast<std::ptrdiff_t>(idx), nr.end());
+			std::nth_element(nt.begin(), nt.begin() + static_cast<std::ptrdiff_t>(idx), nt.end());
+			return nr[idx] <= kMaxVerifyP80R && nt[idx] <= kMaxVerifyP80T;
+		}
+
 		template <typename Iter> static double ResidualCost(Iter a, Iter b, int stride, const State& fit, const Weights& w)
 		{
 			double cost = 0.0;
@@ -681,12 +735,16 @@ namespace jointcal {
 		{
 			MountCandidate cand = Evaluate(cfg, a, b, stride, m);
 			if (!cand.ok || !verify || !PhysicalChange(prior, cand.r.state)) return cand;
+			if (!FitResidualsClean(a, b, stride, cand.r)) return cand;
 			const Iter middle = a + m / 2;
 			const MountCandidate first = Evaluate(cfg, a, middle, stride, m / 2);
 			const MountCandidate second = Evaluate(cfg, middle, b, stride, m - m / 2);
-			if (!first.ok || !second.ok || !MountObservable(cfg, first.P, 4.0 * cfg.settleEig) ||
+			const Vec3 qMean = MeanQ(a, b);
+			if (!first.ok || !second.ok || !FitResidualsClean(a, middle, stride, first.r) ||
+			    !FitResidualsClean(middle, b, stride, second.r) || !MountObservable(cfg, first.P, 4.0 * cfg.settleEig) ||
 			    !MountObservable(cfg, second.P, 4.0 * cfg.settleEig) || !PhysicalChange(prior, first.r.state) ||
-			    !PhysicalChange(prior, second.r.state) || PhysicalChange(first.r.state, second.r.state))
+			    !PhysicalChange(prior, second.r.state) || PhysicalChange(first.r.state, second.r.state) ||
+			    CalibrationShifted(first.r.state, second.r.state, qMean))
 				return cand;
 			const double priorFirst = FixedMountCost(cfg, a, middle, stride, prior);
 			const double priorSecond = FixedMountCost(cfg, middle, b, stride, prior);
@@ -710,7 +768,7 @@ namespace jointcal {
 			if (!std::isfinite(wald)) return false;
 			const bool informative = MountObservable(cfg, cand.P);
 			const bool settled = MountObservable(cfg, P_, cfg.settleEig);
-			if (!informative && !cand.verified && (trusted_ || wald > cfg.waldThr || !settled)) return false;
+			if (!informative && (trusted_ || wald > cfg.waldThr || !settled)) return false;
 			const bool physical = PhysicalChange(verifiedMount_, state);
 			if (checkingSlip_ && !physical) return false;
 			const bool significant = wald > cfg.waldThr;
@@ -919,10 +977,13 @@ namespace jointcal {
 				jumpEvidence_ = 0;
 			}
 			Eigen::LLT<Mat12> lp(P_);
-			if (lp.info() != Eigen::Success || !Update(a, b, lp.solve(Mat12::Identity()), 1))
+			if (lp.info() != Eigen::Success || !Update(a, b, lp.solve(Mat12::Identity()), 1)) {
 				ok_ = false;
-			else
+			}
+			else {
+				++batchesSinceStart_;
 				UpdateNoiseFloor(a, b);
+			}
 			if (trusted_ && !armed_ && !checkingSlip_ && batches_ % cfg.checkEvery == 0) {
 				State withVerifiedMount = st_;
 				withVerifiedMount.Rx = verifiedMount_.Rx;
@@ -946,6 +1007,7 @@ namespace jointcal {
 		bool softLocked_ = false;
 		int pending_ = 0;
 		int jumpEvidence_ = 0;
+		int batchesSinceStart_ = 0;
 		long long batches_ = 0;
 		MountConsumption mountConsumption_, replayMountConsumption_;
 		bool replayMountTiming_ = false;

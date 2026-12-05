@@ -202,7 +202,7 @@ public:
 	bool ComputeOneshot(const bool ignoreOutliers);
 	bool ComputeAutomaticOneshot();
 	int OneShotProgressPct() const { return m_oneShotProgressPct; }
-	bool ApplyAutomaticFilter();
+	bool ApplyAutomaticFilter(bool* lerpOut = nullptr);
 	bool ComputeIncremental(bool& lerp, double threshold, double relPoseMaxError, const bool ignoreOutliers);
 
 	size_t SampleCount() const { return m_samples.size(); }
@@ -275,6 +275,14 @@ private:
 	static constexpr int kFilterHoldLimitBatches = 60;
 	static constexpr double kFilterHoldMetres = 0.020;
 	static constexpr double kFilterHoldRadians = 1.0 * EIGEN_PI / 180.0;
+	static constexpr double kQuarantineRecoverySeconds = 2.5;
+	static constexpr size_t kQuarantineMinSamples = 15;
+	bool m_quarantineTracking = false;
+	double m_quarantineSince = -INFINITY;
+	double m_quarantineLastTime = -INFINITY;
+	Sample m_quarantineAnchor;
+	Sample m_quarantinePrev;
+	size_t m_quarantineSamples = 0;
 
 	enum class FilterOutcome
 	{
@@ -284,6 +292,8 @@ private:
 	};
 
 	void SeedFilter();
+	void ResetQuarantineTracking();
+	bool ObserveQuarantineRecovery(const Sample& sample);
 	void BeginRebaseRecovery();
 	void ClearRebaseRecovery();
 	bool RebaseCorrectionIsSafe(const Eigen::AffineCompact3d& calibration, double* movedOut = nullptr, double* turnedOut = nullptr) const;
@@ -315,7 +325,8 @@ private:
 	Eigen::Vector4d ComputeAxisVariance() const;
 
 	[[nodiscard]] bool ValidateCalibration(const Eigen::AffineCompact3d& calibration, double* errorOut = nullptr,
-	                                       Eigen::Vector3d* posOffsetV = nullptr, const std::vector<bool>* valids = nullptr);
+	                                       Eigen::Vector3d* posOffsetV = nullptr, const std::vector<bool>* valids = nullptr,
+	                                       bool robust = false);
 	[[nodiscard]] bool ValidateCalibrationTight(const Eigen::AffineCompact3d& calibration, double* errorOut = nullptr,
 	                                            Eigen::Vector3d* posOffsetV = nullptr, const std::vector<bool>* valids = nullptr) const;
 	void ComputeInstantOffset();

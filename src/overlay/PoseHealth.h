@@ -69,28 +69,25 @@ namespace spacecal {
 		Lost
 	};
 
+	inline bool QuaternionUsable(const vr::HmdQuaternion_t& q)
+	{
+		if (!std::isfinite(q.w) || !std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z)) return false;
+		const double norm = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+		return std::isfinite(norm) && norm > headlock::kMinQuatNorm;
+	}
+
 	inline bool PoseIsFinite(const vr::DriverPose_t& pose)
 	{
-		const vr::HmdQuaternion_t& rot = pose.qRotation;
-		const vr::HmdQuaternion_t& world = pose.qWorldFromDriverRotation;
 		const double values[] = {pose.vecPosition[0],
 		                         pose.vecPosition[1],
 		                         pose.vecPosition[2],
 		                         pose.vecWorldFromDriverTranslation[0],
 		                         pose.vecWorldFromDriverTranslation[1],
-		                         pose.vecWorldFromDriverTranslation[2],
-		                         rot.w,
-		                         rot.x,
-		                         rot.y,
-		                         rot.z,
-		                         world.w,
-		                         world.x,
-		                         world.y,
-		                         world.z};
+		                         pose.vecWorldFromDriverTranslation[2]};
 		for (double value : values) {
 			if (!std::isfinite(value)) return false;
 		}
-		return true;
+		return QuaternionUsable(pose.qRotation) && QuaternionUsable(pose.qWorldFromDriverRotation);
 	}
 
 	inline SampleVerdict ClassifySamplePose(const vr::DriverPose_t& pose)
@@ -148,9 +145,17 @@ namespace spacecal {
 		bool MatchLatest(const PoseCallbacks& target, double now, MatchedPoses& pair) const
 		{
 			if (RecoveringOrigin() || target.RecoveringOrigin() || !target.runtimeTracking_) return false;
-			const auto* tracking = target.history_.Nearest(target.latestTime_);
-			const auto* reference = tracking ? history_.Nearest(tracking->time) : nullptr;
-			if (!reference || !FreshPosePair(now, reference->time, tracking->time)) return false;
+			const Entry* reference = nullptr;
+			const Entry* tracking = nullptr;
+			if (latestTime_ < target.latestTime_) {
+				reference = history_.Nearest(latestTime_);
+				tracking = reference ? target.history_.Nearest(reference->time) : nullptr;
+			}
+			else {
+				tracking = target.history_.Nearest(target.latestTime_);
+				reference = tracking ? history_.Nearest(tracking->time) : nullptr;
+			}
+			if (!reference || !tracking || !FreshPosePair(now, reference->time, tracking->time)) return false;
 			pair = {reference->pose,  tracking->pose,   reference->time,         tracking->time,
 			        basisGeneration_, continuityEpoch_, target.continuityEpoch_, target.runtimeEpoch_};
 			return true;
@@ -167,17 +172,32 @@ namespace spacecal {
 			}
 			if (std::fabs(now - latestTime_) > kStalePoseSec || std::fabs(now - target.latestTime_) > kStalePoseSec)
 				return PairAvailability::Gap;
-			const auto* tracking = target.history_.Nearest(target.latestTime_, target.consumedTime_ + headlock::kMinStep);
-			if (!tracking) return PairAvailability::Waiting;
-			const auto* reference = history_.Nearest(tracking->time, consumedTime_ + headlock::kMinStep);
-			if (!reference || !FreshPosePair(now, reference->time, tracking->time)) {
-				const auto* candidate =
-				    reference ? reference : history_.Nearest(tracking->time, consumedTime_ + headlock::kMinStep, INFINITY);
-				const auto* shown = candidate ? candidate : history_.Nearest(tracking->time, -INFINITY, INFINITY);
-				timing_ = Timing(now, candidate != nullptr, shown, *tracking);
-				return PairAvailability::Skewed;
+			const Entry* reference = nullptr;
+			const Entry* tracking = nullptr;
+			if (latestTime_ < target.latestTime_) {
+				reference = history_.Nearest(latestTime_, consumedTime_ + headlock::kMinStep);
+				if (!reference) return PairAvailability::Waiting;
+				tracking = target.history_.Nearest(reference->time, target.consumedTime_ + headlock::kMinStep);
+				if (!tracking || !FreshPosePair(now, reference->time, tracking->time)) {
+					const auto* candidate =
+					    tracking ? tracking : target.history_.Nearest(reference->time, target.consumedTime_ + headlock::kMinStep, INFINITY);
+					timing_ = Timing(now, true, reference, candidate);
+					return PairAvailability::Skewed;
+				}
 			}
-			timing_ = Timing(now, true, reference, *tracking);
+			else {
+				tracking = target.history_.Nearest(target.latestTime_, target.consumedTime_ + headlock::kMinStep);
+				if (!tracking) return PairAvailability::Waiting;
+				reference = history_.Nearest(tracking->time, consumedTime_ + headlock::kMinStep);
+				if (!reference || !FreshPosePair(now, reference->time, tracking->time)) {
+					const auto* candidate =
+					    reference ? reference : history_.Nearest(tracking->time, consumedTime_ + headlock::kMinStep, INFINITY);
+					const auto* shown = candidate ? candidate : history_.Nearest(tracking->time, -INFINITY, INFINITY);
+					timing_ = Timing(now, candidate != nullptr, shown, tracking);
+					return PairAvailability::Skewed;
+				}
+			}
+			timing_ = Timing(now, true, reference, tracking);
 			consumedTime_ = reference->time;
 			target.consumedTime_ = tracking->time;
 			pair = {reference->pose,  tracking->pose,   reference->time,         tracking->time,
@@ -188,13 +208,15 @@ namespace spacecal {
 	private:
 		using Entry = headlock::PoseHistory<vr::DriverPose_t>::Entry;
 
-		static PairTiming Timing(double now, bool referenceCandidate, const Entry* reference, const Entry& target)
+		static PairTiming Timing(double now, bool referenceCandidate, const Entry* reference, const Entry* target)
 		{
 			PairTiming timing;
 			timing.referenceCandidate = referenceCandidate;
 			timing.now = now;
-			timing.targetTime = target.time;
-			timing.targetOffset = target.pose.poseTimeOffset;
+			if (target) {
+				timing.targetTime = target->time;
+				timing.targetOffset = target->pose.poseTimeOffset;
+			}
 			if (reference) {
 				timing.referenceTime = reference->time;
 				timing.referenceOffset = reference->pose.poseTimeOffset;

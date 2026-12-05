@@ -357,6 +357,7 @@ namespace {
 		pose.poseIsValid = true;
 		pose.result = vr::TrackingResult_Running_OK;
 		pose.qRotation = {1, 0, 0, 0};
+		pose.qWorldFromDriverRotation = {1, 0, 0, 0};
 		CHECK(spacecal::ClassifySamplePose(pose) == spacecal::SampleVerdict::Use);
 		pose.vecPosition[1] = kNaN;
 		CHECK(spacecal::ClassifySamplePose(pose) != spacecal::SampleVerdict::Use);

@@ -65,14 +65,82 @@ public:
 	bool HandleSetHeadLock(const protocol::HeadLockConfig& config);
 	bool HandleGetHeadLockStatus(protocol::HeadLockStatus& status);
 
+	struct TrackerSnapshot
+	{
+		double pos[3] = {0.0, 0.0, 0.0};
+		double rot[4] = {1.0, 0.0, 0.0, 0.0};
+		int64_t qpc = 0;
+		double poseSeconds = 0.0;
+		uint8_t healthy = 0;
+		uint8_t calibrated = 0;
+		uint8_t _pad[6] = {};
+	};
+
+	static constexpr size_t kTrackerSnapshotRingSize = 8;
+
+	struct TrackerSnapshotRing
+	{
+		std::atomic<uint32_t> writeIndex{0};
+		spacecal::Seqlock<TrackerSnapshot> slots[kTrackerSnapshotRingSize];
+
+		void Write(const TrackerSnapshot& snap)
+		{
+			const uint32_t next = writeIndex.load(std::memory_order_relaxed);
+			slots[next % kTrackerSnapshotRingSize].Write(snap);
+			writeIndex.store(next + 1, std::memory_order_release);
+		}
+
+		template <typename Fn> void Drain(uint32_t& seen, Fn&& onSample) const
+		{
+			const uint32_t writeCount = writeIndex.load(std::memory_order_acquire);
+			constexpr uint32_t kRingSize = static_cast<uint32_t>(kTrackerSnapshotRingSize);
+			if (writeCount == 0 || writeCount == seen) return;
+			uint32_t start = seen;
+			if (start == UINT32_MAX || writeCount - start >= kRingSize) {
+				start = writeCount >= kRingSize ? writeCount - (kRingSize - 1) : 0;
+			}
+			uint32_t lastRead = seen;
+			for (uint32_t idx = start; idx < writeCount; ++idx) {
+				TrackerSnapshot sample;
+				uint32_t slotSeen = UINT32_MAX;
+				if (!slots[idx % kRingSize].ReadIfChanged(sample, slotSeen)) continue;
+				const uint32_t currentWrite = writeIndex.load(std::memory_order_acquire);
+				if (currentWrite - idx >= kRingSize) continue;
+				lastRead = idx + 1;
+				onSample(sample);
+			}
+			if (lastRead != UINT32_MAX) seen = lastRead;
+		}
+	};
+
 	protocol::FingerSmoothingConfig GetFingerSmoothingConfig() const
 	{
+		struct Cache
+		{
+			uint64_t ownerId = 0;
+			protocol::FingerSmoothingConfig config{};
+		};
+		thread_local Cache cache;
+		if (cache.ownerId != instanceId_) {
+			cache.ownerId = instanceId_;
+			cache.config = {};
+		}
 		protocol::FingerSmoothingConfig config{};
-		spacecal::ReadSeqlockConsistent(fingerCfgLock, config);
-		return config;
+		if (spacecal::ReadSeqlockConsistent(fingerCfgLock, config)) {
+			cache.config = config;
+			return config;
+		}
+		return cache.config;
 	}
 
 private:
+	static uint64_t NextInstanceId()
+	{
+		static std::atomic<uint64_t> next{1};
+		return next.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	const uint64_t instanceId_ = NextInstanceId();
 	Clock blendClock = nullptr;
 
 	vr::EVRInitError InitSession(vr::IVRDriverContext* context);
@@ -165,18 +233,9 @@ private:
 	spacecal::Seqlock<DriverSettings> settingsLock;
 
 	spacecal::Seqlock<SmoothingStatsSnapshot> statsLocks[vr::k_unMaxTrackedDeviceCount];
+	SmoothingStatsSnapshot lastStatsSnapshots[vr::k_unMaxTrackedDeviceCount];
+	protocol::FingerSmoothingConfig ipcFingerCfg{};
 	spacecal::Seqlock<protocol::FingerSmoothingConfig> fingerCfgLock;
-
-	struct TrackerSnapshot
-	{
-		double pos[3] = {0.0, 0.0, 0.0};
-		double rot[4] = {1.0, 0.0, 0.0, 0.0};
-		int64_t qpc = 0;
-		double poseSeconds = 0.0;
-		uint8_t healthy = 0;
-		uint8_t calibrated = 0;
-		uint8_t _pad[6] = {};
-	};
 
 	struct HeadLockDesired
 	{
@@ -211,6 +270,8 @@ private:
 		int64_t lastHmdCallback = 0;
 		spacecal::headlock::Pose safeCorrection;
 		bool outputLimited = false;
+		double carryOutwardPos = 0.0;
+		double carryOutwardRot = 0.0;
 		int64_t lastStatusQpc = 0;
 		protocol::HeadLockStatus published{};
 		uint8_t lastState = 0;
@@ -221,7 +282,7 @@ private:
 	HeadLockDesired ipcHeadLock;
 	spacecal::Seqlock<HeadLockDesired> headLockCfgLock;
 	spacecal::Seqlock<protocol::HeadLockStatus> headLockStatusLock;
-	spacecal::Seqlock<TrackerSnapshot> trackerSnapshots[vr::k_unMaxTrackedDeviceCount];
+	TrackerSnapshotRing trackerSnapshots[vr::k_unMaxTrackedDeviceCount];
 	std::atomic<int64_t> headLockOriginEvent{0};
 	std::atomic<uint32_t> headLockTracker{UINT32_MAX};
 	int64_t (*headLockClock)() = nullptr;

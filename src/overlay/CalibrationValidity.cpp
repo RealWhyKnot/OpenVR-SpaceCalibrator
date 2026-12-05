@@ -210,14 +210,14 @@ Eigen::Vector4d CalibrationCalc::ComputeAxisVariance() const
 }
 
 [[nodiscard]] bool CalibrationCalc::ValidateCalibration(const Eigen::AffineCompact3d& calibration, double* error,
-                                                        Eigen::Vector3d* posOffsetV, const std::vector<bool>* valids)
+                                                        Eigen::Vector3d* posOffsetV, const std::vector<bool>* valids, bool robust)
 {
 	if (!calibration.matrix().allFinite()) {
 		if (error) *error = INFINITY;
 		return false;
 	}
 
-	if (!valids) {
+	if (!valids && !robust) {
 		const auto posOffset = ComputeRefToTargetOffset(calibration);
 		if (posOffsetV) *posOffsetV = posOffset;
 		const double rmsError = RetargetingErrorRMS(posOffset, calibration);
@@ -242,7 +242,7 @@ Eigen::Vector4d CalibrationCalc::ComputeAxisVariance() const
 				offsets[static_cast<size_t>(a)].push_back(hmdSpace(a));
 		}
 	};
-	const std::vector<bool>* activeMask = valids->size() == m_samples.size() ? valids : nullptr;
+	const std::vector<bool>* activeMask = (valids && valids->size() == m_samples.size()) ? valids : nullptr;
 	collect(activeMask);
 	if (perSample.empty() && activeMask) collect(nullptr);
 	if (perSample.empty()) {
@@ -261,7 +261,8 @@ Eigen::Vector4d CalibrationCalc::ComputeAxisVariance() const
 		norms.push_back((hmdSpace - posOffset).norm());
 
 	std::sort(norms.begin(), norms.end());
-	const size_t keep = std::max<size_t>(1, norms.size() - norms.size() / 10);
+	const size_t trim = norms.size() >= 5 ? std::max<size_t>(1, norms.size() / 10) : 0;
+	const size_t keep = norms.size() - trim;
 	double sumSq = 0.0;
 	for (size_t i = 0; i < keep; ++i)
 		sumSq += norms[i] * norms[i];

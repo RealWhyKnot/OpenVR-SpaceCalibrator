@@ -109,12 +109,22 @@ namespace spacecal::method_hooks {
 			return pinned;
 		}
 
+		bool PinTarget(void* original)
+		{
+			MEMORY_BASIC_INFORMATION info{};
+			if (!VirtualQuery(original, &info, sizeof(info)) || info.State != MEM_COMMIT) return false;
+			if (info.Type == MEM_IMAGE) return PinModule(original);
+			LOG("Warning: hook target %p resides in non-image executable memory (type 0x%lx); binding without module pin", original,
+			    (unsigned long)info.Type);
+			return true;
+		}
+
 		void* Bind(void* original, const Patch& patch)
 		{
 			for (const auto& binding : bindings) {
 				if (binding.original == original && binding.bind == patch.bind) return binding.detour;
 			}
-			if (!PinDriver() || !PinModule(original)) return nullptr;
+			if (!PinDriver() || !PinTarget(original)) return nullptr;
 			auto* detour = patch.bind(original);
 			if (detour) bindings.push_back({original, detour, patch.bind, patch.release});
 			return detour;
