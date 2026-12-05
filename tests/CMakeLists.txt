@@ -227,6 +227,7 @@ foreach(replay_target calibration_replay_tests calibration_replay_tool headlock_
 	target_link_libraries(${replay_target} PRIVATE calibration_replay_support)
 	set_target_properties(${replay_target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON FOLDER "tests")
 endforeach()
+target_compile_definitions(calibration_replay_tests PRIVATE SPACECAL_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 add_test(NAME calibration_replay COMMAND calibration_replay_tests)
 add_test(NAME headlock_guard COMMAND headlock_guard_tests)
 
