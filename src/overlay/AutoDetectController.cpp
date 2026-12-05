@@ -36,7 +36,7 @@ void AutoDetectController::Tick(double time)
 
 	if (time - lastStateRefresh_ >= 1.0) {
 		lastStateRefresh_ = time;
-		VRState state = VRState::Load();
+		VRState state = VRState::LoadCached();
 		state.DropIgnoredTrackingSystems();
 		const auto headset = [](const VRDevice& device) {
 			return device.connected && device.deviceClass == vr::TrackedDeviceClass_HMD;

@@ -177,8 +177,18 @@ namespace {
 		if (entered || saved || canceled) nickEditSerial.clear();
 	}
 
-	void DrawStationPanel(BaseStationsController& ctl, const Station& station, const std::map<uint8_t, std::string>& occupancy,
-	                      bool bluetoothFailed, bool hadPopupOnEntry)
+	bool HasChannelConflict(const std::vector<Station>& stations)
+	{
+		uint8_t seen[17] = {};
+		for (const Station& s : stations) {
+			if (s.kind != StationKind::V2 || s.channel < 1 || s.channel > 16) continue;
+			if (++seen[s.channel] > 1) return true;
+		}
+		return false;
+	}
+
+	void DrawStationPanel(BaseStationsController& ctl, const Station& station, const std::vector<Station>& stations, bool bluetoothFailed,
+	                      bool hadPopupOnEntry)
 	{
 		ImGui::PushID(station.serial.c_str());
 		if (ui::BeginPanel("station")) {
@@ -188,25 +198,23 @@ namespace {
 			                          : bluetoothFailed    ? StatusLabel{"Bluetooth off", StatusTone::Idle}
 			                          : !station.seenByBle ? StatusLabel{"Not seen (BLE)", StatusTone::Idle}
 			                                               : PowerStateBadge(station);
-			const char* model = station.kind == StationKind::V1 ? "1.0" : notV2 ? "" : "2.0";
-			std::string details = model;
-			if (station.seenBySteamVr) {
-				if (!details.empty()) details += " | ";
-				details += "Used by SteamVR";
-			}
+			const char* details = station.kind == StationKind::V1 ? (station.seenBySteamVr ? "1.0 | Used by SteamVR" : "1.0")
+			                      : !notV2                        ? (station.seenBySteamVr ? "2.0 | Used by SteamVR" : "2.0")
+			                      : station.seenBySteamVr         ? "Used by SteamVR"
+			                                                      : "";
 
 			const float avail = ImGui::GetContentRegionAvail().x;
 			const float rowRight = ImGui::GetCursorScreenPos().x + avail;
 			const float statusWidth = ImGui::CalcTextSize(power.label).x;
 			const float statusLeft = rowRight - statusWidth;
-			const std::string title = StationName(station);
+			const char* title = station.nickname.empty() ? station.serial.c_str() : station.nickname.c_str();
 
 			const float topY = ImGui::GetCursorPosY();
 			const float sectionH = ui::fontSection ? ui::fontSection->FontSize : ImGui::GetFontSize();
 			const float bodyH = ui::fontBody ? ui::fontBody->FontSize : ImGui::GetFontSize();
 
 			ImGui::PushFont(ui::fontSection);
-			ui::TextFit(title.c_str(), std::max(1.0f, avail - statusWidth - 16.0f));
+			ui::TextFit(title, std::max(1.0f, avail - statusWidth - 16.0f));
 			ImGui::PopFont();
 
 			ImGui::SetCursorPosY(topY + std::max(0.0f, std::floor((sectionH - bodyH) * 0.5f)));
@@ -218,10 +226,10 @@ namespace {
 				Tooltip("Station not seen over Bluetooth.");
 			ImGui::SetCursorPosY(topY + sectionH + 4.0f);
 
-			if (!details.empty()) {
+			if (details[0] != '\0') {
 				ImGui::PushFont(ui::fontSmall);
 				ImGui::PushStyleColor(ImGuiCol_Text, ui::Colors().textMuted);
-				ImGui::TextUnformatted(details.c_str());
+				ImGui::TextUnformatted(details);
 				ImGui::PopStyleColor();
 				ImGui::PopFont();
 			}
@@ -229,12 +237,18 @@ namespace {
 			ImGui::Spacing();
 
 			const ImGuiStyle& style = ImGui::GetStyle();
-			const std::string channelLabel = station.channel ? "Channel " + std::to_string(station.channel) : "Set channel";
+			char channelButton[40];
+			if (station.channel) {
+				snprintf(channelButton, sizeof channelButton, "Channel %u###Station channel", static_cast<unsigned>(station.channel));
+			}
+			else {
+				snprintf(channelButton, sizeof channelButton, "Set channel###Station channel");
+			}
 			constexpr float kGroupGap = 12.0f;
 			const float powerWidth = ButtonWidth("Wake") + ButtonWidth("Standby") + ButtonWidth("Sleep") + style.ItemSpacing.x * 2.0f;
 			const float renameWidth = ButtonWidth("Rename");
 			float middleToolsWidth = ButtonWidth("Identify");
-			if (!notV2) middleToolsWidth += style.ItemSpacing.x + ButtonWidth(channelLabel.c_str());
+			if (!notV2) middleToolsWidth += style.ItemSpacing.x + ButtonWidth(channelButton);
 			const float totalWidth = powerWidth + kGroupGap + middleToolsWidth + style.ItemSpacing.x + renameWidth;
 			const bool singleRow = totalWidth <= avail;
 
@@ -265,13 +279,14 @@ namespace {
 			if (!notV2) {
 				ImGui::SameLine();
 				ui::BeginDisabledLook(unseen);
-				if (ui::ActionButton((channelLabel + "###Station channel").c_str())) ImGui::OpenPopup("Station channel");
+				if (ui::ActionButton(channelButton)) ImGui::OpenPopup("Station channel");
 				ui::EndDisabledLook();
 				Tooltip(unseen ? "Station unavailable over Bluetooth." : "Assign a unique tracking channel.");
 				if (ImGui::BeginPopup("Station channel")) {
 					ui::SectionHeading("Choose a channel");
 					ImGui::Spacing();
 					ImGui::BeginDisabled(unseen);
+					const auto occupancy = ChannelOccupancy(stations);
 					DrawChannelGrid(station, occupancy);
 					ImGui::EndDisabled();
 					ImGui::EndPopup();
@@ -360,8 +375,7 @@ void DrawBaseStationsPage()
 	ImGui::SetCursorPosY(headerTop + buttonHeight + ui::kSectionGap);
 
 	const bool hadPopupOnEntry = ui::AnyPopupOpenOrClosing();
-	const auto conflicts = ConflictingChannels(stations);
-	if (!conflicts.empty()) {
+	if (HasChannelConflict(stations)) {
 		bool fixClicked = false;
 		if (ui::BeginNote("channel_conflict", ui::NoteTone::Error)) {
 			const float buttonWidth = ButtonWidth("Fix channels");
@@ -419,9 +433,8 @@ void DrawBaseStationsPage()
 		ui::CardGap();
 	}
 
-	const auto occupancy = ChannelOccupancy(stations);
 	for (size_t i = 0; i < stations.size(); ++i) {
-		DrawStationPanel(ctl, stations[i], occupancy, bluetoothFailed, hadPopupOnEntry);
+		DrawStationPanel(ctl, stations[i], stations, bluetoothFailed, hadPopupOnEntry);
 		ui::CardGap();
 	}
 

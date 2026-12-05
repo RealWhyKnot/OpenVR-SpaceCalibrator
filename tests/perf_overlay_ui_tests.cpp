@@ -1214,6 +1214,19 @@ namespace {
 		    (unsigned long long)one.otherProp, (unsigned long long)heap.allocations, seconds * 1e6);
 		PERF_CHECK(state.devices.size() == 6);
 		PERF_CHECK(one.deviceClass == vr::k_unMaxTrackedDeviceCount);
+
+		VRState::InvalidateCache();
+		fakevr::calls = {};
+		const VRState& cachedFirst = VRState::LoadCached(1000.0);
+		const uint64_t firstCalls = fakevr::calls.Total();
+		fakevr::calls = {};
+		const VRState& cachedSecond = VRState::LoadCached(1000.0);
+		PERF_CHECK(firstCalls > 0);
+		PERF_CHECK(fakevr::calls.Total() == 0);
+		PERF_CHECK(cachedFirst.devices.size() == cachedSecond.devices.size());
+		fakevr::calls = {};
+		VRState::LoadCached(1000.0, true);
+		PERF_CHECK(fakevr::calls.Total() == firstCalls);
 	}
 
 	void TestPages()
@@ -2638,6 +2651,41 @@ namespace {
 		desktopFrame();
 		ResetCalibration();
 	}
+
+	void TestStandbyTargetSystemSelection()
+	{
+		Connect();
+		ResetCalibration();
+		ResetChosenDevices();
+
+		for (const std::vector<std::string>& systems :
+		     {std::vector<std::string>{"oculus", "lighthouse"}, std::vector<std::string>{"oculus", "pico", "lighthouse"}}) {
+			VRState state;
+			state.trackingSystems = systems;
+
+			CalCtx.state = CalibrationState::ContinuousStandby;
+			CalCtx.referenceTrackingSystem = "oculus";
+			CalCtx.targetTrackingSystem.clear();
+			CalCtx.referenceStandby = {"oculus", "Oculus Quest 3", "2G0YC1ZF8J0123"};
+			CalCtx.targetStandby = {"lighthouse", "VIVE Tracker 3.0 MV", "LHR-1A2B3C4D"};
+
+			DeviceSelection seed;
+			seed.referenceTrackingSystem = "oculus";
+			seed.targetTrackingSystem.clear();
+			seed.referenceStandby = CalCtx.referenceStandby;
+			seed.targetStandby = CalCtx.targetStandby;
+			BeginChooseDevices(seed);
+
+			ContentFrame([&] { BuildSystemSelection(state); });
+			UseChosenDevices();
+			const DeviceSelection chosen = CalibrationDeviceSelection(state, false, false);
+			PERF_CHECK(chosen.referenceTrackingSystem == "oculus");
+			PERF_CHECK(chosen.targetTrackingSystem == "lighthouse");
+			ResetChosenDevices();
+		}
+
+		ResetCalibration();
+	}
 }
 
 int main()
@@ -2668,6 +2716,7 @@ int main()
 	TestRawPosePanel();
 	TestAutoDetectTick();
 	TestStartupAndFirstUse();
+	TestStandbyTargetSystemSelection();
 
 	ImGui::DestroyContext();
 	perf::RemoveHeapMeter();

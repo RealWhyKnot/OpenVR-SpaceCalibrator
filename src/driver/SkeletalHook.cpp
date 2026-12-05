@@ -206,7 +206,7 @@ namespace spacecal::skeletal_hook {
 		bool SmoothUpdate(vr::VRInputComponentHandle_t handle, vr::EVRSkeletalMotionRange motionRange, const vr::VRBoneTransform_t* input,
 		                  uint32_t count, vr::VRBoneTransform_t* output)
 		{
-			if (!g_driver) return false;
+			if (!g_driver || !g_driver->IsFingerSmoothingEnabled()) return false;
 			if (!input || count != math::kFingerBoneCount) {
 				RecordUpdateFault(g_invalidTransforms, "Invalid transforms in", handle, count, motionRange);
 				return false;

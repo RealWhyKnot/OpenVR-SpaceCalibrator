@@ -427,9 +427,12 @@ namespace protocol {
 		std::string LastErrorString(DWORD lastError)
 		{
 			LPSTR buffer = nullptr;
-			size_t size = FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL,
-			                             lastError, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (LPSTR)&buffer, 0, NULL);
-
+			const DWORD size = FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+			                                  NULL, lastError, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (LPSTR)&buffer, 0, NULL);
+			if (size == 0 || !buffer) {
+				if (buffer) LocalFree(buffer);
+				return {};
+			}
 			std::string message(buffer, size);
 			LocalFree(buffer);
 			return message;

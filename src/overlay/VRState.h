@@ -49,4 +49,6 @@ struct VRState
 	}
 
 	static VRState Load();
+	static const VRState& LoadCached(double maxAgeMs = 150.0, bool forceRefresh = false);
+	static void InvalidateCache();
 };

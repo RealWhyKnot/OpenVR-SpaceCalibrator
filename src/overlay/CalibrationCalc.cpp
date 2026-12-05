@@ -447,6 +447,8 @@ void CalibrationCalc::FeedFilter(const Sample& sample)
 	js.Q = sample.target.rot;
 	js.q = sample.target.trans;
 	js.t = sample.timestamp;
+	js.angVelRad = sample.angVelRad;
+	js.linVelMps = sample.linVelMps;
 	m_filter.cfg.lockRelative = lockRelativePosition;
 	m_filter.cfg.asyncCheck = asyncMountCheck;
 	m_filter.cfg.guardedPairs = guardPairMotion;
@@ -859,20 +861,37 @@ Eigen::Vector3d CalibrationCalc::CalibrateTranslation(const Eigen::Matrix3d& rot
 
 	if (terms.size() < 2) return Eigen::Vector3d::Zero();
 
-	auto solvePairwise = [&](const std::vector<bool>* keep) {
+	auto solveCentered = [&](const std::vector<bool>* keep) -> Eigen::Vector3d {
+		Eigen::Matrix3d meanRefInv = Eigen::Matrix3d::Zero();
+		Eigen::Matrix3d meanTargetInv = Eigen::Matrix3d::Zero();
+		Eigen::Vector3d meanRefOffset = Eigen::Vector3d::Zero();
+		Eigen::Vector3d meanTargetOffset = Eigen::Vector3d::Zero();
+		size_t count = 0;
+		for (size_t i = 0; i < terms.size(); ++i) {
+			if (keep && !(*keep)[i]) continue;
+			meanRefInv.noalias() += terms[i].t.refInverse;
+			meanTargetInv.noalias() += terms[i].t.targetInverse;
+			meanRefOffset.noalias() += terms[i].t.refOffset;
+			meanTargetOffset.noalias() += terms[i].t.targetOffset;
+			++count;
+		}
+		if (count < 2) return Eigen::Vector3d::Zero();
+		const double invCount = 1.0 / static_cast<double>(count);
+		meanRefInv *= invCount;
+		meanTargetInv *= invCount;
+		meanRefOffset *= invCount;
+		meanTargetOffset *= invCount;
+
 		StreamingLeastSquares3 solver;
 		for (size_t i = 0; i < terms.size(); ++i) {
 			if (keep && !(*keep)[i]) continue;
-			for (size_t j = 0; j < i; ++j) {
-				if (keep && !(*keep)[j]) continue;
-				solver.AddRows(terms[j].t.refInverse - terms[i].t.refInverse, terms[j].t.refOffset - terms[i].t.refOffset);
-				solver.AddRows(terms[j].t.targetInverse - terms[i].t.targetInverse, terms[j].t.targetOffset - terms[i].t.targetOffset);
-			}
+			solver.AddRows(terms[i].t.refInverse - meanRefInv, terms[i].t.refOffset - meanRefOffset);
+			solver.AddRows(terms[i].t.targetInverse - meanTargetInv, terms[i].t.targetOffset - meanTargetOffset);
 		}
 		return solver.Solve();
 	};
 
-	if (!valids || terms.size() < 8) return solvePairwise(nullptr);
+	if (!valids || terms.size() < 8) return solveCentered(nullptr);
 
 	auto medianVec = [](std::vector<double>& v) {
 		if (v.empty()) return 0.0;
@@ -915,7 +934,7 @@ Eigen::Vector3d CalibrationCalc::CalibrateTranslation(const Eigen::Matrix3d& rot
 		return true;
 	};
 
-	if (!solveWeighted()) return solvePairwise(nullptr);
+	if (!solveWeighted()) return solveCentered(nullptr);
 	std::vector<double> errs(terms.size(), 0.0);
 	double sigma = 0.005;
 	auto updateResiduals = [&]() {
@@ -942,10 +961,10 @@ Eigen::Vector3d CalibrationCalc::CalibrateTranslation(const Eigen::Matrix3d& rot
 		}
 	}
 	if (kept >= 4 && kept * 10 >= terms.size() * 7 && kept < terms.size()) {
-		const Eigen::Vector3d refined = solvePairwise(&keep);
+		const Eigen::Vector3d refined = solveCentered(&keep);
 		if (refined.allFinite()) return refined;
 	}
-	return solvePairwise(nullptr);
+	return solveCentered(nullptr);
 }
 
 Eigen::AffineCompact3d CalibrationCalc::ComputeCalibration(const bool ignoreOutliers, std::vector<bool>* validsOut,
@@ -974,27 +993,27 @@ namespace {
 	class PoseAverager
 	{
 	private:
-		Eigen::Matrix<double, 4, Eigen::Dynamic> quatAvg;
+		Eigen::Matrix4d quatSum = Eigen::Matrix4d::Zero();
 		Eigen::Vector3d accum = Eigen::Vector3d::Zero();
 		int i = 0;
 
 	public:
-		PoseAverager(size_t n_samples) { quatAvg.resize(4, n_samples); }
+		int Count() const { return i; }
 
 		template <typename P> void Push(const P& pose)
 		{
-			const Eigen::Quaterniond rot(pose.rotation());
-			quatAvg.col(i++) = Eigen::Vector4d(rot.w(), rot.x(), rot.y(), rot.z());
+			const Eigen::Quaterniond rot(pose.linear());
+			const Eigen::Vector4d q(rot.w(), rot.x(), rot.y(), rot.z());
+			quatSum.noalias() += q * q.transpose();
 			accum += pose.translation();
+			++i;
 		}
 
-		Eigen::AffineCompact3d Average()
+		Eigen::AffineCompact3d Average() const
 		{
 			if (i == 0) return Eigen::AffineCompact3d::Identity();
-			auto quatT = quatAvg.transpose();
-			Eigen::Matrix4d quatMul = quatAvg * quatT;
 			Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d> solver;
-			solver.compute(quatMul);
+			solver.compute(quatSum);
 
 			Eigen::Vector4d quatAvgV = solver.eigenvectors().col(3).real().normalized();
 			Eigen::Quaterniond avgQ(quatAvgV(0), quatAvgV(1), quatAvgV(2), quatAvgV(3));
@@ -1005,43 +1024,44 @@ namespace {
 
 			return pose;
 		}
-
-		template <typename XS, typename F> static Eigen::AffineCompact3d AverageFor(const XS& samples, const F& poseProvider)
-		{
-			int sampleCount = 0;
-
-			for (auto& sample : samples) {
-				if (!sample.valid) continue;
-
-				sampleCount++;
-			}
-
-			PoseAverager accum(sampleCount);
-
-			for (auto& sample : samples) {
-				if (!sample.valid) continue;
-				auto pose = poseProvider(sample);
-				accum.Push(pose);
-			}
-
-			return accum.Average();
-		}
 	};
 }
 
-Eigen::AffineCompact3d CalibrationCalc::EstimateRefToTargetPose(const Eigen::AffineCompact3d& calibration) const
+Eigen::AffineCompact3d CalibrationCalc::EstimateRefToTargetPose(const Eigen::AffineCompact3d& calibration,
+                                                                const std::vector<bool>* valids) const
 {
-	return PoseAverager::AverageFor(m_samples, [&](const auto& sample) {
-		return Eigen::Affine3d(sample.ref.ToAffine().inverse() * calibration * sample.target.ToAffine());
-	});
+	auto average = [&](const std::vector<bool>* mask) {
+		PoseAverager accum;
+		for (size_t idx = 0; idx < m_samples.size(); ++idx) {
+			const Sample& sample = m_samples[idx];
+			if (!sample.valid) continue;
+			if (mask && idx < mask->size() && !(*mask)[idx]) continue;
+			Eigen::AffineCompact3d rel = Eigen::AffineCompact3d::Identity();
+			rel.linear() = sample.ref.rot.transpose() * calibration.linear() * sample.target.rot;
+			rel.translation() = sample.ref.rot.transpose() * (calibration * sample.target.trans - sample.ref.trans);
+			if (!rel.matrix().allFinite()) continue;
+			accum.Push(rel);
+		}
+		return accum;
+	};
+	const std::vector<bool>* activeMask = (valids && valids->size() == m_samples.size()) ? valids : nullptr;
+	PoseAverager accum = average(activeMask);
+	if (accum.Count() == 0 && activeMask) accum = average(nullptr);
+	return accum.Average();
 }
 
 bool CalibrationCalc::CalibrateByRelPose(Eigen::AffineCompact3d& out) const
 {
-	out = PoseAverager::AverageFor(m_samples, [&](const auto& sample) {
-		return Eigen::AffineCompact3d(sample.ref.ToAffine() * m_refToTargetPose * sample.target.ToAffine().inverse());
-	});
-
+	PoseAverager accum;
+	for (const Sample& sample : m_samples) {
+		if (!sample.valid) continue;
+		Eigen::AffineCompact3d cal = Eigen::AffineCompact3d::Identity();
+		cal.linear() = sample.ref.rot * m_refToTargetPose.linear() * sample.target.rot.transpose();
+		cal.translation() = sample.ref.trans + sample.ref.rot * m_refToTargetPose.translation() - cal.linear() * sample.target.trans;
+		if (!cal.matrix().allFinite()) continue;
+		accum.Push(cal);
+	}
+	out = accum.Average();
 	return true;
 }
 
@@ -1055,7 +1075,7 @@ RigidCalibrationFit FitRigidCalibration(const std::deque<Sample>& samples)
 		if (!s.valid || !s.ref.rot.allFinite() || !s.ref.trans.allFinite() || !s.target.rot.allFinite() || !s.target.trans.allFinite())
 			continue;
 		auto& partition = (training.size() + validation.size()) % 4 == 3 ? validation : training;
-		partition.push_back({s.ref.rot, s.ref.trans, s.target.rot, s.target.trans, s.timestamp});
+		partition.push_back({s.ref.rot, s.ref.trans, s.target.rot, s.target.trans, s.timestamp, s.angVelRad, s.linVelMps});
 	}
 	if (training.size() < 12 || validation.size() < 4) return fit;
 
@@ -1132,8 +1152,73 @@ bool CalibrationCalc::ComputeAutomaticOneshot()
 	m_previousFit = fit;
 
 	if (converged) {
-		m_estimatedTransformation = fit.calibration;
-		m_refToTargetPose = fit.mount;
+		Eigen::AffineCompact3d finalCal = fit.calibration;
+		Eigen::AffineCompact3d finalMount = fit.mount;
+		std::vector<jointcal::Sample> allSamples;
+		allSamples.reserve(m_samples.size());
+		for (const Sample& s : m_samples) {
+			if (!s.valid || !s.ref.rot.allFinite() || !s.ref.trans.allFinite() || !s.target.rot.allFinite() || !s.target.trans.allFinite())
+				continue;
+			allSamples.push_back({s.ref.rot, s.ref.trans, s.target.rot, s.target.trans, s.timestamp, s.angVelRad, s.linVelMps});
+		}
+		if (allSamples.size() >= 16) {
+			jointcal::State init;
+			init.Rc = fit.calibration.linear();
+			init.tc = fit.calibration.translation();
+			init.Rx = fit.mount.linear();
+			init.x = fit.mount.translation();
+
+			std::vector<double> rotErrs, transErrs;
+			rotErrs.reserve(allSamples.size());
+			transErrs.reserve(allSamples.size());
+			jointcal::Vec3 er = jointcal::Vec3::Zero(), et = jointcal::Vec3::Zero();
+			for (const jointcal::Sample& s : allSamples) {
+				jointcal::Residual(s, init, er, et);
+				rotErrs.push_back(er.norm());
+				transErrs.push_back(et.norm());
+			}
+			std::vector<double> rotCopy = rotErrs;
+			std::vector<double> transCopy = transErrs;
+			const double rotGate = std::max(2.0 * jointcal::kDeg, 3.0 * jointcal::Median(rotCopy));
+			const double transGate = std::max(0.015, 3.0 * jointcal::Median(transCopy));
+
+			std::vector<jointcal::Sample> inliers;
+			inliers.reserve(allSamples.size());
+			for (size_t i = 0; i < allSamples.size(); ++i) {
+				if (rotErrs[i] <= rotGate && transErrs[i] <= transGate) inliers.push_back(allSamples[i]);
+			}
+			const auto& refitSamples = inliers.size() >= 16 ? inliers : allSamples;
+			const auto rmsPair = [](const std::vector<jointcal::Sample>& samples, const jointcal::State& st) {
+				double sumR = 0.0, sumT = 0.0;
+				jointcal::Vec3 r = jointcal::Vec3::Zero(), t = jointcal::Vec3::Zero();
+				for (const jointcal::Sample& s : samples) {
+					jointcal::Residual(s, st, r, t);
+					sumR += r.squaredNorm();
+					sumT += t.squaredNorm();
+				}
+				const double invN = 1.0 / static_cast<double>(samples.size());
+				return std::pair<double, double>{std::sqrt(sumR * invN), std::sqrt(sumT * invN)};
+			};
+			const auto [baseRotRms, basePosRms] = rmsPair(refitSamples, init);
+			const jointcal::SolveResult refit =
+			    jointcal::JointSolve(refitSamples.cbegin(), refitSamples.cend(), 1, &init, true, jointcal::kDefaultHuberK);
+			if (refit.ok && jointcal::WellDetermined(refitSamples.cbegin(), refitSamples.cend(), 1, refit)) {
+				Eigen::AffineCompact3d refitCal = Eigen::AffineCompact3d::Identity();
+				refitCal.linear() = refit.state.Rc;
+				refitCal.translation() = refit.state.tc;
+				Eigen::AffineCompact3d refitMount = Eigen::AffineCompact3d::Identity();
+				refitMount.linear() = refit.state.Rx;
+				refitMount.translation() = refit.state.x;
+				const auto [refitRotRms, refitPosRms] = rmsPair(refitSamples, refit.state);
+				if (refitCal.matrix().allFinite() && refitMount.matrix().allFinite() && refitPosRms <= basePosRms + 1e-9 &&
+				    refitRotRms <= baseRotRms + 1e-6) {
+					finalCal = refitCal;
+					finalMount = refitMount;
+				}
+			}
+		}
+		m_estimatedTransformation = finalCal;
+		m_refToTargetPose = finalMount;
 		m_relativePosCalibrated = true;
 		m_isValid = true;
 		m_lastApplyFromFilter = false;
@@ -1149,7 +1234,7 @@ bool CalibrationCalc::ComputeAutomaticOneshot()
 			Eigen::Vector3d posOffset = Eigen::Vector3d::Zero();
 			if (ValidateCalibrationTight(calibration, &error, &posOffset, &valids)) {
 				m_estimatedTransformation = calibration;
-				m_refToTargetPose = EstimateRefToTargetPose(calibration);
+				m_refToTargetPose = EstimateRefToTargetPose(calibration, &valids);
 				m_relativePosCalibrated = true;
 				m_axisVariance = axisVariance;
 				m_isValid = true;
@@ -1199,9 +1284,9 @@ bool CalibrationCalc::ApplyAutomaticFilter(bool* lerpOut)
 				const Eigen::Vector3d& point = sample.target.trans;
 				const double delta = (estimate.Rc * point + estimate.tc - m_estimatedTransformation * point).norm();
 				const double turn = Eigen::AngleAxisd(estimate.Rc * m_estimatedTransformation.linear().transpose()).angle();
-				const bool meaningful = delta >= 0.00075 || turn >= 0.08 * jointcal::kDeg;
+				const bool meaningful = delta >= 0.00075 || turn >= 0.05 * jointcal::kDeg;
 				const bool drifted = delta >= 0.008 || turn >= 0.75 * jointcal::kDeg;
-				if (!meaningful || sample.timestamp - m_lastAutomaticApply < (drifted ? 0.20 : 0.80)) return false;
+				if (!meaningful || sample.timestamp - m_lastAutomaticApply < (drifted ? 0.20 : 0.45)) return false;
 			}
 			filterAttempted = true;
 			const FilterOutcome outcome = ApplyFilter(blend);
@@ -1252,6 +1337,8 @@ bool CalibrationCalc::TryJointOneshot()
 		js.Q = sample.target.rot;
 		js.q = sample.target.trans;
 		js.t = sample.timestamp;
+		js.angVelRad = sample.angVelRad;
+		js.linVelMps = sample.linVelMps;
 		jsamples.push_back(js);
 	}
 	if (jsamples.size() < 8) return false;
@@ -1308,10 +1395,10 @@ void CalibrationCalc::ComputeInstantOffset()
 {
 	const auto& latestSample = m_samples.back();
 
-	const auto updatedPose = ApplyTransform(latestSample.target, m_estimatedTransformation);
+	const Eigen::Vector3d updatedTrans = m_estimatedTransformation * latestSample.target.trans;
 
-	const auto hmdOriginPos = updatedPose.trans - latestSample.ref.trans;
-	const auto hmdSpace = latestSample.ref.rot.inverse() * hmdOriginPos;
+	const Eigen::Vector3d hmdOriginPos = updatedTrans - latestSample.ref.trans;
+	const Eigen::Vector3d hmdSpace = latestSample.ref.rot.transpose() * hmdOriginPos;
 
 	Metrics::posOffset_lastSample.Push(hmdSpace * 1000);
 }
@@ -1466,7 +1553,7 @@ bool CalibrationCalc::ComputeLegacyIncremental(bool& lerp, double relPoseMaxErro
 
 		if (!usingRelPose) {
 			m_axisVariance = newVariance;
-			m_refToTargetPose = EstimateRefToTargetPose(m_estimatedTransformation);
+			m_refToTargetPose = EstimateRefToTargetPose(m_estimatedTransformation, validsPtr);
 		}
 
 		Metrics::calibrationApplied.Push(usingRelPose ? Metrics::AppliedSolve::Static : Metrics::AppliedSolve::Full);

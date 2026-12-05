@@ -197,15 +197,27 @@ namespace spacecal::basestations {
 
 	void BaseStationsController::TickIntents()
 	{
+		if (intents_.empty()) return;
 		const double nowSec = SteadyNowSec();
 		for (const Station& station : stations_) {
 			auto it = intents_.find(station.serial);
 			if (it == intents_.end()) continue;
+			if (it->second.phase != IntentPhase::Pending) {
+				intents_.erase(it);
+				continue;
+			}
 			const bool observable = station.kind == StationKind::V2 && station.seenByBle;
-			const auto flying = inFlight_.find(PowerLabel(station));
-			const bool writeInFlight = flying != inFlight_.end() && flying->second > 0;
-			if (TickIntent(it->second, station.powerState, observable, nowSec, writeInFlight) == IntentAction::SendCommand) {
+			bool writeInFlight = false;
+			if (!inFlight_.empty()) {
+				const auto flying = inFlight_.find(PowerLabel(station));
+				writeInFlight = flying != inFlight_.end() && flying->second > 0;
+			}
+			const IntentAction action = TickIntent(it->second, station.powerState, observable, nowSec, writeInFlight);
+			if (action == IntentAction::SendCommand) {
 				SendPowerWrite(station, it->second.target);
+			}
+			else if (action == IntentAction::Done) {
+				intents_.erase(it);
 			}
 		}
 	}

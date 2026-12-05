@@ -365,6 +365,12 @@ namespace {
 
 		const BaseStationsSettings garbage = ParseBaseStationsSettings("not json");
 		CHECK(!garbage.automation.powerManagement && garbage.nicknames.empty());
+
+		const BaseStationsSettings emptyObj = ParseBaseStationsSettings("{}");
+		CHECK(!emptyObj.automation.powerManagement && !emptyObj.automation.wakeOnStart && emptyObj.nicknames.empty());
+
+		const BaseStationsSettings partial = ParseBaseStationsSettings("{\"power_management\":true,\"nicknames\":{\"LHB-1\":\"\"}}");
+		CHECK(partial.automation.powerManagement && !partial.automation.wakeOnStart && partial.nicknames.empty());
 	}
 
 }

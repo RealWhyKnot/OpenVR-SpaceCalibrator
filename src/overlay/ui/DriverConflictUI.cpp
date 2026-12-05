@@ -17,10 +17,18 @@ namespace {
 
 	void OpenInExplorer(const std::string& path)
 	{
-		const int wide = MultiByteToWideChar(CP_ACP, 0, path.c_str(), -1, nullptr, 0);
+		if (path.empty()) return;
+		UINT codePage = CP_UTF8;
+		DWORD flags = MB_ERR_INVALID_CHARS;
+		int wide = MultiByteToWideChar(codePage, flags, path.c_str(), -1, nullptr, 0);
+		if (wide <= 0) {
+			codePage = CP_ACP;
+			flags = 0;
+			wide = MultiByteToWideChar(codePage, flags, path.c_str(), -1, nullptr, 0);
+		}
 		if (wide <= 0) return;
-		std::wstring widePath(wide - 1, L'\0');
-		MultiByteToWideChar(CP_ACP, 0, path.c_str(), -1, &widePath[0], wide);
+		std::wstring widePath(static_cast<size_t>(wide - 1), L'\0');
+		if (MultiByteToWideChar(codePage, flags, path.c_str(), -1, widePath.data(), wide) <= 0) return;
 		ShellExecuteW(nullptr, L"explore", widePath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 	}
 

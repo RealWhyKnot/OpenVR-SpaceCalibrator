@@ -1493,7 +1493,7 @@ namespace {
 			in.tracker = {d::Exp({0.0, omega * tb, 0.0}), {0.0, 1.6, 0.0}};
 			pos.Step(in);
 		}
-		CHECK(std::fabs(pos.LastPairSkewMs() - 15.0) < 1e-6);
+		CHECK(std::fabs(pos.LastPairSkewMs()) < 1e-6);
 		CHECK(pos.InnovationDeg() < 0.1);
 
 		Filter neg;
@@ -1508,11 +1508,11 @@ namespace {
 			in.ta = t - 0.020;
 			in.tb = t;
 			in.trackerOk = true;
-			in.hmd = {d::Exp({0.0, omega * t, 0.0}), {0.0, 1.6, 0.0}};
-			in.tracker = {d::Exp({0.0, omega * (t + negPrm.tauLead), 0.0}), {0.0, 1.6, 0.0}};
+			in.hmd = {d::Exp({0.0, omega * in.ta, 0.0}), {0.0, 1.6, 0.0}};
+			in.tracker = {d::Exp({0.0, omega * (in.tb + negPrm.tauLead), 0.0}), {0.0, 1.6, 0.0}};
 			neg.Step(in);
 		}
-		CHECK(std::fabs(neg.LastPairSkewMs() - (-20.0)) < 1e-6);
+		CHECK(std::fabs(neg.LastPairSkewMs()) < 1e-6);
 		CHECK(neg.InnovationDeg() < 0.1);
 	}
 
@@ -1533,18 +1533,18 @@ namespace {
 		for (int i = 0; i < kSamples; ++i) {
 			t += (i % 2 == 0) ? 0.002 : 0.006;
 			const double skew = -0.0145 + 0.0095 * std::sin(0.7 * (t - kStart));
-			const Pose truth = rig.traj.At(t);
 			Input in;
 			in.ta = t + skew;
 			in.tb = t;
 			in.now = t;
 			in.trackerOk = true;
+			const Pose truth = rig.traj.At(in.ta);
 			in.hmd = rig.Jitter(truth, rig.hmdPos, rig.hmdRot);
-			in.tracker = rig.Jitter(rig.traj.At(t + rig.lead), rig.trkPos, rig.trkRot);
+			in.tracker = rig.Jitter(rig.traj.At(in.tb + rig.lead), rig.trkPos, rig.trkRot);
 			const StepResult r = f.Step(in);
 			CHECK(OutSane(r.out));
 			if (t - kStart < 1.0) continue;
-			CHECK(f.LastPairSkewMs() <= -4.9 && f.LastPairSkewMs() >= -24.1);
+			CHECK(std::fabs(f.LastPairSkewMs()) < 1e-3);
 			const double innMm = f.InnovationMm();
 			const double innDeg = f.InnovationDeg();
 			maxInnMm = std::max(maxInnMm, innMm);
@@ -1714,6 +1714,100 @@ namespace {
 		CHECK(maxStepMm <= 1.2);
 		CHECK(maxStepDeg <= 0.2);
 	}
+
+	void TestBidirectionalCausalSkewCompensation()
+	{
+		const double omega = 180.0 * kDeg;
+		const Vec3 vel{0.35, -0.10, 0.25};
+		auto linearPose = [&](double t) -> Pose {
+			const double s = t - 10.0;
+			return {d::Exp({0.0, omega * s, 0.0}), {0.2 + vel.x * s, 1.6 + vel.y * s, -0.3 + vel.z * s}};
+		};
+
+		for (double skewSec : {-0.012, -0.020, 0.015}) {
+			for (double tauLead : {0.0, 0.004}) {
+				Filter f;
+				Params prm;
+				prm.tauLead = tauLead;
+				prm.settleSeconds = 0.05;
+				f.Configure(prm);
+				f.Reset();
+				double maxInnDeg = 0.0, maxInnMm = 0.0;
+				for (int i = 0; i < 120; ++i) {
+					const double now = 10.0 + i * kDt;
+					const double ta = skewSec < 0.0 ? now + skewSec : now;
+					const double tb = skewSec < 0.0 ? now : now - skewSec;
+					Input in;
+					in.now = now;
+					in.ta = ta;
+					in.tb = tb;
+					in.trackerOk = true;
+					in.hmd = linearPose(ta);
+					in.tracker = linearPose(tb + tauLead);
+					const StepResult r = f.Step(in);
+					CHECK(OutSane(r.out));
+					if (i >= 25) {
+						maxInnDeg = std::max(maxInnDeg, f.InnovationDeg());
+						maxInnMm = std::max(maxInnMm, f.InnovationMm());
+						CHECK(std::fabs(f.LastPairSkewMs()) < 1e-6);
+					}
+				}
+				CHECK(maxInnDeg < 0.05);
+				CHECK(maxInnMm < 0.2);
+			}
+		}
+
+		for (double skewSec : {-0.020, 0.015}) {
+			Filter unbracketed;
+			Params prm;
+			prm.tauLead = 0.004;
+			prm.settleSeconds = 0.05;
+			unbracketed.Configure(prm);
+			unbracketed.Reset();
+			for (int i = 0; i < 40; ++i) {
+				const double now = 10.0 + i * 0.060;
+				const double ta = skewSec < 0.0 ? now + skewSec : now;
+				const double tb = skewSec < 0.0 ? now : now - skewSec;
+				Input in;
+				in.now = now;
+				in.ta = ta;
+				in.tb = tb;
+				in.trackerOk = true;
+				in.hmd = linearPose(ta);
+				in.tracker = linearPose(tb + prm.tauLead);
+				unbracketed.Step(in);
+			}
+			CHECK(std::fabs(unbracketed.LastPairSkewMs() - skewSec * 1000.0) < 1e-6);
+			CHECK(unbracketed.InnovationDeg() < 0.1);
+			CHECK(unbracketed.InnovationMm() < 0.5);
+		}
+
+		{
+			Filter f;
+			const Pose origin1{d::Exp({0.0, 15.0 * kDeg, 0.0}), {0.18, 0.0, -0.05}};
+			const Pose origin2{d::Exp({0.0, 28.0 * kDeg, 0.0}), {0.30, -0.04, 0.12}};
+			for (int i = 0; i < 80; ++i) {
+				const double now = 10.0 + i * kDt;
+				const double ta = now - 0.015;
+				const double tb = now;
+				const Pose truth = linearPose(ta);
+				const Pose rawOrigin = i < 25 ? Pose{} : (i == 25 ? origin1 : origin2);
+				Input in;
+				in.now = now;
+				in.ta = ta;
+				in.tb = tb;
+				in.trackerOk = true;
+				in.rawOrigin = rawOrigin;
+				in.hmd = Product(rawOrigin, truth);
+				in.tracker = linearPose(tb + f.Parameters().tauLead);
+				f.Step(in);
+				CHECK(!f.Quarantined());
+			}
+			CHECK(f.Rebases() == 1);
+			CHECK(Distance(f.Basis(), Inverse(origin2)) < 0.002);
+			CHECK(Turn(f.Basis(), Inverse(origin2)) < 0.1 * kDeg);
+		}
+	}
 }
 
 static bool VerifyReturningMount()
@@ -1799,6 +1893,7 @@ int main()
 	TestQuestProVirtualDesktopNegativeSkewNoisy250Hz();
 	TestWirelessHmdTrailingTrackerBeyondPairSkew();
 	TestSafetyExitUpdatesLastOutput();
+	TestBidirectionalCausalSkewCompensation();
 	if (failures == 0) std::printf("headlock filter tests passed\n");
 	return failures == 0 ? 0 : 1;
 }

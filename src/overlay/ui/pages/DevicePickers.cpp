@@ -198,28 +198,24 @@ void BuildSystemSelection(const VRState& state)
 			if (selection.referenceTrackingSystem == selection.targetTrackingSystem) selection.targetTrackingSystem.clear();
 		}
 
-		if (selection.targetTrackingSystem.empty()) {
-			if (CalCtx.state == CalibrationState::ContinuousStandby) {
-				auto iter = std::find(state.trackingSystems.begin(), state.trackingSystems.end(), selection.targetStandby.trackingSystem);
-				if (iter != state.trackingSystems.end()) {
-					currentTargetSystem = (int)(iter - state.trackingSystems.begin());
-				}
-			}
-			else {
-				currentTargetSystem = 0;
-			}
-		}
-
 		static std::vector<const char*> targetSystems;
 		static std::vector<const char*> targetSystemsUi;
 		targetSystems.clear();
 		targetSystemsUi.clear();
+		const std::string& targetMatch = !selection.targetTrackingSystem.empty()
+		                                     ? selection.targetTrackingSystem
+		                                     : (CalCtx.state == CalibrationState::ContinuousStandby ? selection.targetStandby.trackingSystem
+		                                                                                            : selection.targetTrackingSystem);
 		for (const std::string& str : state.trackingSystems) {
 			if (str != selection.referenceTrackingSystem) {
-				if (!str.empty() && str == selection.targetTrackingSystem) currentTargetSystem = (int)targetSystems.size();
+				if (!str.empty() && str == targetMatch) currentTargetSystem = (int)targetSystems.size();
 				targetSystems.push_back(str.c_str());
 				targetSystemsUi.push_back(GetPrettyTrackingSystemName(str));
 			}
+		}
+		if (currentTargetSystem == -1 && selection.targetTrackingSystem.empty() && CalCtx.state != CalibrationState::ContinuousStandby &&
+		    !targetSystems.empty()) {
+			currentTargetSystem = 0;
 		}
 
 		ImGui::TableSetColumnIndex(1);
@@ -242,7 +238,7 @@ void BuildSystemSelection(const VRState& state)
 
 static bool DeviceIsSelectable(const VRDevice& device)
 {
-	return device.id >= 0 && vr::VRSystem() && vr::VRSystem()->IsTrackedDeviceConnected(device.id);
+	return device.id >= 0 && device.connected && vr::VRSystem() != nullptr;
 }
 
 static void BuildDeviceSelection(const VRState& state, int& initialSelected, const std::string& system, StandbyDevice& standbyDevice)
@@ -455,11 +451,12 @@ void ResetChosenDevices()
 void InvalidateVRStateCache()
 {
 	cacheValid = false;
+	VRState::InvalidateCache();
 }
 
 static VRState BuildVRState()
 {
-	VRState state = VRState::Load();
+	VRState state = VRState::LoadCached();
 	std::erase_if(state.devices, [](const VRDevice& device) { return device.deviceClass == vr::TrackedDeviceClass_DisplayRedirect; });
 	state.DropIgnoredTrackingSystems();
 	auto& trackingSystems = state.trackingSystems;
@@ -477,6 +474,7 @@ static VRState BuildVRState()
 				trackingSystems.push_back(known.trackingSystem);
 			}
 			VRDevice device;
+			device.connected = false;
 			device.deviceClass = known.deviceClass;
 			device.model = known.model;
 			device.serial = known.serial;

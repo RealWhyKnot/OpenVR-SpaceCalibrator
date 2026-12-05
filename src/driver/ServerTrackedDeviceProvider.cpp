@@ -51,6 +51,7 @@ try {
 	}
 	ipcFingerCfg = protocol::FingerSmoothingConfig{};
 	fingerCfgLock.Write(ipcFingerCfg);
+	fingerSmoothingEnabled_.store(false, std::memory_order_release);
 	headLock = HeadLockRuntime{};
 	ipcHeadLock = {protocol::DefaultHeadLockConfig(), 0};
 	headLockCfgLock.Write(ipcHeadLock);
@@ -124,13 +125,6 @@ namespace {
 			return (double)value.QuadPart;
 		}();
 		return frequency;
-	}
-
-	double ReadPerformanceTime()
-	{
-		LARGE_INTEGER timestamp{};
-		QueryPerformanceCounter(&timestamp);
-		return (double)timestamp.QuadPart / QpcFrequency();
 	}
 
 	vr::HmdQuaternion_t convert(const Eigen::Quaterniond& q)
@@ -238,6 +232,14 @@ namespace {
 		}
 	}
 
+	bool IsCriticalHeadLockTransition(uint8_t state, uint8_t reason, bool rebaseChanged)
+	{
+		return rebaseChanged || state == protocol::HeadLockExiting || state == protocol::HeadLockOff ||
+		       reason == protocol::HeadLockReasonOutputLimit || reason == protocol::HeadLockReasonMountUnverified ||
+		       reason == protocol::HeadLockReasonOriginPending || reason == protocol::HeadLockReasonOriginRecovery ||
+		       reason == protocol::HeadLockReasonTrackerQuarantine;
+	}
+
 	struct HeadLockLogThrottle
 	{
 		std::mutex mutex;
@@ -263,10 +265,7 @@ namespace {
 		{
 			std::lock_guard lock(mutex);
 			if (!rebaseChanged && hasLastLogged && state == lastLoggedState && reason == lastLoggedReason) return false;
-			const bool critical = rebaseChanged || state == protocol::HeadLockExiting || state == protocol::HeadLockOff ||
-			                      reason == protocol::HeadLockReasonOutputLimit || reason == protocol::HeadLockReasonMountUnverified ||
-			                      reason == protocol::HeadLockReasonOriginPending || reason == protocol::HeadLockReasonOriginRecovery ||
-			                      reason == protocol::HeadLockReasonTrackerQuarantine;
+			const bool critical = IsCriticalHeadLockTransition(state, reason, rebaseChanged);
 			if (!critical) {
 				if (state == protocol::HeadLockHolding) {
 					const size_t idx = reason < lastHoldSeconds.size() ? (size_t)reason : lastHoldSeconds.size() - 1;
@@ -298,17 +297,36 @@ namespace {
 	void LogHeadLockTransition(const protocol::HeadLockStatus& status, double skewMs, bool rebaseChanged, double seconds)
 	{
 		if (!g_headLockLogThrottle.Allow(status.state, status.reason, rebaseChanged, seconds)) return;
+		const bool critical = IsCriticalHeadLockTransition(status.state, status.reason, rebaseChanged);
 		if (std::isfinite(skewMs)) {
-			LOG("head-lock %s (%s) inn=%.1fmm/%.2fdeg delta=%.1fmm/%.2fdeg rebase=%.1fmm/%.2fdeg skew=%.1fms age=%.0fms rebases=%u",
-			    HeadLockStateName(status.state), HeadLockReasonName(status.reason), (double)status.innovationMm,
-			    (double)status.innovationDeg, (double)status.deltaMm, (double)status.deltaDeg, (double)status.rebaseMm,
-			    (double)status.rebaseDeg, skewMs, (double)status.trackerAgeMs, (unsigned)status.rebaseGeneration);
+			if (critical) {
+				LOG("head-lock %s (%s) inn=%.1fmm/%.2fdeg delta=%.1fmm/%.2fdeg rebase=%.1fmm/%.2fdeg skew=%.1fms age=%.0fms rebases=%u",
+				    HeadLockStateName(status.state), HeadLockReasonName(status.reason), (double)status.innovationMm,
+				    (double)status.innovationDeg, (double)status.deltaMm, (double)status.deltaDeg, (double)status.rebaseMm,
+				    (double)status.rebaseDeg, skewMs, (double)status.trackerAgeMs, (unsigned)status.rebaseGeneration);
+			}
+			else {
+				LogDiagnosticLine(
+				    "head-lock %s (%s) inn=%.1fmm/%.2fdeg delta=%.1fmm/%.2fdeg rebase=%.1fmm/%.2fdeg skew=%.1fms age=%.0fms rebases=%u",
+				    HeadLockStateName(status.state), HeadLockReasonName(status.reason), (double)status.innovationMm,
+				    (double)status.innovationDeg, (double)status.deltaMm, (double)status.deltaDeg, (double)status.rebaseMm,
+				    (double)status.rebaseDeg, skewMs, (double)status.trackerAgeMs, (unsigned)status.rebaseGeneration);
+			}
 		}
 		else {
-			LOG("head-lock %s (%s) inn=%.1fmm/%.2fdeg delta=%.1fmm/%.2fdeg rebase=%.1fmm/%.2fdeg skew=na age=%.0fms rebases=%u",
-			    HeadLockStateName(status.state), HeadLockReasonName(status.reason), (double)status.innovationMm,
-			    (double)status.innovationDeg, (double)status.deltaMm, (double)status.deltaDeg, (double)status.rebaseMm,
-			    (double)status.rebaseDeg, (double)status.trackerAgeMs, (unsigned)status.rebaseGeneration);
+			if (critical) {
+				LOG("head-lock %s (%s) inn=%.1fmm/%.2fdeg delta=%.1fmm/%.2fdeg rebase=%.1fmm/%.2fdeg skew=na age=%.0fms rebases=%u",
+				    HeadLockStateName(status.state), HeadLockReasonName(status.reason), (double)status.innovationMm,
+				    (double)status.innovationDeg, (double)status.deltaMm, (double)status.deltaDeg, (double)status.rebaseMm,
+				    (double)status.rebaseDeg, (double)status.trackerAgeMs, (unsigned)status.rebaseGeneration);
+			}
+			else {
+				LogDiagnosticLine(
+				    "head-lock %s (%s) inn=%.1fmm/%.2fdeg delta=%.1fmm/%.2fdeg rebase=%.1fmm/%.2fdeg skew=na age=%.0fms rebases=%u",
+				    HeadLockStateName(status.state), HeadLockReasonName(status.reason), (double)status.innovationMm,
+				    (double)status.innovationDeg, (double)status.deltaMm, (double)status.deltaDeg, (double)status.rebaseMm,
+				    (double)status.rebaseDeg, (double)status.trackerAgeMs, (unsigned)status.rebaseGeneration);
+			}
 		}
 	}
 
@@ -438,9 +456,9 @@ double ServerTrackedDeviceProvider::GetTransformRate(const protocol::AlignmentSp
 	}
 }
 
-void ServerTrackedDeviceProvider::BlendTransform(DeviceTransform& device, const IsoTransform& deviceWorldPose) const
+void ServerTrackedDeviceProvider::BlendTransform(DeviceTransform& device, const IsoTransform& deviceWorldPose, int64_t now) const
 {
-	const double timestamp = blendClock ? blendClock() : ReadPerformanceTime();
+	const double timestamp = blendClock ? blendClock() : QpcSeconds(now);
 	if (!device.hasLastPoll) {
 		device.lastPoll = timestamp;
 		device.hasLastPoll = true;
@@ -466,23 +484,6 @@ void ServerTrackedDeviceProvider::ApplyTransform(DeviceTransform& device, vr::Dr
 	devicePose.vecWorldFromDriverTranslation[1] = deviceWorldTransform.translation(1);
 	devicePose.vecWorldFromDriverTranslation[2] = deviceWorldTransform.translation(2);
 	devicePose.qWorldFromDriverRotation = convert(deviceWorldTransform.rotation);
-}
-
-
-inline vr::HmdQuaternion_t operator*(const vr::HmdQuaternion_t& lhs, const vr::HmdQuaternion_t& rhs)
-{
-	return {(lhs.w * rhs.w) - (lhs.x * rhs.x) - (lhs.y * rhs.y) - (lhs.z * rhs.z),
-	        (lhs.w * rhs.x) + (lhs.x * rhs.w) + (lhs.y * rhs.z) - (lhs.z * rhs.y),
-	        (lhs.w * rhs.y) + (lhs.y * rhs.w) + (lhs.z * rhs.x) - (lhs.x * rhs.z),
-	        (lhs.w * rhs.z) + (lhs.z * rhs.w) + (lhs.x * rhs.y) - (lhs.y * rhs.x)};
-}
-
-inline vr::HmdVector3d_t quaternionRotateVector(const vr::HmdQuaternion_t& quat, const double (&vector)[3])
-{
-	vr::HmdQuaternion_t vectorQuat = {0.0, vector[0], vector[1], vector[2]};
-	vr::HmdQuaternion_t conjugate = {quat.w, -quat.x, -quat.y, -quat.z};
-	auto rotatedVectorQuat = quat * vectorQuat * conjugate;
-	return {rotatedVectorQuat.x, rotatedVectorQuat.y, rotatedVectorQuat.z};
 }
 
 bool ServerTrackedDeviceProvider::SetDeviceTransform(const protocol::SetDeviceTransform& newTransform)
@@ -566,6 +567,19 @@ void ServerTrackedDeviceProvider::SetFingerSmoothingConfig(const protocol::Finge
 
 	const uint16_t reseedBits = spacecal::skeletal::ComputeFingerSmoothingReseedBits(previous, clamped);
 	spacecal::skeletal_hook::MarkFingersNeedReseed(reseedBits);
+
+	bool anyActive = false;
+	if (clamped.fingerMask != 0) {
+		for (int i = 0; i < 10; ++i) {
+			if ((clamped.fingerMask & (1u << i)) == 0) continue;
+			const uint8_t s = clamped.perFinger[i] ? clamped.perFinger[i] : clamped.strength;
+			if (s != 0) {
+				anyActive = true;
+				break;
+			}
+		}
+	}
+	fingerSmoothingEnabled_.store(anyActive, std::memory_order_release);
 	if (changed) {
 		LOG("finger smoothing strength=%u mask=0x%04x reseed=0x%04x", (unsigned)clamped.strength, (unsigned)clamped.fingerMask,
 		    (unsigned)reseedBits);
@@ -619,10 +633,11 @@ void ServerTrackedDeviceProvider::PublishHeadLockStatus(const protocol::HeadLock
 	headLockStatusLock.Write(status);
 }
 
-void ServerTrackedDeviceProvider::PublishTrackerSnapshot(const DeviceTransform& tf, uint32_t openVRID, const vr::DriverPose_t& pose)
+void ServerTrackedDeviceProvider::PublishTrackerSnapshot(const DeviceTransform& tf, uint32_t openVRID, const vr::DriverPose_t& pose,
+                                                         int64_t now)
 {
 	TrackerSnapshot snap;
-	snap.qpc = HeadLockNow();
+	snap.qpc = now;
 	snap.poseSeconds = PoseSeconds(snap.qpc, pose);
 	snap.calibrated = tf.enabled ? 1 : 0;
 
@@ -1132,16 +1147,14 @@ void ServerTrackedDeviceProvider::PublishSmoothingStats(uint32_t openVRID, Devic
 	statsLocks[openVRID].Write(snapshot);
 }
 
-void ServerTrackedDeviceProvider::ApplySmoothing(DeviceTransform& device, vr::DriverPose_t& devicePose)
+void ServerTrackedDeviceProvider::ApplySmoothing(DeviceTransform& device, vr::DriverPose_t& devicePose, int64_t now)
 {
 	if (!devicePose.poseIsValid || !devicePose.deviceIsConnected || devicePose.result != vr::TrackingResult_Running_OK) {
 		device.filter.initialized = false;
 		return;
 	}
 
-	LARGE_INTEGER now;
-	QueryPerformanceCounter(&now);
-	const double dt = device.lastPoseQpc.QuadPart == 0 ? 0.0 : (now.QuadPart - device.lastPoseQpc.QuadPart) / QpcFrequency();
+	const double dt = device.lastPoseQpc == 0 ? 0.0 : (double)(now - device.lastPoseQpc) / QpcFrequency();
 	device.lastPoseQpc = now;
 
 	const double rawPos[3] = {devicePose.vecPosition[0], devicePose.vecPosition[1], devicePose.vecPosition[2]};
@@ -1289,11 +1302,11 @@ bool ServerTrackedDeviceProvider::HandleDevicePoseUpdated(uint32_t openVRID, vr:
 	}
 
 	if (openVRID != 0 && openVRID == headLockTracker.load(std::memory_order_relaxed)) {
-		PublishTrackerSnapshot(tf, openVRID, pose);
+		PublishTrackerSnapshot(tf, openVRID, pose, now);
 	}
 
 	if (tf.smooth && settings.smoothingStrength > 0 && !tf.quash) {
-		ApplySmoothing(tf, pose);
+		ApplySmoothing(tf, pose, now);
 	}
 
 	if (tf.quash) {
@@ -1311,7 +1324,7 @@ bool ServerTrackedDeviceProvider::HandleDevicePoseUpdated(uint32_t openVRID, vr:
 		auto deviceWorldPose = toIsoPose(pose);
 		tf.currentRate = GetTransformDeltaSize(settings.alignment, tf.currentRate, deviceWorldPose, tf.transform, tf.targetTransform);
 
-		BlendTransform(tf, deviceWorldPose);
+		BlendTransform(tf, deviceWorldPose, now);
 		if (!IsFinite(tf.transform)) {
 			tf.transform = tf.targetTransform;
 		}

@@ -20,62 +20,7 @@ namespace {
 
 	const wchar_t* const ReleasesHost = L"api.github.com";
 	const wchar_t* const ReleasesPath = L"/repos/RealWhyKnot/OpenVR-SpaceCalibrator/releases?per_page=20";
-
-	std::string HttpGet(const wchar_t* host, const wchar_t* path, std::string& body)
-	{
-		std::wstring agent =
-		    L"OpenVR-SpaceCalibrator/" + std::wstring(SPACECAL_VERSION_STRING, SPACECAL_VERSION_STRING + strlen(SPACECAL_VERSION_STRING));
-		HINTERNET session =
-		    WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-		if (!session) {
-			return "WinHttpOpen failed: " + std::to_string(GetLastError());
-		}
-		std::string error;
-		WinHttpSetTimeouts(session, 10000, 10000, 10000, 10000);
-		HINTERNET connection = WinHttpConnect(session, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
-		HINTERNET request = nullptr;
-		if (!connection) {
-			error = "WinHttpConnect failed: " + std::to_string(GetLastError());
-		}
-		else {
-			request = WinHttpOpenRequest(connection, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-			                             WINHTTP_FLAG_SECURE);
-			if (!request) {
-				error = "WinHttpOpenRequest failed: " + std::to_string(GetLastError());
-			}
-		}
-		if (request) {
-			const wchar_t* headers = L"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
-			if (!WinHttpSendRequest(request, headers, static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-			    !WinHttpReceiveResponse(request, nullptr)) {
-				error = "request failed: " + std::to_string(GetLastError());
-			}
-			else {
-				DWORD status = 0;
-				DWORD statusSize = sizeof(status);
-				WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status,
-				                    &statusSize, WINHTTP_NO_HEADER_INDEX);
-				if (status != 200) {
-					error = "http " + std::to_string(status);
-				}
-				else {
-					DWORD available = 0;
-					while (WinHttpQueryDataAvailable(request, &available) && available > 0) {
-						std::string chunk(available, '\0');
-						DWORD read = 0;
-						if (!WinHttpReadData(request, &chunk[0], available, &read)) {
-							break;
-						}
-						body.append(chunk, 0, read);
-					}
-				}
-			}
-		}
-		if (request) WinHttpCloseHandle(request);
-		if (connection) WinHttpCloseHandle(connection);
-		WinHttpCloseHandle(session);
-		return error;
-	}
+	constexpr size_t kMaxHttpResponseBytes = 4 * 1024 * 1024;
 
 	std::string Narrow(const std::wstring& wide)
 	{
@@ -103,11 +48,14 @@ namespace {
 	{
 		PWSTR raw = nullptr;
 		std::filesystem::path result;
-		if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw))) {
+		if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw)) && raw) {
 			result = raw;
 		}
 		if (raw) {
 			CoTaskMemFree(raw);
+		}
+		if (result.empty()) {
+			return {};
 		}
 		return result / L"SpaceCalibrator";
 	}
@@ -131,8 +79,103 @@ namespace {
 
 } // namespace
 
+std::string Updater::HttpGet(const wchar_t* host, const wchar_t* path, std::string& body, Shared& shared)
+{
+	struct WinHttpHandle
+	{
+		HINTERNET h = nullptr;
+		WinHttpHandle() = default;
+		explicit WinHttpHandle(HINTERNET handle) : h(handle) {}
+		~WinHttpHandle()
+		{
+			if (h) WinHttpCloseHandle(h);
+		}
+		WinHttpHandle(const WinHttpHandle&) = delete;
+		WinHttpHandle& operator=(const WinHttpHandle&) = delete;
+	};
+
+	const auto isCancelled = [&]() {
+		return shared.cancelled.load(std::memory_order_acquire);
+	};
+
+	if (isCancelled()) return "cancelled";
+
+	std::wstring agent =
+	    L"OpenVR-SpaceCalibrator/" + std::wstring(SPACECAL_VERSION_STRING, SPACECAL_VERSION_STRING + strlen(SPACECAL_VERSION_STRING));
+	WinHttpHandle session(WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+	if (!session.h) {
+		return "WinHttpOpen failed: " + std::to_string(GetLastError());
+	}
+	WinHttpSetTimeouts(session.h, 5000, 5000, 5000, 5000);
+	if (isCancelled()) return "cancelled";
+
+	WinHttpHandle connection(WinHttpConnect(session.h, host, INTERNET_DEFAULT_HTTPS_PORT, 0));
+	if (!connection.h) {
+		return "WinHttpConnect failed: " + std::to_string(GetLastError());
+	}
+	if (isCancelled()) return "cancelled";
+
+	WinHttpHandle request(
+	    WinHttpOpenRequest(connection.h, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
+	if (!request.h) {
+		return "WinHttpOpenRequest failed: " + std::to_string(GetLastError());
+	}
+	if (isCancelled()) return "cancelled";
+
+	const wchar_t* headers = L"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
+	if (!WinHttpSendRequest(request.h, headers, static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+		return "request failed: " + std::to_string(GetLastError());
+	}
+	if (isCancelled()) return "cancelled";
+	if (!WinHttpReceiveResponse(request.h, nullptr)) {
+		return "request failed: " + std::to_string(GetLastError());
+	}
+	if (isCancelled()) return "cancelled";
+
+	DWORD status = 0;
+	DWORD statusSize = sizeof(status);
+	WinHttpQueryHeaders(request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status,
+	                    &statusSize, WINHTTP_NO_HEADER_INDEX);
+	if (status != 200) {
+		return "http " + std::to_string(status);
+	}
+
+	for (;;) {
+		if (isCancelled()) return "cancelled";
+		DWORD available = 0;
+		if (!WinHttpQueryDataAvailable(request.h, &available)) {
+			const DWORD err = GetLastError();
+			return "WinHttpQueryDataAvailable failed: " + std::to_string(err);
+		}
+		if (available == 0) {
+			break;
+		}
+		if (body.size() + available > kMaxHttpResponseBytes) {
+			return "response exceeded 4 MB limit";
+		}
+		if (isCancelled()) return "cancelled";
+		std::string chunk(available, '\0');
+		DWORD read = 0;
+		if (!WinHttpReadData(request.h, &chunk[0], available, &read)) {
+			const DWORD err = GetLastError();
+			return "WinHttpReadData failed: " + std::to_string(err);
+		}
+		if (read == 0) {
+			break;
+		}
+		body.append(chunk, 0, read);
+	}
+	return {};
+}
+
 Updater::~Updater()
 {
+	Shutdown();
+}
+
+void Updater::Shutdown()
+{
+	shared->cancelled.store(true, std::memory_order_release);
 	if (!worker.joinable()) {
 		return;
 	}
@@ -175,11 +218,12 @@ void Updater::StartCheck(bool manualCheck)
 	{
 		std::lock_guard<std::mutex> lock(shared->mutex);
 		shared->done = false;
+		shared->cancelled.store(false, std::memory_order_release);
 	}
 	worker = std::thread([state = shared]() {
 		Result result;
 		std::string body;
-		result.error = HttpGet(ReleasesHost, ReleasesPath, body);
+		result.error = HttpGet(ReleasesHost, ReleasesPath, body, *state);
 		if (result.error.empty()) {
 			result.error = spacecal::ParseReleasesJson(body, result.releases);
 		}
@@ -192,6 +236,9 @@ void Updater::StartCheck(bool manualCheck)
 
 void Updater::Poll()
 {
+	if (state != UpdateState::Checking) {
+		return;
+	}
 	std::optional<Result> result;
 	{
 		std::lock_guard<std::mutex> lock(shared->mutex);
@@ -245,7 +292,11 @@ void Updater::LoadLastRunNote()
 		std::cout << "update: a helper from an earlier run is still waiting to install\n";
 		return;
 	}
-	std::ifstream log(LocalAppDataDir() / L"update.log", std::ios::binary);
+	const std::filesystem::path base = LocalAppDataDir();
+	if (base.empty()) {
+		return;
+	}
+	std::ifstream log(base / L"update.log", std::ios::binary);
 	if (!log) {
 		return;
 	}
@@ -270,6 +321,12 @@ void Updater::Update()
 		return;
 	}
 	std::filesystem::path base = LocalAppDataDir();
+	if (base.empty()) {
+		error = "could not resolve local appdata";
+		state = UpdateState::Failed;
+		std::cerr << "update: " << error << '\n';
+		return;
+	}
 	std::error_code ec;
 	std::filesystem::create_directories(base, ec);
 	spacecal::UpdateHelperParams params;

@@ -879,6 +879,31 @@ namespace {
 		CHECK(std::isfinite(tiny.stage2) && std::isfinite(tiny.velocity));
 	}
 
+	void TestNonStickPathsAndOffIdleInvariants()
+	{
+		const char* nonStick[] = {"/input/trigger/value",  "/input/grip/value",      "/input/grip/force", "/input/trackpad/x",
+		                          "/input/trackpad/y",     "/input/a/click",         "/input/b/touch",    "/input/system/click",
+		                          "/input/joystick/touch", "/input/thumbstick/click"};
+		for (const char* path : nonStick) {
+			CHECK(!IsStickAxisPath(path));
+		}
+
+		AxisFilter filter;
+		CHECK(IsOff(Ramp{}));
+		CHECK(OnDriverSample(filter, 0.65, 0.011, Ramp{}) == 0.65);
+		CHECK(IsSettled(filter));
+		CHECK(!NeedsPump(filter, 1.0));
+
+		const Ramp active = RampFromSettings(2000, 800, 100, 0);
+		CHECK(!IsOff(active));
+		CHECK(OnDriverSample(filter, 1.0, 0.011, active) < 1.0);
+		CHECK(!IsSettled(filter));
+		CHECK(NeedsPump(filter, kPumpAfterIdleSeconds));
+		CHECK(OnDriverSample(filter, 1.0, 0.011, Ramp{}) == 1.0);
+		CHECK(IsSettled(filter));
+		CHECK(!NeedsPump(filter, 1.0));
+	}
+
 }
 
 int main()
@@ -933,6 +958,7 @@ int main()
 	TestBuildUpOutputIsTheFilterItself();
 	TestStickPaths();
 	TestStepPushGuardsZeroAcceleration();
+	TestNonStickPathsAndOffIdleInvariants();
 
 	if (failures == 0) {
 		std::printf("stick_tests: all tests passed\n");

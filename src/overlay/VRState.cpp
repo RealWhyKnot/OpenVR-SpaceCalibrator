@@ -2,6 +2,15 @@
 #include "VRState.h"
 #include "TrackingSystemFixups.h"
 
+#include <chrono>
+
+namespace {
+	VRState gCachedState;
+	bool gCacheValid = false;
+	std::chrono::steady_clock::time_point gCachedAt{};
+	vr::IVRSystem* gCachedSystem = nullptr;
+}
+
 VRState VRState::Load()
 {
 	VRState state;
@@ -61,4 +70,24 @@ VRState VRState::Load()
 	}
 
 	return state;
+}
+
+const VRState& VRState::LoadCached(double maxAgeMs, bool forceRefresh)
+{
+	vr::IVRSystem* system = vr::VRSystem();
+	const auto now = std::chrono::steady_clock::now();
+	const double ageMs = gCacheValid ? std::chrono::duration<double, std::milli>(now - gCachedAt).count() : maxAgeMs + 1.0;
+	if (forceRefresh || !gCacheValid || system != gCachedSystem || ageMs < 0.0 || ageMs >= maxAgeMs) {
+		gCachedState = Load();
+		gCacheValid = true;
+		gCachedAt = now;
+		gCachedSystem = system;
+	}
+	return gCachedState;
+}
+
+void VRState::InvalidateCache()
+{
+	gCacheValid = false;
+	gCachedSystem = nullptr;
 }

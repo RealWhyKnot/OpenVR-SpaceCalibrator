@@ -172,9 +172,9 @@ static void LoadSmoothingParams(CalibrationContext& ctx, picojson::value& value)
 	}
 
 	if (obj["fingers"].is<picojson::object>()) {
-		auto fingers = obj["fingers"].get<picojson::object>();
-		if (fingers["strength"].is<double>()) {
-			ctx.fingerSmoothing.strength = ClampStrength(fingers["strength"].get<double>());
+		const auto& fingers = obj["fingers"].get<picojson::object>();
+		if (const auto it = fingers.find("strength"); it != fingers.end() && it->second.is<double>()) {
+			ctx.fingerSmoothing.strength = ClampStrength(it->second.get<double>());
 		}
 		ctx.fingerSmoothing.fingerMask = protocol::kAllFingersMask;
 		for (int i = 0; i < 10; ++i) {
@@ -183,9 +183,14 @@ static void LoadSmoothingParams(CalibrationContext& ctx, picojson::value& value)
 	}
 
 	if (obj["sticks"].is<picojson::object>()) {
-		auto sticks = obj["sticks"].get<picojson::object>();
-		spacecal::stick_profile::Load(ctx.stickSmoothing.sticks[0], ctx.stickOn[0], ctx.stickLocked[0], sticks["left"]);
-		spacecal::stick_profile::Load(ctx.stickSmoothing.sticks[1], ctx.stickOn[1], ctx.stickLocked[1], sticks["right"]);
+		auto& sticks = obj["sticks"].get<picojson::object>();
+		picojson::value empty;
+		const auto left = sticks.find("left");
+		const auto right = sticks.find("right");
+		spacecal::stick_profile::Load(ctx.stickSmoothing.sticks[0], ctx.stickOn[0], ctx.stickLocked[0],
+		                              left != sticks.end() ? left->second : empty);
+		spacecal::stick_profile::Load(ctx.stickSmoothing.sticks[1], ctx.stickOn[1], ctx.stickLocked[1],
+		                              right != sticks.end() ? right->second : empty);
 	}
 }
 
@@ -465,7 +470,7 @@ static bool CalibrationIsWritable(const CalibrationContext& ctx)
 
 static bool ChaperoneIsWritable(const CalibrationContext::Chaperone& chaperone)
 {
-	return chaperone.valid && FloatsFinite(chaperone.playSpaceSize.v, 2) &&
+	return chaperone.valid && !chaperone.geometry.empty() && FloatsFinite(chaperone.playSpaceSize.v, 2) &&
 	       FloatsFinite((const float*)chaperone.standingCenter.m, sizeof(chaperone.standingCenter.m) / sizeof(float)) &&
 	       FloatsFinite((const float*)chaperone.geometry.data(), sizeof(vr::HmdQuad_t) / sizeof(float) * chaperone.geometry.size());
 }
@@ -540,8 +545,8 @@ static void WriteProfile(CalibrationContext& ctx, std::ostream& out)
 		chaperone["standing_center"].set<picojson::array>(
 		    FloatArray((float*)ctx.chaperone.standingCenter.m, sizeof(ctx.chaperone.standingCenter.m) / sizeof(float)));
 
-		chaperone["geometry"].set<picojson::array>(FloatArray(
-		    (float*)ctx.chaperone.geometry.data(), sizeof(ctx.chaperone.geometry[0]) / sizeof(float) * ctx.chaperone.geometry.size()));
+		chaperone["geometry"].set<picojson::array>(
+		    FloatArray((float*)ctx.chaperone.geometry.data(), sizeof(vr::HmdQuad_t) / sizeof(float) * ctx.chaperone.geometry.size()));
 
 		profile["chaperone"].set<picojson::object>(chaperone);
 	}
@@ -813,15 +818,15 @@ void LoadUpdateSettings(UpdateSettings& settings)
 		std::cerr << "Error loading update settings: " << err << '\n';
 		return;
 	}
-	auto obj = v.get<picojson::object>();
-	if (obj["check_on_startup"].is<bool>()) {
-		settings.checkOnStartup = obj["check_on_startup"].get<bool>();
+	const auto& obj = v.get<picojson::object>();
+	if (const auto it = obj.find("check_on_startup"); it != obj.end() && it->second.is<bool>()) {
+		settings.checkOnStartup = it->second.get<bool>();
 	}
-	if (obj["auto_install"].is<bool>()) {
-		settings.autoInstall = obj["auto_install"].get<bool>();
+	if (const auto it = obj.find("auto_install"); it != obj.end() && it->second.is<bool>()) {
+		settings.autoInstall = it->second.get<bool>();
 	}
-	if (obj["skipped_tag"].is<std::string>()) {
-		settings.skippedTag = obj["skipped_tag"].get<std::string>();
+	if (const auto it = obj.find("skipped_tag"); it != obj.end() && it->second.is<std::string>()) {
+		settings.skippedTag = it->second.get<std::string>();
 	}
 }
 
@@ -857,14 +862,18 @@ void LoadKnownDevices(std::vector<KnownDevice>& devices)
 		std::cerr << "Error loading known devices: " << err << '\n';
 		return;
 	}
-	for (auto& entry : v.get<picojson::array>()) {
+	for (const auto& entry : v.get<picojson::array>()) {
 		if (!entry.is<picojson::object>()) continue;
-		auto obj = entry.get<picojson::object>();
+		const auto& obj = entry.get<picojson::object>();
 		KnownDevice device;
-		if (obj["tracking_system"].is<std::string>()) device.trackingSystem = obj["tracking_system"].get<std::string>();
-		if (obj["model"].is<std::string>()) device.model = obj["model"].get<std::string>();
-		if (obj["serial"].is<std::string>()) device.serial = obj["serial"].get<std::string>();
-		if (obj["device_class"].is<double>()) device.deviceClass = (vr::TrackedDeviceClass)(int)obj["device_class"].get<double>();
+		if (const auto it = obj.find("tracking_system"); it != obj.end() && it->second.is<std::string>())
+			device.trackingSystem = it->second.get<std::string>();
+		if (const auto it = obj.find("model"); it != obj.end() && it->second.is<std::string>())
+			device.model = it->second.get<std::string>();
+		if (const auto it = obj.find("serial"); it != obj.end() && it->second.is<std::string>())
+			device.serial = it->second.get<std::string>();
+		if (const auto it = obj.find("device_class"); it != obj.end() && it->second.is<double>())
+			device.deviceClass = (vr::TrackedDeviceClass)(int)it->second.get<double>();
 		if (!device.serial.empty() || !device.model.empty()) {
 			devices.push_back(std::move(device));
 		}

@@ -12,7 +12,7 @@ struct Pose
 	Pose() {}
 	Pose(const Eigen::AffineCompact3d& transform)
 	{
-		rot = transform.rotation();
+		rot = transform.linear();
 		trans = transform.translation();
 	}
 
@@ -52,8 +52,10 @@ struct Sample
 	Pose ref, target;
 	bool valid;
 	double timestamp;
+	double angVelRad = 0.0;
+	double linVelMps = 0.0;
 	Sample() : valid(false), timestamp(0) {}
-	Sample(Pose ref, Pose target, double timestamp) : valid(true), ref(ref), target(target), timestamp(timestamp) {}
+	Sample(Pose ref, Pose target, double timestamp) : ref(ref), target(target), valid(true), timestamp(timestamp) {}
 };
 
 struct RigidCalibrationFit

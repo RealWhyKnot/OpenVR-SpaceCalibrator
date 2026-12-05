@@ -268,6 +268,43 @@ namespace {
 		CHECK(std::fabs(norm - 1.0f) < 1e-5f);
 	}
 
+	void TestDisabledConfigAndLiveToggleReseed()
+	{
+		auto hasAnyActiveFinger = [](const protocol::FingerSmoothingConfig& cfg) {
+			if (cfg.fingerMask == 0) return false;
+			for (int i = 0; i < 10; ++i) {
+				if ((cfg.fingerMask & (1u << i)) == 0) continue;
+				const uint8_t s = cfg.perFinger[i] ? cfg.perFinger[i] : cfg.strength;
+				if (s != 0) return true;
+			}
+			return false;
+		};
+
+		protocol::FingerSmoothingConfig off{};
+		off.fingerMask = protocol::kAllFingersMask;
+		CHECK(!hasAnyActiveFinger(off));
+
+		protocol::FingerSmoothingConfig maskedOff{};
+		maskedOff.strength = 80;
+		maskedOff.fingerMask = 0;
+		CHECK(!hasAnyActiveFinger(maskedOff));
+
+		protocol::FingerSmoothingConfig perFingerOnly{};
+		perFingerOnly.strength = 0;
+		perFingerOnly.fingerMask = static_cast<uint16_t>(1u << protocol::FingerBit(1, 2));
+		perFingerOnly.perFinger[protocol::FingerBit(1, 2)] = 55;
+		CHECK(hasAnyActiveFinger(perFingerOnly));
+		CHECK(ComputeFingerSmoothingReseedBits(off, perFingerOnly) == perFingerOnly.fingerMask);
+		CHECK(ComputeFingerSmoothingReseedBits(perFingerOnly, off) == 0);
+
+		protocol::FingerSmoothingConfig fullOn{};
+		fullOn.strength = 60;
+		fullOn.fingerMask = protocol::kAllFingersMask;
+		CHECK(hasAnyActiveFinger(fullOn));
+		CHECK(ComputeFingerSmoothingReseedBits(off, fullOn) == protocol::kAllFingersMask);
+		CHECK(ComputeFingerSmoothingReseedBits(fullOn, off) == 0);
+	}
+
 }
 
 int main()
@@ -286,6 +323,7 @@ int main()
 	TestReseedBits();
 	TestFrameRateInvariantStepResponse();
 	TestNaNRecoveryAndUnitQuatSlerp();
+	TestDisabledConfigAndLiveToggleReseed();
 
 	if (failures == 0) {
 		std::printf("skeletal_tests: all tests passed\n");

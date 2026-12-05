@@ -134,12 +134,4 @@ namespace spacecal::basestations {
 		return packet;
 	}
 
-	struct BleAdvert
-	{
-		uint64_t address = 0;
-		std::string_view name;
-		StationKind kind = StationKind::Unknown;
-		std::optional<V2AdvertState> v2State;
-	};
-
 }

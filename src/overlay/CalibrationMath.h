@@ -100,7 +100,7 @@ inline DSample DeltaRotationSamples(const Sample& s1, const Sample& s2)
 inline Pose ApplyTransform(const Pose& originalPose, const Eigen::AffineCompact3d& transform)
 {
 	Pose pose(originalPose);
-	pose.rot = transform.rotation() * pose.rot;
+	pose.rot = transform.linear() * pose.rot;
 	pose.trans = transform * pose.trans;
 	return pose;
 }

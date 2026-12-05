@@ -273,6 +273,69 @@ namespace {
 		CHECK(calc.RejectionDetail().empty());
 	}
 
+	void TestCalibrateTranslationCenteredEquivalence()
+	{
+		const Scenario clean = MakeScenario(120, 81, 0.0);
+		CalibrationCalc cleanCalc;
+		cleanCalc.solveTilt = false;
+		PushAll(cleanCalc, clean.samples);
+		CHECK(cleanCalc.ComputeOneshot(false));
+		CHECK((cleanCalc.Transformation().translation() - clean.calibration.translation()).norm() < 1e-9);
+		CHECK(MaxAbs(cleanCalc.Transformation().linear() - clean.calibration.linear()) < 1e-9);
+
+		const Scenario noisy = MakeScenario(80, 82, 0.001);
+		CalibrationCalc noisyCalc;
+		noisyCalc.solveTilt = false;
+		PushAll(noisyCalc, noisy.samples);
+		CHECK(noisyCalc.ComputeOneshot(false));
+		const Eigen::Matrix3d rot = noisyCalc.Transformation().linear();
+
+		const size_t n = noisy.samples.size();
+		const size_t pairs = n * (n - 1) / 2;
+		Eigen::MatrixXd A(static_cast<Eigen::Index>(pairs * 6), 3);
+		Eigen::VectorXd b(static_cast<Eigen::Index>(pairs * 6));
+		Eigen::Index row = 0;
+		for (size_t i = 0; i < n; ++i) {
+			const Eigen::Matrix3d refInvI = noisy.samples[i].ref.rot.transpose();
+			const Eigen::Matrix3d tgtInvI = (rot * noisy.samples[i].target.rot).transpose();
+			const Eigen::Vector3d offI = noisy.samples[i].ref.trans - rot * noisy.samples[i].target.trans;
+			for (size_t j = 0; j < i; ++j) {
+				const Eigen::Matrix3d refInvJ = noisy.samples[j].ref.rot.transpose();
+				const Eigen::Matrix3d tgtInvJ = (rot * noisy.samples[j].target.rot).transpose();
+				const Eigen::Vector3d offJ = noisy.samples[j].ref.trans - rot * noisy.samples[j].target.trans;
+				A.block<3, 3>(row, 0) = refInvJ - refInvI;
+				b.segment<3>(row) = refInvJ * offJ - refInvI * offI;
+				row += 3;
+				A.block<3, 3>(row, 0) = tgtInvJ - tgtInvI;
+				b.segment<3>(row) = tgtInvJ * offJ - tgtInvI * offI;
+				row += 3;
+			}
+		}
+		const Eigen::Vector3d pairwiseTrans = A.bdcSvd(Eigen::ComputeThinU | Eigen::ComputeThinV).solve(b);
+		CHECK((noisyCalc.Transformation().translation() - pairwiseTrans).norm() < 1e-10);
+	}
+
+	void TestEstimateRefToTargetPoseExcludesOutliers()
+	{
+		Scenario s = MakeScenario(100, 83, 0.0005);
+		for (size_t i = 0; i < 15; ++i) {
+			s.samples[i].target.rot = s.samples[i].target.rot * Eigen::AngleAxisd(50.0 * kDeg, Eigen::Vector3d::UnitX()).toRotationMatrix();
+			s.samples[i].target.trans += Eigen::Vector3d(1.5, -1.0, 0.8);
+		}
+		CalibrationCalc calc;
+		calc.solveTilt = false;
+		calc.enableStaticRecalibration = false;
+		PushAll(calc, s.samples);
+		bool lerp = false;
+		CHECK(calc.ComputeIncremental(lerp, 1.5, 0.005, true));
+		CHECK(calc.isValid());
+		const double mountTransErrMm = (calc.RelativeTransformation().translation() - s.mount.translation()).norm() * 1000.0;
+		const double mountRotErrDeg =
+		    Eigen::AngleAxisd(calc.RelativeTransformation().linear() * s.mount.linear().transpose()).angle() * 180.0 / EIGEN_PI;
+		CHECK(mountTransErrMm < 5.0);
+		CHECK(mountRotErrDeg < 1.0);
+	}
+
 }
 
 int main()
@@ -288,6 +351,8 @@ int main()
 	TestOutlierRejectionHandlesQuaternionSign();
 	TestYawOnlySolveIsARotation();
 	TestAutomaticOneshotClearsLowRotationOnceRotationSufficient();
+	TestCalibrateTranslationCenteredEquivalence();
+	TestEstimateRefToTargetPoseExcludesOutliers();
 
 	if (failures == 0) {
 		std::printf("solver_tests: all tests passed\n");

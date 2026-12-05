@@ -297,6 +297,23 @@ namespace calrec {
 			return true;
 		}
 
+		void WriteFilterState(std::ostream& out, const CalibrationCalc& calc)
+		{
+			const jointcal::FilterCheckpoint snapshot = calc.Filter().Checkpoint();
+			out << "filter-state";
+			PutNumber(out, static_cast<double>(snapshot.batches));
+			PutFlag(out, snapshot.trusted);
+			PutFlag(out, snapshot.armed);
+			PutPose(out, snapshot.estimate.Rc, snapshot.estimate.tc);
+			PutPose(out, snapshot.estimate.Rx, snapshot.estimate.x);
+			PutPose(out, snapshot.verifiedMount.Rx, snapshot.verifiedMount.x);
+			for (int i = 0; i < 12; ++i)
+				for (int j = 0; j < 12; ++j)
+					PutNumber(out, snapshot.covariance(i, j));
+			WriteFilterHistory(out, snapshot, calc);
+			out << '\n';
+		}
+
 		bool SameNumber(double a, double b)
 		{
 			return a == b || (std::isnan(a) && std::isnan(b));
@@ -510,7 +527,7 @@ namespace calrec {
 	{
 		out_ << kMagic << ' ' << kFormatVersion << '\n';
 		OnClear();
-		if (calc.engine == ContinuousEngine::Filter) out_ << "engine 1\n";
+		out_ << "engine " << (calc.engine == ContinuousEngine::Filter ? '1' : '0') << '\n';
 		out_ << "settings";
 		PutFlag(out_, calc.enableStaticRecalibration);
 		PutFlag(out_, calc.lockRelativePosition);
@@ -531,21 +548,7 @@ namespace calrec {
 			OnReferenceBasis(calc.ReferenceBasis(), false, false);
 		OnPairPolicy(calc.guardPairMotion, calc.guardOrigin, calc.useDriverBasis);
 		OnMountCheckMode(calc.asyncMountCheck);
-		if (calc.engine == ContinuousEngine::Filter) {
-			const jointcal::FilterCheckpoint snapshot = calc.Filter().Checkpoint();
-			out_ << "filter-state";
-			PutNumber(out_, static_cast<double>(snapshot.batches));
-			PutFlag(out_, snapshot.trusted);
-			PutFlag(out_, snapshot.armed);
-			PutPose(out_, snapshot.estimate.Rc, snapshot.estimate.tc);
-			PutPose(out_, snapshot.estimate.Rx, snapshot.estimate.x);
-			PutPose(out_, snapshot.verifiedMount.Rx, snapshot.verifiedMount.x);
-			for (int i = 0; i < 12; ++i)
-				for (int j = 0; j < 12; ++j)
-					PutNumber(out_, snapshot.covariance(i, j));
-			WriteFilterHistory(out_, snapshot, calc);
-			out_ << '\n';
-		}
+		if (calc.engine == ContinuousEngine::Filter) WriteFilterState(out_, calc);
 		Flush(true);
 	}
 
@@ -730,6 +733,7 @@ namespace calrec {
 		static std::ofstream file;
 		static std::unique_ptr<Recorder> recorder;
 		static bool failed = false;
+		static ContinuousEngine recordedEngine = ContinuousEngine::Legacy;
 
 		if (!Metrics::enableLogs) {
 			if (recorder) {
@@ -745,13 +749,23 @@ namespace calrec {
 			recorder.reset();
 			file.close();
 		}
-		if (recorder || failed) return;
+		if (recorder) {
+			if (calc.engine != recordedEngine) {
+				file << "engine " << (calc.engine == ContinuousEngine::Filter ? '1' : '0') << '\n';
+				if (calc.engine == ContinuousEngine::Filter) WriteFilterState(file, calc);
+				recorder->Flush(true);
+				recordedEngine = calc.engine;
+			}
+			return;
+		}
+		if (failed) return;
 		if (!Metrics::OpenLogStream(L"spacecal_replay", file)) {
 			failed = true;
 			return;
 		}
 		recorder = std::make_unique<Recorder>(file);
 		recorder->Begin(calc);
+		recordedEngine = calc.engine;
 		calc.observer = recorder.get();
 	}
 

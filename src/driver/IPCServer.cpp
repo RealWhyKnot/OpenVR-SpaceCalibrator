@@ -320,7 +320,7 @@ void IPCServer::CompletedReadCallback(DWORD err, DWORD bytesRead, LPOVERLAPPED o
 	PipeInstance* pipeInst = (PipeInstance*)overlap;
 	BOOL success = FALSE;
 
-	if (err == 0 && bytesRead > 0) {
+	if (err == 0 && bytesRead == sizeof(protocol::Request)) {
 		pipeInst->server->HandleRequest(pipeInst->request, pipeInst->response);
 		if (pipeInst->request.type == protocol::RequestSetHeadLock && pipeInst->response.type == protocol::ResponseSuccess)
 			pipeInst->server->headLockOwner = pipeInst->request.setHeadLock.enable ? pipeInst : nullptr;
@@ -333,7 +333,8 @@ void IPCServer::CompletedReadCallback(DWORD err, DWORD bytesRead, LPOVERLAPPED o
 			LOG("IPC client disconnecting normally");
 		}
 		else {
-			LOG("IPC client disconnecting due to error (via CompletedReadCallback), error: %lu, bytesRead: %lu", err, bytesRead);
+			LOG("IPC client disconnecting due to error (via CompletedReadCallback), error: %lu, bytesRead: %lu (expected %zu)", err,
+			    bytesRead, sizeof(protocol::Request));
 		}
 		pipeInst->server->ClosePipeInstance(pipeInst);
 	}
