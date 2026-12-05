@@ -27,6 +27,8 @@ namespace calref {
 		double latency = 0.0;
 		double rmsMm = 0.0;
 		double conditioning = 0.0;
+		double rotExcitation = 0.0;
+		double rotConditioning = 0.0;
 		double yawDeg = 0.0;
 		double tiltDeg = 0.0;
 	};
@@ -105,8 +107,8 @@ namespace calref {
 				result.solution.head<6>() = normal.topLeftCorner<6, 6>().ldlt().solve(rhs.head<6>());
 			}
 			result.squaredError = std::max(0.0, constant - 2.0 * result.solution.dot(rhs) + result.solution.dot(normal * result.solution));
-			const Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> eigen(normal.topLeftCorner<6, 6>() /
-			                                                                       static_cast<double>(used));
+			const Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> eigen(normal.topLeftCorner<6, 6>() / static_cast<double>(used),
+			                                                                       Eigen::EigenvaluesOnly);
 			result.conditioning = eigen.eigenvalues()(0);
 			return result;
 		}
@@ -118,42 +120,94 @@ namespace calref {
 			return Eigen::AngleAxisd(angle, omega / angle).toRotationMatrix() * base;
 		}
 
+		inline double RotationalExcitation(const Row* rows, size_t count, const std::vector<char>* skip)
+		{
+			size_t first = count;
+			for (size_t i = 0; i < count; ++i) {
+				if (skip && (*skip)[i]) continue;
+				first = i;
+				break;
+			}
+			if (first == count) return 0.0;
+			const Eigen::Matrix3d anchorT = rows[first].refRot.transpose();
+			std::vector<Eigen::Vector3d> turns;
+			turns.reserve(count);
+			Eigen::Vector3d mean = Eigen::Vector3d::Zero();
+			for (size_t i = first; i < count; ++i) {
+				if (skip && (*skip)[i]) continue;
+				const Eigen::AngleAxisd aa(anchorT * rows[i].refRot);
+				const Eigen::Vector3d turn = aa.axis() * aa.angle();
+				if (!turn.allFinite()) continue;
+				turns.push_back(turn);
+				mean += turn;
+			}
+			if (turns.size() < 16) return 0.0;
+			mean /= static_cast<double>(turns.size());
+			Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
+			for (const Eigen::Vector3d& turn : turns) {
+				const Eigen::Vector3d d = turn - mean;
+				cov.noalias() += d * d.transpose();
+			}
+			cov /= static_cast<double>(turns.size());
+			const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eigen(cov, Eigen::EigenvaluesOnly);
+			if (eigen.info() != Eigen::Success) return 0.0;
+			return eigen.eigenvalues()(1);
+		}
+
 		inline Eigen::Matrix3d RefineRotation(const Row* rows, size_t count, const std::vector<char>* skip, Eigen::Matrix3d rotation,
-		                                      bool withLatency)
+		                                      bool withLatency, double* rotConditioningOut = nullptr)
 		{
 			const double step = 1e-3;
-			const auto cost = [&](const Eigen::Vector3d& omega) {
-				return SolveLinear(rows, count, skip, Rotate(omega, rotation), withLatency).squaredError;
+			const auto eval = [&](const Eigen::Vector3d& omega) {
+				return SolveLinear(rows, count, skip, Rotate(omega, rotation), withLatency);
 			};
-			for (int iteration = 0; iteration < 8; ++iteration) {
-				const double centre = cost(Eigen::Vector3d::Zero());
-				Eigen::Vector3d gradient;
-				Eigen::Matrix3d hessian;
+			const auto evalHessian = [&](double& centreOut, size_t& usedOut, Eigen::Vector3d& gradient, Eigen::Matrix3d& hessian) {
+				const Linear centreLin = eval(Eigen::Vector3d::Zero());
+				centreOut = centreLin.squaredError;
+				usedOut = centreLin.used;
 				double plus[3], minus[3];
 				for (int j = 0; j < 3; ++j) {
 					Eigen::Vector3d omega = Eigen::Vector3d::Zero();
 					omega(j) = step;
-					plus[j] = cost(omega);
+					plus[j] = eval(omega).squaredError;
 					omega(j) = -step;
-					minus[j] = cost(omega);
+					minus[j] = eval(omega).squaredError;
 					gradient(j) = (plus[j] - minus[j]) / (2.0 * step);
-					hessian(j, j) = (plus[j] - 2.0 * centre + minus[j]) / (step * step);
+					hessian(j, j) = (plus[j] - 2.0 * centreOut + minus[j]) / (step * step);
 				}
 				for (int j = 0; j < 3; ++j) {
 					for (int k = j + 1; k < 3; ++k) {
 						Eigen::Vector3d omega = Eigen::Vector3d::Zero();
 						omega(j) = step;
 						omega(k) = step;
-						const double both = cost(omega);
-						hessian(j, k) = hessian(k, j) = (both - plus[j] - plus[k] + centre) / (step * step);
+						const double both = eval(omega).squaredError;
+						hessian(j, k) = hessian(k, j) = (both - plus[j] - plus[k] + centreOut) / (step * step);
 					}
 				}
-				const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eigen(hessian);
-				if (eigen.eigenvalues()(0) <= 0.0) break;
+			};
+			double lastRotCond = 0.0;
+			for (int iteration = 0; iteration < 8; ++iteration) {
+				double centre = 0.0;
+				size_t used = 0;
+				Eigen::Vector3d gradient;
+				Eigen::Matrix3d hessian;
+				evalHessian(centre, used, gradient, hessian);
+				if (used < 16) {
+					lastRotCond = 0.0;
+					break;
+				}
+				const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eigen(hessian, Eigen::EigenvaluesOnly);
+				if (eigen.info() != Eigen::Success) {
+					lastRotCond = 0.0;
+					break;
+				}
+				lastRotCond = eigen.eigenvalues()(0) / static_cast<double>(used);
+				if (!(lastRotCond > 1e-6)) break;
 				Eigen::Vector3d move = -hessian.ldlt().solve(gradient);
+				if (!move.allFinite()) break;
 				bool improved = false;
 				for (int attempt = 0; attempt < 6; ++attempt) {
-					if (cost(move) < centre) {
+					if (eval(move).squaredError < centre) {
 						improved = true;
 						break;
 					}
@@ -163,6 +217,7 @@ namespace calref {
 				rotation = Rotate(move, rotation);
 				if (move.norm() < 1e-7) break;
 			}
+			if (rotConditioningOut) *rotConditioningOut = std::isfinite(lastRotCond) ? lastRotCond : 0.0;
 			return rotation;
 		}
 
@@ -177,8 +232,9 @@ namespace calref {
 		std::vector<char> skip(count, 0);
 		Eigen::Matrix3d rotation = start;
 		detail::Linear linear;
+		double rotConditioning = 0.0;
 		for (int pass = 0; pass < 2; ++pass) {
-			if (fullRotation) rotation = detail::RefineRotation(rows, count, &skip, rotation, withLatency);
+			if (fullRotation) rotation = detail::RefineRotation(rows, count, &skip, rotation, withLatency, &rotConditioning);
 			linear = detail::SolveLinear(rows, count, &skip, rotation, withLatency);
 			if (linear.used < 64) return fit;
 			if (pass == 1) break;
@@ -195,10 +251,12 @@ namespace calref {
 		fit.latency = linear.solution(6);
 		fit.rmsMm = std::sqrt(linear.squaredError / static_cast<double>(linear.used)) * 1000.0;
 		fit.conditioning = linear.conditioning;
+		fit.rotExcitation = detail::RotationalExcitation(rows, count, &skip);
+		fit.rotConditioning = rotConditioning;
 		const Eigen::Vector3d up = rotation * Eigen::Vector3d::UnitY();
 		fit.tiltDeg = std::acos(std::clamp(up.y(), -1.0, 1.0)) * 180.0 / EIGEN_PI;
 		fit.yawDeg = std::atan2(rotation(0, 2), rotation(2, 2)) * 180.0 / EIGEN_PI;
-		fit.ok = linear.conditioning > 0.01;
+		fit.ok = linear.conditioning > 0.01 && fit.rotExcitation >= 0.0025 && (!fullRotation || fit.rotConditioning >= 0.001);
 		return fit;
 	}
 

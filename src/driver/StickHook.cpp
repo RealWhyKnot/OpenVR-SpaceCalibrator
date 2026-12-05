@@ -6,6 +6,7 @@
 #include "Logging.h"
 #include "StickSmoothingMath.h"
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <exception>
@@ -69,17 +70,55 @@ namespace spacecal::stick_hook {
 		constexpr int kRoleFastAttempts = 16;
 		constexpr int kRoleSlowAttempts = 32;
 		constexpr int kRoleMaxAttempts = 64;
+		constexpr size_t kFastHandleCapacity = 32;
 
 		std::atomic<bool> g_armed{false};
 		protocol::StickSmoothingConfig g_config{};
 		math::Ramp g_ramps[math::kHandCount]{math::Ramp{}, math::Ramp{}};
 		std::atomic<bool> g_faulted{false};
+		std::array<std::atomic<vr::VRInputComponentHandle_t>, kFastHandleCapacity> g_fastHandles{};
+		std::atomic<size_t> g_fastHandleCount{0};
+		std::atomic<bool> g_fastHandleOverflow{false};
+		std::atomic<bool> g_pumpActive{false};
 		std::unordered_map<vr::VRInputComponentHandle_t, AxisState> g_axes;
 		std::mutex g_axesMutex;
 		LARGE_INTEGER g_qpcFreq{};
 		std::vector<PendingUpdate> g_pumpUpdates;
 		std::vector<PendingRoleQuery> g_pumpRoleQueries;
 		std::vector<QuietLog> g_pumpQuietLogs;
+
+		bool IsTrackedHandleFast(vr::VRInputComponentHandle_t handle)
+		{
+			const size_t count = g_fastHandleCount.load(std::memory_order_acquire);
+			for (size_t i = 0; i < count; ++i) {
+				if (g_fastHandles[i].load(std::memory_order_relaxed) == handle) return true;
+			}
+			return g_fastHandleOverflow.load(std::memory_order_acquire);
+		}
+
+		void TrackFastHandleLocked(vr::VRInputComponentHandle_t handle)
+		{
+			const size_t count = g_fastHandleCount.load(std::memory_order_relaxed);
+			for (size_t i = 0; i < count; ++i) {
+				if (g_fastHandles[i].load(std::memory_order_relaxed) == handle) return;
+			}
+			if (count < kFastHandleCapacity) {
+				g_fastHandles[count].store(handle, std::memory_order_relaxed);
+				g_fastHandleCount.store(count + 1, std::memory_order_release);
+			}
+			else {
+				g_fastHandleOverflow.store(true, std::memory_order_release);
+			}
+		}
+
+		void ClearFastHandlesLocked()
+		{
+			g_fastHandleOverflow.store(false, std::memory_order_relaxed);
+			g_fastHandleCount.store(0, std::memory_order_release);
+			for (auto& slot : g_fastHandles) {
+				slot.store(vr::k_ulInvalidInputComponentHandle, std::memory_order_relaxed);
+			}
+		}
 
 		const char* HandName(int hand)
 		{
@@ -139,6 +178,8 @@ namespace spacecal::stick_hook {
 				state = AxisState{};
 				state.container = container;
 				state.hand = hand;
+				TrackFastHandleLocked(handle);
+				if (hand < 0) g_pumpActive.store(true, std::memory_order_release);
 			}
 			LOG("[stick] tracking %s handle=%llu container=%llu hand=%s", path, (unsigned long long)handle, (unsigned long long)container,
 			    HandName(hand));
@@ -174,7 +215,7 @@ namespace spacecal::stick_hook {
 
 		float EasedValue(vr::IVRDriverInput* iface, UpdateScalarFn original, vr::VRInputComponentHandle_t handle, float value)
 		{
-			if (!g_armed.load(std::memory_order_acquire)) return value;
+			if (!g_armed.load(std::memory_order_acquire) || !IsTrackedHandleFast(handle)) return value;
 			const int64_t now = NowQpc();
 
 			bool logFirst = false;
@@ -198,9 +239,13 @@ namespace spacecal::stick_hook {
 				logFirst = !state.loggedFirstUpdate;
 				state.loggedFirstUpdate = true;
 				eased = (float)math::OnDriverSample(state.filter, value, dt, ramp);
+				if (hand >= 0 && !math::IsSettled(state.filter)) {
+					g_pumpActive.store(true, std::memory_order_release);
+				}
 			}
 			if (logFirst) {
-				LOG("[stick] first update handle=%llu hand=%s value=%.3f push=%.2fs held_back=%.2f delay=%.2fs release=%.2fs scale=%.2f "
+				LogDiagnosticLine(
+				    "[stick] first update handle=%llu hand=%s value=%.3f push=%.2fs held_back=%.2f delay=%.2fs release=%.2fs scale=%.2f "
 				    "limit=%.2f",
 				    (unsigned long long)handle, HandName(hand), value, ramp.pushSeconds, ramp.heldBack, ramp.delaySeconds,
 				    ramp.releaseSeconds, ramp.scale, ramp.limit);
@@ -238,36 +283,39 @@ namespace spacecal::stick_hook {
 			g_pumpQuietLogs.clear();
 			{
 				std::lock_guard<std::mutex> lk(g_axesMutex);
+				bool anyPending = false;
 				for (auto& [handle, state] : g_axes) {
 					if (state.hand < 0) {
 						if (now >= state.nextRoleQueryQpc) {
 							state.nextRoleQueryQpc = NextRoleQueryQpc(now, ++state.roleAttempts);
 							g_pumpRoleQueries.push_back({handle, state.container});
 						}
+						if (state.roleAttempts < kRoleMaxAttempts) anyPending = true;
 						continue;
 					}
 					const bool quiet = math::NeedsPump(state.filter, SecondsBetween(state.lastDriverUpdateQpc, now));
 					const bool resend = state.configChanged;
 					state.configChanged = false;
-					if (!state.iface || !(quiet || resend)) {
-						continue;
+					if (state.iface && (quiet || resend)) {
+						const math::Ramp ramp = RampFor(state.hand);
+						const double dt = SecondsBetween(state.lastStepQpc, now);
+						state.lastStepQpc = now;
+						if (quiet && !state.loggedFirstPump) {
+							state.loggedFirstPump = true;
+							g_pumpQuietLogs.push_back({handle, state.hand});
+						}
+						const double eased =
+						    resend ? math::OnDriverSample(state.filter, state.lastInput, dt, ramp) : math::Advance(state.filter, dt, ramp);
+						g_pumpUpdates.push_back({state.iface, state.update, handle, (float)eased});
 					}
-					const math::Ramp ramp = RampFor(state.hand);
-					const double dt = SecondsBetween(state.lastStepQpc, now);
-					state.lastStepQpc = now;
-					if (quiet && !state.loggedFirstPump) {
-						state.loggedFirstPump = true;
-						g_pumpQuietLogs.push_back({handle, state.hand});
-					}
-					const double eased =
-					    resend ? math::OnDriverSample(state.filter, state.lastInput, dt, ramp) : math::Advance(state.filter, dt, ramp);
-					g_pumpUpdates.push_back({state.iface, state.update, handle, (float)eased});
+					if (state.iface && !math::IsSettled(state.filter)) anyPending = true;
 				}
+				g_pumpActive.store(anyPending, std::memory_order_release);
 			}
 
 			for (const auto& quietLog : g_pumpQuietLogs) {
-				LOG("[stick] driver went quiet mid-ramp on handle=%llu hand=%s; easing from the frame loop",
-				    (unsigned long long)quietLog.handle, HandName(quietLog.hand));
+				LogDiagnosticLine("[stick] driver went quiet mid-ramp on handle=%llu hand=%s; easing from the frame loop",
+				                  (unsigned long long)quietLog.handle, HandName(quietLog.hand));
 			}
 
 			for (const auto& query : g_pumpRoleQueries) {
@@ -278,6 +326,9 @@ namespace spacecal::stick_hook {
 					auto it = g_axes.find(query.handle);
 					if (it == g_axes.end()) continue;
 					it->second.hand = hand;
+					if (it->second.iface && (it->second.configChanged || !math::IsSettled(it->second.filter))) {
+						g_pumpActive.store(true, std::memory_order_release);
+					}
 				}
 				LOG("[stick] handle=%llu resolved to the %s hand", (unsigned long long)query.handle, HandName(hand));
 			}
@@ -294,6 +345,10 @@ namespace spacecal::stick_hook {
 	{
 		QueryPerformanceFrequency(&g_qpcFreq);
 		g_faulted.store(false, std::memory_order_relaxed);
+		{
+			std::lock_guard<std::mutex> lk(g_axesMutex);
+			g_pumpActive.store(!g_axes.empty(), std::memory_order_release);
+		}
 		g_armed.store(true, std::memory_order_release);
 		LOG("%s", "[stick] Init: joystick acceleration armed, awaiting IVRDriverInput interface queries");
 	}
@@ -301,12 +356,15 @@ namespace spacecal::stick_hook {
 	void Shutdown()
 	{
 		g_armed.store(false, std::memory_order_release);
+		g_pumpActive.store(false, std::memory_order_release);
 		{
 			std::lock_guard<std::mutex> lk(g_axesMutex);
 			g_axes.clear();
+			ClearFastHandlesLocked();
 			g_config = {};
 			for (auto& ramp : g_ramps)
 				ramp = {};
+			g_pumpActive.store(false, std::memory_order_release);
 		}
 		g_pumpUpdates.clear();
 		g_pumpRoleQueries.clear();
@@ -333,6 +391,7 @@ namespace spacecal::stick_hook {
 			if (changed) {
 				for (auto& [handle, state] : g_axes)
 					state.configChanged = true;
+				if (!g_axes.empty()) g_pumpActive.store(true, std::memory_order_release);
 			}
 		}
 		if (changed) {
@@ -346,6 +405,9 @@ namespace spacecal::stick_hook {
 
 	void Pump()
 	{
+		if (!g_pumpActive.load(std::memory_order_acquire)) {
+			return;
+		}
 		hook_gate::Scope gate;
 		if (!gate.Open() || !g_armed.load(std::memory_order_acquire) || g_faulted.load(std::memory_order_relaxed)) {
 			return;

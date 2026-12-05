@@ -117,9 +117,10 @@ namespace {
 		    driverToWorldV +
 		    driverToWorldQ * Eigen::Vector3d(driverPose.vecPosition[0], driverPose.vecPosition[1], driverPose.vecPosition[2]);
 
-		const Eigen::AffineCompact3d xform = Eigen::Translation3d(driverPos) * driverRot;
-
-		return Pose(xform);
+		Pose pose;
+		pose.rot = driverRot.toRotationMatrix();
+		pose.trans = driverPos;
+		return pose;
 	}
 
 	void AnnotatePoseHealth(const char* role, spacecal::SampleVerdict& previous, spacecal::SampleVerdict current,
@@ -335,6 +336,8 @@ namespace {
 		}
 
 		headLockPair = Sample(ConvertPose(reference), ConvertPose(target), glfwGetTime());
+		headLockPair.angVelRad = (std::max)(pair.refAngVelRad, pair.targetAngVelRad);
+		headLockPair.linVelMps = (std::max)(pair.refLinVelMps, pair.targetLinVelMps);
 		if (!headLockPair.ref.rot.allFinite() || !headLockPair.ref.trans.allFinite() || !headLockPair.target.rot.allFinite() ||
 		    !headLockPair.target.trans.allFinite())
 			return false;
@@ -366,7 +369,7 @@ namespace {
 
 	bool AssignTargets()
 	{
-		auto state = VRState::Load();
+		const auto& state = VRState::LoadCached();
 
 		const auto& reference = CalCtx.referenceStandby;
 		const auto& target = CalCtx.targetStandby;
@@ -433,7 +436,7 @@ static void MaintainKnownDevices(double time)
 	timeLastDeviceScan = time;
 	GetKnownDevices();
 
-	auto state = VRState::Load();
+	const auto& state = VRState::LoadCached();
 	bool changed = false;
 	for (const auto& device : state.devices) {
 		auto existing = std::find_if(knownDevices.begin(), knownDevices.end(), [&](const KnownDevice& known) {
@@ -565,8 +568,7 @@ static bool PushDriverSettings(const CalibrationContext& ctx)
 
 static void ScanAndApplyProfileImpl(CalibrationContext& ctx, bool preferLerp = true)
 {
-	std::unique_ptr<char[]> buffer_array(new char[vr::k_unMaxPropertyStringSize]);
-	char* buffer = buffer_array.get();
+	static std::vector<char> propBuffer;
 	ctx.enabled = ctx.validProfile;
 	const auto& referenceSystem =
 	    ctx.hasSelectionBeforeCommit ? ctx.selectionBeforeCommit.referenceTrackingSystem : ctx.referenceTrackingSystem;
@@ -595,9 +597,10 @@ static void ScanAndApplyProfileImpl(CalibrationContext& ctx, bool preferLerp = t
 
 		CachedTrackingSystem& cached = trackingSystemCache[id];
 		if (cached.deviceClass != deviceClass || cached.trackingSystem.empty()) {
+			if (propBuffer.size() < vr::k_unMaxPropertyStringSize) propBuffer.resize(vr::k_unMaxPropertyStringSize);
 			vr::ETrackedPropertyError err = vr::TrackedProp_Success;
-			vr::VRSystem()->GetStringTrackedDeviceProperty(id, vr::Prop_TrackingSystemName_String, buffer, vr::k_unMaxPropertyStringSize,
-			                                               &err);
+			vr::VRSystem()->GetStringTrackedDeviceProperty(id, vr::Prop_TrackingSystemName_String, propBuffer.data(),
+			                                               vr::k_unMaxPropertyStringSize, &err);
 
 			if (err != vr::TrackedProp_Success) {
 				cached = CachedTrackingSystem{};
@@ -605,15 +608,15 @@ static void ScanAndApplyProfileImpl(CalibrationContext& ctx, bool preferLerp = t
 				continue;
 			}
 
+			std::string fixed(propBuffer.data());
+			ApplyTrackingSystemFixups(id, deviceClass, fixed);
 			cached.deviceClass = deviceClass;
-			cached.trackingSystem = buffer;
+			cached.trackingSystem = std::move(fixed);
 		}
 
-		std::string trackingSystem = cached.trackingSystem;
+		const std::string& trackingSystem = cached.trackingSystem;
 
 		if (id == vr::k_unTrackedDeviceIndex_Hmd) {
-			ApplyTrackingSystemFixups(id, deviceClass, trackingSystem);
-
 			if (trackingSystem != referenceSystem) {
 				ctx.enabled = false;
 			}
@@ -621,8 +624,6 @@ static void ScanAndApplyProfileImpl(CalibrationContext& ctx, bool preferLerp = t
 			ResetAndDisableOffsets(id);
 			continue;
 		}
-
-		ApplyTrackingSystemFixups(id, deviceClass, trackingSystem);
 
 		if (trackingSystem != targetSystem) {
 			ResetAndDisableOffsets(id);
@@ -640,7 +641,7 @@ static void ScanAndApplyProfileImpl(CalibrationContext& ctx, bool preferLerp = t
 		SendDriverState(req);
 	}
 
-	if (ctx.enabled && ctx.chaperone.valid && ctx.chaperone.autoApply && !ctx.chaperone.geometry.empty()) {
+	if (ctx.enabled && ctx.chaperone.valid && ctx.chaperone.autoApply && !ctx.chaperone.geometry.empty() && vr::VRChaperoneSetup()) {
 		uint32_t quadCount = 0;
 		vr::VRChaperoneSetup()->GetLiveCollisionBoundsInfo(nullptr, &quadCount);
 
@@ -916,6 +917,8 @@ bool ReadDetectionPair(int referenceId, int trackerId, Sample& sample, double& t
 	MatchedPoses pair;
 	if (!poseCallbacks[referenceId].MatchLatest(poseCallbacks[trackerId], PoseClockSeconds(now.QuadPart), pair)) return false;
 	sample = Sample(ConvertPose(pair.reference), ConvertPose(pair.target), pair.targetTime);
+	sample.angVelRad = (std::max)(pair.refAngVelRad, pair.targetAngVelRad);
+	sample.linVelMps = (std::max)(pair.refLinVelMps, pair.targetLinVelMps);
 	timestamp = pair.targetTime;
 	continuity = (uint64_t(pair.referenceEpoch) << 32) | pair.targetEpoch;
 	return true;
@@ -961,7 +964,7 @@ void CalibrationTick(double time)
 
 	if (ctx.state == CalibrationState::Continuous && time - ctx.timeLastAssign >= 1.0) {
 		ctx.timeLastAssign = time;
-		const VRState state = VRState::Load();
+		const VRState& state = VRState::LoadCached();
 		const int reference =
 		    state.FindDevice(ctx.referenceStandby.trackingSystem, ctx.referenceStandby.model, ctx.referenceStandby.serial);
 		const int target = state.FindDevice(ctx.targetStandby.trackingSystem, ctx.targetStandby.model, ctx.targetStandby.serial);

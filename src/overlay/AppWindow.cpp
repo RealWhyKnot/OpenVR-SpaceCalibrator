@@ -95,8 +95,10 @@ void CreateGLFWWindow(bool startMinimized)
 	std::string iconPath = AppCwd();
 	iconPath += "\\taskbar_icon.png";
 	images[0].pixels = stbi_load(iconPath.c_str(), &images[0].width, &images[0].height, 0, 4);
-	glfwSetWindowIcon(AppWindow.window, 1, images);
-	stbi_image_free(images[0].pixels);
+	if (images[0].pixels) {
+		glfwSetWindowIcon(AppWindow.window, 1, images);
+		stbi_image_free(images[0].pixels);
+	}
 
 #ifdef DEBUG_LOGS
 	glDebugMessageCallback(openGLDebugCallback, nullptr);
@@ -140,11 +142,19 @@ void CreateGLFWWindow(bool startMinimized)
 
 void DestroyGLFWResources()
 {
-	glfwSetFramebufferSizeCallback(AppWindow.window, nullptr);
-	if (AppWindow.fbo) glDeleteFramebuffers(1, &AppWindow.fbo);
-	if (AppWindow.fboTexture) glDeleteTextures(1, &AppWindow.fboTexture);
+	if (AppWindow.window) glfwSetFramebufferSizeCallback(AppWindow.window, nullptr);
+	if (AppWindow.fbo) {
+		glDeleteFramebuffers(1, &AppWindow.fbo);
+		AppWindow.fbo = 0;
+	}
+	if (AppWindow.fboTexture) {
+		glDeleteTextures(1, &AppWindow.fboTexture);
+		AppWindow.fboTexture = 0;
+	}
 
-	ImGui_ImplOpenGL3_Shutdown();
-	ImGui_ImplGlfw_Shutdown();
-	ImGui::DestroyContext();
+	if (ImGui::GetCurrentContext()) {
+		ImGui_ImplOpenGL3_Shutdown();
+		ImGui_ImplGlfw_Shutdown();
+		ImGui::DestroyContext();
+	}
 }

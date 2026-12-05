@@ -25,6 +25,9 @@ namespace jointcal {
 	constexpr double kDefaultHuberK = 1.345 * 1.7320508075688772;
 	constexpr double kNoiseFloorR = 0.152 * kDeg;
 	constexpr double kNoiseFloorT = 1.51e-3;
+	constexpr double kTimingJitterSec = 0.0025;
+	constexpr double kMaxVelAngRad = 20.0;
+	constexpr double kMaxVelLinMps = 10.0;
 	constexpr double kWellDeterminedRot = 0.5 * kDeg;
 	constexpr double kWellDeterminedTrans = 2.0e-3;
 
@@ -35,6 +38,8 @@ namespace jointcal {
 		Mat3 Q = Mat3::Identity();
 		Vec3 q = Vec3::Zero();
 		double t = 0;
+		double angVelRad = 0.0;
+		double linVelMps = 0.0;
 	};
 
 	struct State
@@ -128,6 +133,16 @@ namespace jointcal {
 		double sigR = 1, sigT = 1, scaleR = 1, scaleT = 1, huberK = 0;
 	};
 
+	inline void EffectiveSigmas(const Sample& s, const Weights& w, double& sigR, double& sigT)
+	{
+		const double omega = (std::isfinite(s.angVelRad) && s.angVelRad > 0.0) ? std::min(s.angVelRad, kMaxVelAngRad) : 0.0;
+		const double lin = (std::isfinite(s.linVelMps) && s.linVelMps > 0.0) ? std::min(s.linVelMps, kMaxVelLinMps) : 0.0;
+		const double jr = kTimingJitterSec * omega;
+		const double jt = kTimingJitterSec * lin;
+		sigR = std::sqrt(w.sigR * w.sigR + jr * jr);
+		sigT = std::sqrt(w.sigT * w.sigT + jt * jt);
+	}
+
 	inline double AddSample(const Sample& s, const State& st, const Weights& w, double mult, Mat12& H, Vec12& g)
 	{
 		const Mat3 Rt = s.R.transpose();
@@ -136,17 +151,35 @@ namespace jointcal {
 		const Vec3 er = Log(E);
 		const Vec3 u = st.Rc * s.q;
 		const Vec3 et = Rt * (u + st.tc - s.p) - st.x;
-		const double nr = er.norm() / w.sigR, nt = et.norm() / w.sigT;
-		const double wr = mult * w.scaleR * HuberWeight(nr, w.huberK) / (w.sigR * w.sigR);
-		const double wt = mult * w.scaleT * HuberWeight(nt, w.huberK) / (w.sigT * w.sigT);
-		Mat3x12 Jr = Mat3x12::Zero(), Jt = Mat3x12::Zero();
-		Jr.block<3, 3>(0, 0) = RcQ.transpose();
-		Jr.block<3, 3>(0, 6) = -E.transpose();
-		Jt.block<3, 3>(0, 0) = -Rt * Hat(u);
-		Jt.block<3, 3>(0, 3) = Rt;
-		Jt.block<3, 3>(0, 9) = -Mat3::Identity();
-		H.noalias() += wr * Jr.transpose() * Jr + wt * Jt.transpose() * Jt;
-		g.noalias() += wr * Jr.transpose() * er + wt * Jt.transpose() * et;
+		double sigR = w.sigR, sigT = w.sigT;
+		EffectiveSigmas(s, w, sigR, sigT);
+		const double nr = er.norm() / sigR, nt = et.norm() / sigT;
+		const double wr = mult * w.scaleR * HuberWeight(nr, w.huberK) / (sigR * sigR);
+		const double wt = mult * w.scaleT * HuberWeight(nt, w.huberK) / (sigT * sigT);
+		const Mat3 C = -Rt * Hat(u);
+		const Mat3 Ct = C.transpose();
+		const Mat3 H03 = wt * (Ct * Rt);
+		const Mat3 H06 = -wr * (RcQ * E.transpose());
+		const Mat3 H09 = -wt * Ct;
+		const Mat3 H39 = -wt * s.R;
+		H.block<3, 3>(0, 0).noalias() += wr * (RcQ * RcQ.transpose()) + wt * (Ct * C);
+		H.block<3, 3>(0, 3).noalias() += H03;
+		H.block<3, 3>(3, 0).noalias() += H03.transpose();
+		H.block<3, 3>(0, 6).noalias() += H06;
+		H.block<3, 3>(6, 0).noalias() += H06.transpose();
+		H.block<3, 3>(0, 9).noalias() += H09;
+		H.block<3, 3>(9, 0).noalias() += H09.transpose();
+		H.block<3, 3>(3, 3).noalias() += wt * (s.R * Rt);
+		H.block<3, 3>(3, 9).noalias() += H39;
+		H.block<3, 3>(9, 3).noalias() += H39.transpose();
+		H.block<3, 3>(6, 6).noalias() += wr * (E * E.transpose());
+		H(9, 9) += wt;
+		H(10, 10) += wt;
+		H(11, 11) += wt;
+		g.segment<3>(0).noalias() += wr * (RcQ * er) + wt * (Ct * et);
+		g.segment<3>(3).noalias() += wt * (s.R * et);
+		g.segment<3>(6).noalias() -= wr * (E * er);
+		g.segment<3>(9).noalias() -= wt * et;
 		return mult * (w.scaleR * HuberRho(nr, w.huberK) + w.scaleT * HuberRho(nt, w.huberK));
 	}
 
@@ -171,7 +204,9 @@ namespace jointcal {
 		for (It it = first; it != last; ++it, ++i) {
 			if (i % stride) continue;
 			Residual(*it, st, er, et);
-			cost += stride * (w.scaleR * HuberRho(er.norm() / w.sigR, w.huberK) + w.scaleT * HuberRho(et.norm() / w.sigT, w.huberK));
+			double sigR = w.sigR, sigT = w.sigT;
+			EffectiveSigmas(*it, w, sigR, sigT);
+			cost += stride * (w.scaleR * HuberRho(er.norm() / sigR, w.huberK) + w.scaleT * HuberRho(et.norm() / sigT, w.huberK));
 		}
 		return cost;
 	}

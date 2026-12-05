@@ -1878,6 +1878,151 @@ namespace {
 		CHECK(RotErrorDeg(calc.Filter().Get().Rx, slipped.Rx) < 2.0);
 	}
 
+	void TestAnisotropicTiltVsYawDriftUnderQuietMotion()
+	{
+		const Truth truth = DefaultTruth();
+		HeadSource warm(940);
+		jointcal::JointFilter f = Seeded(truth, true);
+		Feed(f, warm, truth, 400);
+		CHECK(f.HasCalibration());
+
+		std::mt19937 rng(941);
+		std::normal_distribution<double> gauss(0.0, 1.0);
+		double t = warm.t;
+		for (int i = 0; i < 600; ++i) {
+			t += 0.05;
+			const double yaw = 0.01 * std::sin(0.5 * t);
+			jointcal::Sample s;
+			s.R = Eigen::AngleAxisd(0.6 + yaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
+			s.p = jointcal::Vec3(0.0, 1.6, 0.0);
+			s.Q = truth.Rc.transpose() * s.R * truth.Rx;
+			s.q = truth.Rc.transpose() * (s.R * truth.x + s.p - truth.tc);
+			s.Q = jointcal::Exp(jointcal::Vec3(gauss(rng), gauss(rng), gauss(rng)) * (0.15 * jointcal::kDeg)) * s.Q;
+			s.q += 1.5e-3 * jointcal::Vec3(gauss(rng), gauss(rng), gauss(rng));
+			s.t = t;
+			f.Push(s);
+		}
+		const jointcal::Mat12 P = f.Covariance();
+		CHECK(CovarianceHealthy(P));
+		CHECK(P(0, 0) < P(1, 1));
+		CHECK(P(2, 2) < P(1, 1));
+		const jointcal::Vec3 errWorld = jointcal::Log(f.Get().Rc * truth.Rc.transpose());
+		const double tiltErrDeg = std::hypot(errWorld.x(), errWorld.z()) * kRadToDeg;
+		CHECK(tiltErrDeg < 0.35);
+	}
+
+	void TestSoftLockedMotionlessStability()
+	{
+		const Truth truth = DefaultTruth();
+		Source warm(942);
+		jointcal::JointFilter f = Seeded(truth, true);
+		for (int i = 0; i < 3840 && !f.SessionConfirmed(); ++i)
+			f.Push(warm.Next(truth));
+		CHECK(f.SessionConfirmed());
+
+		const jointcal::Mat6 pMountBefore = f.Covariance().block<6, 6>(6, 6);
+		const jointcal::Vec3 xBefore = f.Get().x;
+		const jointcal::Mat3 rxBefore = f.Get().Rx;
+
+		std::mt19937 rng(943);
+		std::normal_distribution<double> gauss(0.0, 1.0);
+		double t = warm.t;
+		int jumps = 0;
+		int softLockedBatches = 0;
+		for (int i = 0; i < 2000; ++i) {
+			t += 0.05;
+			const double tinyYaw = 0.002 * std::sin(0.3 * t);
+			jointcal::Sample s;
+			s.R = Eigen::AngleAxisd(0.6 + tinyYaw, Eigen::Vector3d::UnitY()).toRotationMatrix();
+			s.p = jointcal::Vec3(0.0, 1.6, 0.0);
+			s.Q = truth.Rc.transpose() * s.R * truth.Rx;
+			s.q = truth.Rc.transpose() * (s.R * truth.x + s.p - truth.tc);
+			s.Q = jointcal::Exp(jointcal::Vec3(gauss(rng), gauss(rng), gauss(rng)) * (0.15 * jointcal::kDeg)) * s.Q;
+			s.q += 1.5e-3 * jointcal::Vec3(gauss(rng), gauss(rng), gauss(rng));
+			s.t = t;
+			if (!f.Push(s)) continue;
+			if (f.SoftLocked()) ++softLockedBatches;
+			if (f.LastEvent().kind == jointcal::FilterEvent::Jump) ++jumps;
+		}
+		const jointcal::Mat6 pMountAfter = f.Covariance().block<6, 6>(6, 6);
+		CHECK(softLockedBatches > 150);
+		CHECK(jumps == 0);
+		CHECK(pMountAfter.trace() <= pMountBefore.trace() + 1e-12);
+		CHECK((f.Get().x - xBefore).norm() * 1000.0 < 1.0);
+		CHECK(RotErrorDeg(f.Get().Rx, rxBefore) < 0.25);
+		CHECK(CovarianceHealthy(f.Covariance()));
+	}
+
+	void TestHeteroscedasticFastWhipDownweighting()
+	{
+		const Truth truth = DefaultTruth();
+		Source warm(944);
+		jointcal::JointFilter f = Seeded(truth, true);
+		Feed(f, warm, truth, 300);
+		const double sigRBefore = f.NoiseFloorRot();
+		const double sigTBefore = f.NoiseFloorTrans();
+
+		Source whip(945);
+		whip.t = warm.t;
+		whip.noiseRotDeg = 0.9;
+		whip.noiseTrans = 9.0e-3;
+		for (int i = 0; i < 200; ++i) {
+			jointcal::Sample s = whip.Next(truth);
+			s.angVelRad = 4.0;
+			s.linVelMps = 1.2;
+			f.Push(s);
+		}
+		CHECK(std::fabs(f.NoiseFloorRot() - sigRBefore) < 1e-12);
+		CHECK(std::fabs(f.NoiseFloorTrans() - sigTBefore) < 1e-12);
+		CHECK(CovarianceHealthy(f.Covariance()));
+
+		Source seedSrc(946);
+		jointcal::JointFilter slowF = Seeded(truth, true);
+		Feed(slowF, seedSrc, truth, 400);
+		jointcal::JointFilter fastF = slowF;
+		const jointcal::Mat3 baseRc = slowF.Get().Rc;
+
+		Truth perturbed = truth;
+		perturbed.Rc = Eigen::AngleAxisd(0.8 * jointcal::kDeg, Eigen::Vector3d::UnitY()).toRotationMatrix() * truth.Rc;
+		Source batchSrc(947);
+		batchSrc.t = seedSrc.t;
+		batchSrc.noiseRotDeg = 0.0;
+		batchSrc.noiseTrans = 0.0;
+		for (int i = 0; i < 10; ++i) {
+			jointcal::Sample slowSample = batchSrc.Next(perturbed);
+			jointcal::Sample fastSample = slowSample;
+			fastSample.angVelRad = 6.0;
+			fastSample.linVelMps = 2.0;
+			slowF.Push(slowSample);
+			fastF.Push(fastSample);
+		}
+		const double slowShift = RotErrorDeg(slowF.Get().Rc, baseRc);
+		const double fastShift = RotErrorDeg(fastF.Get().Rc, baseRc);
+		CHECK(slowShift > 0.0);
+		CHECK(fastShift < slowShift);
+	}
+
+	void TestDestroyFilterWhileAsyncMountCheckRunning()
+	{
+		const Truth truth = DefaultTruth();
+		int sawPendingAtDestroy = 0;
+		for (int round = 0; round < 5; ++round) {
+			Source src(950 + static_cast<unsigned>(round));
+			jointcal::JointFilter f;
+			f.Reset();
+			f.cfg.asyncCheck = true;
+			f.SetMountPrior(jointcal::Mat3::Identity(), jointcal::Vec3::Zero(), false);
+			for (int i = 0; i < 1600; ++i) {
+				f.Push(src.Next(truth));
+				if (f.MountCheckPending()) {
+					++sawPendingAtDestroy;
+					break;
+				}
+			}
+		}
+		CHECK(sawPendingAtDestroy > 0);
+	}
+
 }
 
 int main()
@@ -1930,6 +2075,10 @@ int main()
 	TestRebaseRecoveryExitsAfterDeadlineWithout64sWindow();
 	TestSetReferenceFrameTargetEpochAndOneshotHitch();
 	TestPersistentMountSlipEscapesQuarantineWhileFlyawayStaysQuarantined();
+	TestAnisotropicTiltVsYawDriftUnderQuietMotion();
+	TestSoftLockedMotionlessStability();
+	TestHeteroscedasticFastWhipDownweighting();
+	TestDestroyFilterWhileAsyncMountCheckRunning();
 
 	if (failures == 0) {
 		std::printf("joint_filter_tests: all tests passed\n");

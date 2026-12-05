@@ -370,7 +370,7 @@ namespace spacecal {
 		{
 			protocol::HeadLockConfig c = protocol::DefaultHeadLockConfig();
 			if (phase_ != HeadLockPhase::Locked) return c;
-			const Eigen::Quaternionf q = Eigen::Quaterniond(lockedMount_.rotation()).cast<float>();
+			const Eigen::Quaternionf q = Eigen::Quaterniond(lockedMount_.linear()).normalized().cast<float>();
 			c.trackerId = trackerId;
 			c.enable = 1;
 			c.mountTranslation.v[0] = lockedMount_.translation().x();
@@ -463,7 +463,7 @@ namespace spacecal {
 				                                  ? Eigen::Vector3d(o.tracker.translation())
 				                                  : Eigen::Vector3d(Eigen::Vector3d::Zero());
 				const double stepMm = (o.calibration * point - prevCalibration_ * point).norm() * 1000.0;
-				const double stepDeg = RotationDeg(o.calibration.rotation(), prevCalibration_.rotation());
+				const double stepDeg = RotationDeg(o.calibration.linear(), prevCalibration_.linear());
 				quiet = quiet && stepMm <= kSettleStepPosMm && stepDeg <= kSettleStepRotDeg;
 			}
 			const bool tight = usable && o.sigmaRotDeg <= kSettleSigmaRotDeg && o.sigmaPosMm <= kSettleSigmaPosMm;
@@ -496,7 +496,7 @@ namespace spacecal {
 				slipCount_ = 0;
 				return Action::None;
 			}
-			slipDeg_ = RotationDeg(o.mount.rotation(), lockedMount_.rotation());
+			slipDeg_ = RotationDeg(o.mount.linear(), lockedMount_.linear());
 			slipMm_ = (o.mount.translation() - lockedMount_.translation()).norm() * 1000.0;
 			if (slipDeg_ + 1e-8 >= kSlipRotDeg || slipMm_ + 1e-7 >= kSlipPosMm) {
 				if (o.mountReplaced || ++slipCount_ >= kSlipBatches) {
@@ -565,7 +565,7 @@ namespace spacecal {
 		{
 			const Eigen::AffineCompact3d sample = o.hmd * lockedMount_ * o.tracker.inverse();
 			if (!sample.matrix().allFinite()) return;
-			const Eigen::Quaterniond q = Eigen::Quaterniond(sample.rotation()).normalized();
+			const Eigen::Quaterniond q = Eigen::Quaterniond(sample.linear()).normalized();
 			if (impliedCount_ == 0) {
 				impliedRot_ = q;
 				impliedPos_ = sample.translation();

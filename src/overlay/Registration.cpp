@@ -11,7 +11,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -31,9 +30,16 @@ namespace {
 
 	std::string ReadFileText(const std::filesystem::path& path)
 	{
-		std::ifstream file(path, std::ios::binary);
+		std::ifstream file(path, std::ios::binary | std::ios::ate);
 		if (!file) return {};
-		return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+		const std::streamoff size = file.tellg();
+		if (size <= 0) return {};
+		std::string text(static_cast<size_t>(size), '\0');
+		file.seekg(0, std::ios::beg);
+		if (!file.read(text.data(), size)) {
+			text.resize(static_cast<size_t>(file.gcount()));
+		}
+		return text;
 	}
 
 	std::wstring Widen(const std::string& text)

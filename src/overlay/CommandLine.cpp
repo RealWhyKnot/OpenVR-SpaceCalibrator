@@ -73,12 +73,12 @@ void HandleCommandLine(LPWSTR lpCmdLine)
 			auto vrAppErr = vr::VRApplications()->AddApplicationManifest(manifestPath.c_str());
 			if (vrAppErr != vr::VRApplicationError_None) {
 				fprintf(stderr, "Failed to add manifest: %s\n", vr::VRApplications()->GetApplicationsErrorNameFromEnum(vrAppErr));
+				vr::VR_Shutdown();
+				exit(-2);
 			}
-			else {
-				vr::VRApplications()->SetApplicationAutoLaunch(OPENVR_APPLICATION_KEY, true);
-			}
+			vr::VRApplications()->SetApplicationAutoLaunch(OPENVR_APPLICATION_KEY, true);
 			vr::VR_Shutdown();
-			exit(-2);
+			exit(0);
 		}
 		fprintf(stderr, "Failed to initialize OpenVR: %s\n", vr::VR_GetVRInitErrorAsEnglishDescription(vrErr));
 		vr::VR_Shutdown();

@@ -482,6 +482,119 @@ namespace {
 		CHECK(diagnostics.DominantRejection() == PairRejection::None);
 	}
 
+	vr::HmdQuaternion_t YawQuat(double radians)
+	{
+		return {std::cos(0.5 * radians), 0.0, std::sin(0.5 * radians), 0.0};
+	}
+
+	double QuatAngleDiff(const vr::HmdQuaternion_t& a, const vr::HmdQuaternion_t& b)
+	{
+		const headlock::Quat qa = headlock::detail::Normalize({a.w, a.x, a.y, a.z});
+		const headlock::Quat qb = headlock::detail::Normalize({b.w, b.x, b.y, b.z});
+		return headlock::detail::Angle(headlock::detail::Mul(qa, headlock::detail::Conj(qb)));
+	}
+
+	void TestBidirectionalCausalInterpolationAndVelocities()
+	{
+		const double omega = 2.0;
+		const double vx = 1.5, vy = -0.5, vz = 0.25;
+		const double expectedSpeed = std::sqrt(vx * vx + vy * vy + vz * vz);
+		auto makeMoving = [&](double t, bool flipQuat = false) {
+			protocol::DriverPoseShmem::AugmentedPose sample{};
+			sample.pose = MakePose(true, true, vr::TrackingResult_Running_OK);
+			sample.pose.qRotation = YawQuat(omega * t);
+			if (flipQuat) {
+				sample.pose.qRotation.w = -sample.pose.qRotation.w;
+				sample.pose.qRotation.x = -sample.pose.qRotation.x;
+				sample.pose.qRotation.y = -sample.pose.qRotation.y;
+				sample.pose.qRotation.z = -sample.pose.qRotation.z;
+			}
+			sample.pose.vecPosition[0] = vx * t;
+			sample.pose.vecPosition[1] = 1.5 + vy * t;
+			sample.pose.vecPosition[2] = -0.3 + vz * t;
+			return sample;
+		};
+
+		{
+			PoseCallbacks reference, target;
+			for (int i = 0; i < 5; ++i) {
+				const double tt = 1.00 + i * 0.01;
+				target.Push(tt, makeMoving(tt, i == 4));
+			}
+			reference.Push(1.015, makeMoving(1.015));
+			reference.Push(1.025, makeMoving(1.025));
+			reference.Push(1.035, makeMoving(1.035));
+
+			MatchedPoses pair;
+			CHECK(reference.Match(target, 1.04, pair) == PairAvailability::Fresh);
+			CHECK(std::fabs(pair.referenceTime - 1.035) < 1e-12);
+			CHECK(std::fabs(pair.targetTime - 1.035) < 1e-12);
+			CHECK(std::fabs(pair.target.vecPosition[0] - vx * 1.035) < 1e-12);
+			CHECK(std::fabs(pair.target.vecPosition[1] - (1.5 + vy * 1.035)) < 1e-12);
+			CHECK(std::fabs(pair.target.vecPosition[2] - (-0.3 + vz * 1.035)) < 1e-12);
+			CHECK(QuatAngleDiff(pair.target.qRotation, YawQuat(omega * 1.035)) < 1e-12);
+			CHECK(std::fabs(pair.refAngVelRad - omega) < 1e-6);
+			CHECK(std::fabs(pair.targetAngVelRad - omega) < 1e-6);
+			CHECK(std::fabs(pair.refLinVelMps - expectedSpeed) < 1e-6);
+			CHECK(std::fabs(pair.targetLinVelMps - expectedSpeed) < 1e-6);
+
+			MatchedPoses latest;
+			CHECK(reference.MatchLatest(target, 1.04, latest));
+			CHECK(std::fabs(latest.referenceTime - 1.035) < 1e-12 && std::fabs(latest.targetTime - 1.035) < 1e-12);
+			CHECK(QuatAngleDiff(latest.target.qRotation, YawQuat(omega * 1.035)) < 1e-12);
+			CHECK(std::fabs(latest.targetAngVelRad - omega) < 1e-6);
+			CHECK(std::fabs(latest.targetLinVelMps - expectedSpeed) < 1e-6);
+		}
+
+		{
+			PoseCallbacks reference, target;
+			for (int i = 0; i < 5; ++i) {
+				const double tr = 2.00 + i * 0.01;
+				auto s = makeMoving(tr, i == 4);
+				s.pose.vecWorldFromDriverTranslation[0] = 0.1 * tr;
+				reference.Push(tr, s);
+			}
+			target.Push(2.015, makeMoving(2.015));
+			target.Push(2.025, makeMoving(2.025));
+			target.Push(2.035, makeMoving(2.035));
+
+			MatchedPoses pair;
+			CHECK(reference.Match(target, 2.04, pair) == PairAvailability::Fresh);
+			CHECK(std::fabs(pair.referenceTime - 2.035) < 1e-12);
+			CHECK(std::fabs(pair.targetTime - 2.035) < 1e-12);
+			CHECK(std::fabs(pair.reference.vecPosition[0] - vx * 2.035) < 1e-12);
+			CHECK(std::fabs(pair.reference.vecWorldFromDriverTranslation[0] - 0.1 * 2.035) < 1e-12);
+			CHECK(QuatAngleDiff(pair.reference.qRotation, YawQuat(omega * 2.035)) < 1e-12);
+			CHECK(std::fabs(pair.refAngVelRad - omega) < 1e-6);
+			CHECK(std::fabs(pair.targetAngVelRad - omega) < 1e-6);
+			const double expectedRefSpeed = std::sqrt((vx + 0.1) * (vx + 0.1) + vy * vy + vz * vz);
+			CHECK(std::fabs(pair.refLinVelMps - expectedRefSpeed) < 1e-6);
+			CHECK(std::fabs(pair.targetLinVelMps - expectedSpeed) < 1e-6);
+
+			MatchedPoses latest;
+			CHECK(reference.MatchLatest(target, 2.04, latest));
+			CHECK(std::fabs(latest.referenceTime - 2.035) < 1e-12 && std::fabs(latest.targetTime - 2.035) < 1e-12);
+			CHECK(QuatAngleDiff(latest.reference.qRotation, YawQuat(omega * 2.035)) < 1e-12);
+		}
+
+		{
+			PoseCallbacks reference, target;
+			auto t0 = makeMoving(3.00);
+			auto t1 = makeMoving(3.06);
+			target.Push(3.00, t0);
+			target.Push(3.06, t1);
+			reference.Push(3.05, makeMoving(3.05));
+
+			MatchedPoses pair;
+			CHECK(reference.Match(target, 3.06, pair) == PairAvailability::Fresh);
+			CHECK(std::fabs(pair.referenceTime - 3.05) < 1e-12);
+			CHECK(std::fabs(pair.targetTime - 3.06) < 1e-12);
+			CHECK(std::fabs(pair.target.vecPosition[0] - vx * 3.06) < 1e-12);
+			CHECK(pair.targetAngVelRad == 0.0 && pair.targetLinVelMps == 0.0);
+			CHECK(pair.refAngVelRad == 0.0 && pair.refLinVelMps == 0.0);
+		}
+	}
+
 }
 
 int main()
@@ -498,6 +611,7 @@ int main()
 	TestSymmetricAnchoringWirelessReferenceTrailingTarget();
 	TestPairingDiagnosticsLogsTransitionsOnly();
 	TestPairingDiagnosticsSummary();
+	TestBidirectionalCausalInterpolationAndVelocities();
 
 	if (failures == 0) {
 		std::printf("posehealth_tests: all tests passed\n");

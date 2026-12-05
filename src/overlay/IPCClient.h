@@ -27,6 +27,7 @@ private:
 	protocol::Response ReceiveRaw(DWORD& bytesRead, bool& moreData);
 
 	HANDLE pipe = INVALID_HANDLE_VALUE;
+	HANDLE ioEvent = nullptr;
 	spacecal::HandshakeOutcome lastOutcome = spacecal::HandshakeOutcome::Unavailable;
 	std::string loadedBuildId;
 };

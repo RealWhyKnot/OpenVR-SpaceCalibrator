@@ -627,12 +627,6 @@ namespace {
 		{
 			auto ctx = Fresh();
 			Fill(*ctx);
-			ctx->chaperone.geometry.clear();
-			CheckSameAsPreviousWriter("chaperone without quads", *ctx);
-		}
-		{
-			auto ctx = Fresh();
-			Fill(*ctx);
 			ctx->ResetConfig();
 			CheckSameAsPreviousWriter("default settings", *ctx);
 		}
@@ -673,6 +667,7 @@ namespace {
 			auto ctx = Fresh();
 			Fill(*ctx);
 			Randomize(*ctx, rng);
+			ctx->chaperone.valid = ctx->chaperone.valid && !ctx->chaperone.geometry.empty();
 			const int before = failures;
 			CheckSameAsPreviousWriter("random", *ctx);
 			++checked;
@@ -863,10 +858,12 @@ namespace {
 		auto saved = Fresh();
 		Fill(*saved);
 		saved->chaperone.geometry.clear();
-		const std::string text = Write(*saved);
-		CHECK(text.find("\"geometry\": []") != std::string::npos);
+		CHECK(!ChaperoneIsWritable(saved->chaperone));
+		CHECK(Write(*saved).find("\"chaperone\"") == std::string::npos);
+		const std::string legacyText = WritePrevious(*saved);
+		CHECK(legacyText.find("\"geometry\": []") != std::string::npos);
 		auto ctx = Fresh();
-		CHECK(Parse(*ctx, text) == Outcome::Loaded);
+		CHECK(Parse(*ctx, legacyText) == Outcome::Loaded);
 		CHECK(ctx->validProfile);
 		CHECK(!ctx->chaperone.valid);
 		CHECK(ctx->chaperone.geometry.empty());

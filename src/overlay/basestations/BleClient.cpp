@@ -38,6 +38,7 @@ namespace spacecal::basestations {
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/base.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -56,6 +57,32 @@ namespace spacecal::basestations {
 		namespace winrt_streams = winrt::Windows::Storage::Streams;
 
 		constexpr auto kWorkerExitWait = std::chrono::milliseconds(500);
+		constexpr size_t kMaxQueuedAdverts = 256;
+
+		template <typename T> struct CloseGuard
+		{
+			T& handle;
+			~CloseGuard()
+			{
+				try {
+					if (handle) handle.Close();
+				}
+				catch (...) {
+				}
+			}
+		};
+
+		struct BleShared
+		{
+			std::mutex mutex;
+			std::condition_variable cv;
+			std::atomic<bool> shuttingDown{false};
+			bool shutdown = false;
+			bool workerDone = false;
+			std::deque<BleWriteRequest> writeQueue;
+			std::deque<DiscoveredAdvert> adverts;
+			std::deque<BleWriteResult> writeResults;
+		};
 
 		bool ParseGuid(std::string_view canonical, winrt::guid& out)
 		{
@@ -74,8 +101,9 @@ namespace spacecal::basestations {
 			return true;
 		}
 
-		bool PerformWrite(const BleWriteRequest& request)
+		bool PerformWrite(const BleWriteRequest& request, const BleShared& shared)
 		{
+			if (shared.shuttingDown.load(std::memory_order_acquire)) return false;
 			winrt::guid serviceGuid{};
 			winrt::guid charGuid{};
 			if (!ParseGuid(request.serviceUuid, serviceGuid) || !ParseGuid(request.characteristicUuid, charGuid)) {
@@ -84,21 +112,27 @@ namespace spacecal::basestations {
 			try {
 				auto device = winrt_ble::BluetoothLEDevice::FromBluetoothAddressAsync(request.address).get();
 				if (!device) return false;
+				CloseGuard<winrt_ble::BluetoothLEDevice> deviceGuard{device};
+				if (shared.shuttingDown.load(std::memory_order_acquire)) return false;
+
 				auto servicesResult = device.GetGattServicesForUuidAsync(serviceGuid, winrt_ble::BluetoothCacheMode::Uncached).get();
+				if (shared.shuttingDown.load(std::memory_order_acquire)) return false;
 				if (servicesResult.Status() != winrt_gatt::GattCommunicationStatus::Success || servicesResult.Services().Size() == 0) {
-					device.Close();
 					return false;
 				}
 				auto service = servicesResult.Services().GetAt(0);
+				CloseGuard<winrt_gatt::GattDeviceService> serviceGuard{service};
+
 				auto charsResult = service.GetCharacteristicsForUuidAsync(charGuid).get();
+				if (shared.shuttingDown.load(std::memory_order_acquire)) return false;
 				if (charsResult.Status() != winrt_gatt::GattCommunicationStatus::Success || charsResult.Characteristics().Size() == 0) {
-					device.Close();
 					return false;
 				}
 				auto characteristic = charsResult.Characteristics().GetAt(0);
 
 				bool allOk = true;
 				for (const std::vector<uint8_t>& payload : request.writes) {
+					if (shared.shuttingDown.load(std::memory_order_acquire)) return false;
 					winrt_streams::DataWriter writer;
 					writer.WriteBytes(payload);
 					const auto status =
@@ -108,7 +142,6 @@ namespace spacecal::basestations {
 						break;
 					}
 				}
-				device.Close();
 				return allOk;
 			}
 			catch (const winrt::hresult_error& ex) {
@@ -117,17 +150,6 @@ namespace spacecal::basestations {
 				return false;
 			}
 		}
-
-		struct BleShared
-		{
-			std::mutex mutex;
-			std::condition_variable cv;
-			bool shutdown = false;
-			bool workerDone = false;
-			std::deque<BleWriteRequest> writeQueue;
-			std::deque<DiscoveredAdvert> adverts;
-			std::deque<BleWriteResult> writeResults;
-		};
 
 		void WorkerMain(const std::shared_ptr<BleShared>& shared)
 		{
@@ -146,7 +168,7 @@ namespace spacecal::basestations {
 				result.address = request.address;
 				result.label = request.label;
 				const RetryOutcome outcome =
-				    WriteWithRetries([&] { return PerformWrite(request); },
+				    WriteWithRetries([&] { return PerformWrite(request, *shared); },
 					                 [&](std::chrono::milliseconds delay) {
 					                     std::unique_lock<std::mutex> lock(shared->mutex);
 					                     return !shared->cv.wait_for(lock, delay, [&] { return shared->shutdown; });
@@ -185,6 +207,7 @@ namespace spacecal::basestations {
 				bool workerDone = false;
 				{
 					std::unique_lock<std::mutex> lock(m_shared->mutex);
+					m_shared->shuttingDown.store(true, std::memory_order_release);
 					m_shared->shutdown = true;
 					m_shared->cv.notify_all();
 					workerDone = m_shared->cv.wait_for(lock, kWorkerExitWait, [this] { return m_shared->workerDone; });
@@ -208,9 +231,11 @@ namespace spacecal::basestations {
 					m_receivedToken =
 					    m_watcher.Received([shared = m_shared](const winrt_adv::BluetoothLEAdvertisementWatcher&,
 						                                       const winrt_adv::BluetoothLEAdvertisementReceivedEventArgs& args) {
+						    std::string name = winrt::to_string(args.Advertisement().LocalName());
+						    if (ClassifyAdvertName(name) == StationKind::Unknown) return;
 						    DiscoveredAdvert advert;
 						    advert.address = args.BluetoothAddress();
-						    advert.name = winrt::to_string(args.Advertisement().LocalName());
+						    advert.name = std::move(name);
 						    const auto sections = args.Advertisement().ManufacturerData();
 						    if (sections.Size() > 0) {
 							    const auto data = sections.GetAt(0).Data();
@@ -219,6 +244,9 @@ namespace spacecal::basestations {
 							    reader.ReadBytes(advert.manufacturerData);
 						    }
 						    std::lock_guard<std::mutex> lock(shared->mutex);
+						    if (shared->shutdown) return;
+						    while (shared->adverts.size() >= kMaxQueuedAdverts)
+							    shared->adverts.pop_front();
 						    shared->adverts.push_back(std::move(advert));
 					    });
 					m_watcher.Start();

@@ -28,28 +28,25 @@ namespace {
 std::vector<bool> CalibrationCalc::DetectOutliers() const
 {
 	std::vector<bool> valids(m_samples.size(), false);
-	std::vector<DSample> deltas;
+	Eigen::Matrix3d crossCV = Eigen::Matrix3d::Zero();
+	size_t deltaCount = 0;
 	const size_t step = m_samples.size() <= 120 ? 1 : 2;
 	for (size_t i = 0; i < m_samples.size(); i += step) {
 		if (!m_samples[i].valid) continue;
 		for (size_t j = 0; j < i; j += step) {
 			if (!m_samples[j].valid) continue;
-			auto delta = DeltaRotationSamples(m_samples[i], m_samples[j]);
+			const auto delta = DeltaRotationSamples(m_samples[i], m_samples[j]);
 			if (delta.valid) {
-				deltas.push_back(delta);
+				crossCV.noalias() += delta.ref * delta.target.transpose();
+				++deltaCount;
 			}
 		}
 	}
 
-	if (deltas.empty()) {
+	if (deltaCount == 0) {
 		for (size_t i = 0; i < m_samples.size(); ++i)
 			valids[i] = m_samples[i].valid;
 		return valids;
-	}
-
-	Eigen::Matrix3d crossCV = Eigen::Matrix3d::Zero();
-	for (const DSample& delta : deltas) {
-		crossCV.noalias() += delta.ref * delta.target.transpose();
 	}
 
 	Eigen::JacobiSVD<Eigen::Matrix3d> svd(crossCV, Eigen::ComputeFullU | Eigen::ComputeFullV);
@@ -108,10 +105,10 @@ double CalibrationCalc::RetargetingErrorRMS(const Eigen::Vector3d& hmdToTargetPo
 		const auto& sample = m_samples[i];
 		if (!SampleIncluded(i, sample, valids)) continue;
 
-		const auto updatedPose = ApplyTransform(sample.target, calibration);
+		const Eigen::Vector3d updatedTrans = calibration * sample.target.trans;
 		const Eigen::Vector3d hmdPoseSpace = sample.ref.rot * hmdToTargetPos + sample.ref.trans;
 
-		const double error = (updatedPose.trans - hmdPoseSpace).squaredNorm();
+		const double error = (updatedTrans - hmdPoseSpace).squaredNorm();
 		errorAccum += error;
 		sampleCount++;
 	}
@@ -163,9 +160,9 @@ Eigen::Vector3d CalibrationCalc::ComputeRefToTargetOffset(const Eigen::AffineCom
 		const auto& sample = m_samples[i];
 		if (!SampleIncluded(i, sample, valids)) continue;
 
-		const auto updatedPose = ApplyTransform(sample.target, calibration);
-		const auto hmdOriginPos = updatedPose.trans - sample.ref.trans;
-		const auto hmdSpace = sample.ref.rot.inverse() * hmdOriginPos;
+		const Eigen::Vector3d updatedTrans = calibration * sample.target.trans;
+		const Eigen::Vector3d hmdOriginPos = updatedTrans - sample.ref.trans;
+		const Eigen::Vector3d hmdSpace = sample.ref.rot.transpose() * hmdOriginPos;
 
 		accum += hmdSpace;
 		sampleCount++;
@@ -179,6 +176,7 @@ Eigen::Vector3d CalibrationCalc::ComputeRefToTargetOffset(const Eigen::AffineCom
 Eigen::Vector4d CalibrationCalc::ComputeAxisVariance() const
 {
 	std::vector<Eigen::Vector4d> points;
+	points.reserve(m_samples.size());
 	Eigen::Vector4d mean = Eigen::Vector4d::Zero();
 
 	for (auto& sample : m_samples) {
@@ -190,21 +188,18 @@ Eigen::Vector4d CalibrationCalc::ComputeAxisVariance() const
 		points.push_back(point);
 	}
 	if (points.empty()) return Eigen::Vector4d::Zero();
-	mean /= (double)points.size();
+	mean /= static_cast<double>(points.size());
 
 	Eigen::Matrix4d covMatrix = Eigen::Matrix4d::Zero();
 
-	for (auto& point : points) {
-		for (int i = 0; i < 4; i++) {
-			for (int j = 0; j < 4; j++) {
-				covMatrix(i, j) += (point(i) - mean(i)) * (point(j) - mean(j));
-			}
-		}
+	for (const auto& point : points) {
+		const Eigen::Vector4d diff = point - mean;
+		covMatrix.noalias() += diff * diff.transpose();
 	}
-	covMatrix /= (double)points.size();
+	covMatrix /= static_cast<double>(points.size());
 
 	Eigen::SelfAdjointEigenSolver<Eigen::Matrix4d> solver;
-	solver.compute(covMatrix);
+	solver.compute(covMatrix, Eigen::EigenvaluesOnly);
 
 	return solver.eigenvalues();
 }
@@ -226,7 +221,10 @@ Eigen::Vector4d CalibrationCalc::ComputeAxisVariance() const
 	}
 
 	std::array<std::vector<double>, 3> offsets;
+	for (auto& axis : offsets)
+		axis.reserve(m_samples.size());
 	std::vector<Eigen::Vector3d> perSample;
+	perSample.reserve(m_samples.size());
 	auto collect = [&](const std::vector<bool>* mask) {
 		for (auto& axis : offsets)
 			axis.clear();
@@ -234,8 +232,8 @@ Eigen::Vector4d CalibrationCalc::ComputeAxisVariance() const
 		for (size_t i = 0; i < m_samples.size(); ++i) {
 			const auto& sample = m_samples[i];
 			if (!SampleIncluded(i, sample, mask)) continue;
-			const auto updatedPose = ApplyTransform(sample.target, calibration);
-			const Eigen::Vector3d hmdSpace = sample.ref.rot.transpose() * (updatedPose.trans - sample.ref.trans);
+			const Eigen::Vector3d updatedTrans = calibration * sample.target.trans;
+			const Eigen::Vector3d hmdSpace = sample.ref.rot.transpose() * (updatedTrans - sample.ref.trans);
 			if (!hmdSpace.allFinite()) continue;
 			perSample.push_back(hmdSpace);
 			for (int a = 0; a < 3; ++a)
@@ -260,9 +258,11 @@ Eigen::Vector4d CalibrationCalc::ComputeAxisVariance() const
 	for (const auto& hmdSpace : perSample)
 		norms.push_back((hmdSpace - posOffset).norm());
 
-	std::sort(norms.begin(), norms.end());
 	const size_t trim = norms.size() >= 5 ? std::max<size_t>(1, norms.size() / 10) : 0;
 	const size_t keep = norms.size() - trim;
+	if (trim > 0) {
+		std::nth_element(norms.begin(), norms.begin() + static_cast<std::ptrdiff_t>(keep), norms.end());
+	}
 	double sumSq = 0.0;
 	for (size_t i = 0; i < keep; ++i)
 		sumSq += norms[i] * norms[i];
@@ -280,14 +280,18 @@ Eigen::Vector4d CalibrationCalc::ComputeAxisVariance() const
 	}
 
 	std::array<std::vector<double>, 3> offsets;
+	for (auto& axis : offsets)
+		axis.reserve(m_samples.size());
 	std::vector<Eigen::Vector3d> perSampleOffset;
+	perSampleOffset.reserve(m_samples.size());
 	std::vector<Eigen::Matrix3d> perSampleRot;
+	perSampleRot.reserve(m_samples.size());
 	Eigen::Vector4d meanExtQuat = Eigen::Vector4d::Zero();
 	for (size_t i = 0; i < m_samples.size(); ++i) {
 		const auto& sample = m_samples[i];
 		if (!SampleIncluded(i, sample, valids)) continue;
-		const auto updatedPose = ApplyTransform(sample.target, calibration);
-		const Eigen::Vector3d hmdSpace = sample.ref.rot.transpose() * (updatedPose.trans - sample.ref.trans);
+		const Eigen::Vector3d updatedTrans = calibration * sample.target.trans;
+		const Eigen::Vector3d hmdSpace = sample.ref.rot.transpose() * (updatedTrans - sample.ref.trans);
 		const Eigen::Matrix3d extRot = sample.ref.rot.transpose() * calibration.linear() * sample.target.rot;
 		if (!hmdSpace.allFinite() || !extRot.allFinite()) continue;
 		perSampleOffset.push_back(hmdSpace);
@@ -319,8 +323,10 @@ Eigen::Vector4d CalibrationCalc::ComputeAxisVariance() const
 	}
 
 	auto trimmedRms = [](std::vector<double>& values) {
-		std::sort(values.begin(), values.end());
 		const size_t keep = std::max<size_t>(1, values.size() - values.size() / 10);
+		if (keep < values.size()) {
+			std::nth_element(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(keep), values.end());
+		}
 		double sumSq = 0.0;
 		for (size_t i = 0; i < keep; ++i)
 			sumSq += values[i] * values[i];

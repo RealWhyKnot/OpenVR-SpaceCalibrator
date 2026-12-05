@@ -25,49 +25,23 @@ namespace Metrics {
 
 	TimeSeries<AppliedSolve> calibrationApplied;
 
-	bool IsBrowsePath(const std::wstring& path)
-	{
-		return (path == L"." || path == L"..");
-	}
-
-	uint64_t CalculateDirSize(const std::wstring& path, uint64_t size = 0)
-	{
-		WIN32_FIND_DATA data;
-		HANDLE sh = NULL;
-		sh = FindFirstFile((path + L"\\*").c_str(), &data);
-
-		if (sh == INVALID_HANDLE_VALUE) {
-			return size;
-		}
-
-		do {
-			if (!IsBrowsePath(data.cFileName)) {
-				if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == FILE_ATTRIBUTE_DIRECTORY)
-					size = CalculateDirSize(path + L"\\" + data.cFileName, size);
-				else
-					size += (uint64_t)(data.nFileSizeHigh * (MAXDWORD) + data.nFileSizeLow);
-			}
-
-		} while (FindNextFile(sh, &data));
-
-		FindClose(sh);
-
-		return size;
-	}
-
 	double timestamp()
 	{
+		static const double frequency = [] {
+			LARGE_INTEGER freq;
+			QueryPerformanceFrequency(&freq);
+			return static_cast<double>(freq.QuadPart);
+		}();
 		static long long ts_start = ~0LL;
 
-		LARGE_INTEGER ts, freq;
+		LARGE_INTEGER ts;
 		QueryPerformanceCounter(&ts);
-		QueryPerformanceFrequency(&freq);
 
 		if (ts_start == ~0LL) ts_start = ts.QuadPart;
 
 		ts.QuadPart -= ts_start;
 
-		return ts.QuadPart / (double)freq.QuadPart;
+		return ts.QuadPart / frequency;
 	}
 
 	void RecordTimestamp()
@@ -277,25 +251,16 @@ namespace Metrics {
 		SYSTEMTIME now{};
 		GetSystemTime(&now);
 
-		size_t dateBufLen = GetDateFormatW(LOCALE_USER_DEFAULT, 0, &now, L"yyyy-MM-dd", nullptr, 0);
-		std::vector<WCHAR> dateBuf(dateBufLen);
-		if (!GetDateFormatEx(LOCALE_NAME_INVARIANT, 0, &now, L"yyyy-MM-dd", &dateBuf[0], static_cast<int>(dateBufLen), nullptr))
-			return false;
-
-		size_t timeBufLen = GetTimeFormatW(LOCALE_USER_DEFAULT, 0, &now, L"HH-mm-ss", nullptr, 0);
-		std::vector<WCHAR> timeBuf(timeBufLen);
-		if (!GetTimeFormatEx(LOCALE_NAME_INVARIANT, 0, &now, L"HH-mm-ss", &timeBuf[0], static_cast<int>(timeBufLen))) return false;
+		static uint32_t segmentId = 0;
+		wchar_t stamp[96];
+		swprintf_s(stamp, L"%04u-%02u-%02uT%02u-%02u-%02u.%03u-%lu-%u.txt", (unsigned)now.wYear, (unsigned)now.wMonth, (unsigned)now.wDay,
+		           (unsigned)now.wHour, (unsigned)now.wMinute, (unsigned)now.wSecond, (unsigned)now.wMilliseconds, GetCurrentProcessId(),
+		           ++segmentId);
 
 		path += L'\\';
 		path += prefix;
 		path += L'.';
-		path += &dateBuf[0];
-		path += L'T';
-		path += &timeBuf[0];
-		static uint32_t segmentId = 0;
-		wchar_t suffix[64];
-		swprintf_s(suffix, L".%03u-%lu-%u.txt", (unsigned)now.wMilliseconds, GetCurrentProcessId(), ++segmentId);
-		path += suffix;
+		path += stamp;
 
 		out.clear();
 		out.open(path, std::ios::binary);

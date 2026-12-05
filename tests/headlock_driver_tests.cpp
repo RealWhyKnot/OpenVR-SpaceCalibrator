@@ -2482,6 +2482,95 @@ namespace {
 		}
 	}
 
+	void TestQuestNegativeSkewLocksInDriver()
+	{
+		Harness h;
+		Rig rig(h);
+		rig.moving = true;
+		rig.questError = Iso(Axis(2.0 * kDeg, Eigen::Vector3d::UnitY()), Eigen::Vector3d(0.02, 0.0, -0.01));
+		rig.Calibrate();
+		CHECK(h.Send(MakeConfig(rig.mount)));
+
+		constexpr double kHmdOffset = -0.020;
+		constexpr double kTrackerOffset = -0.005;
+		int pairSkewAfterWarmup = 0;
+		double finalPosErr = 999.0, finalRotErr = 999.0;
+		const int totalFrames = 90 * 25;
+		for (int i = 0; i < totalFrames; ++i) {
+			const double frameNow = i * kFrame;
+			for (int sub = 0; sub < 2; ++sub) {
+				const double trkNow = frameNow + sub * (kFrame * 0.5);
+				SetTime(trkNow);
+				const double trkPoseTime = trkNow + kTrackerOffset;
+				const Iso truth = Truth(trkPoseTime, true);
+				vr::DriverPose_t tracker = BasePose();
+				tracker.poseTimeOffset = kTrackerOffset;
+				SetLocal(tracker, Inverse(rig.calibration) * truth * rig.mount);
+				h.driver->HandleDevicePoseUpdated(kTracker, tracker);
+			}
+			const double hmdNow = frameNow + kFrame * 0.75;
+			SetTime(hmdNow);
+			const double hmdPoseTime = hmdNow + kHmdOffset;
+			const Iso truth = Truth(hmdPoseTime, true);
+			vr::DriverPose_t hmd = BasePose();
+			hmd.poseTimeOffset = kHmdOffset;
+			SetLocal(hmd, rig.questError * truth);
+			h.driver->HandleDevicePoseUpdated(0, hmd);
+			if (i >= 25 && h.Status().reason == protocol::HeadLockReasonPairSkew) ++pairSkewAfterWarmup;
+			finalPosErr = PosErrMm(WorldPose(hmd), truth);
+			finalRotErr = RotErrDeg(WorldPose(hmd), truth);
+		}
+		const auto status = h.Status();
+		CHECK(pairSkewAfterWarmup == 0);
+		CHECK(status.state == protocol::HeadLockLocked);
+		CHECK(finalPosErr < 2.0);
+		CHECK(finalRotErr < 0.2);
+	}
+
+	void TestShortIpcReadDisconnectsWithoutExecutingStaleRequest()
+	{
+		Harness h;
+		Rig rig(h);
+		auto& server = *h.driver.*Get(driver_access::ProviderServer{});
+		const bool started = server.Run();
+		CHECK(started);
+		if (!started) return;
+
+		{
+			auto pipe = driver_test::ConnectPipe();
+			CHECK(pipe);
+			if (pipe) {
+				protocol::Request enable(protocol::RequestSetHeadLock);
+				enable.setHeadLock = MakeConfig(rig.mount);
+				CHECK(CallTestPipe(pipe.get(), enable).type == protocol::ResponseSuccess);
+				CHECK(h.Send(protocol::DefaultHeadLockConfig()));
+				const protocol::RequestType truncated = protocol::RequestSetHeadLock;
+				DWORD written = 0;
+				const BOOL wrote = WriteFile(pipe.get(), &truncated, sizeof(truncated), &written, nullptr);
+				CHECK(wrote && written == sizeof(truncated));
+				protocol::Response response{};
+				DWORD bytesRead = 0;
+				const BOOL readOk = ReadFile(pipe.get(), &response, sizeof(response), &bytesRead, nullptr);
+				CHECK(!readOk && bytesRead == 0);
+			}
+		}
+
+		rig.Tick();
+		{
+			auto followup = driver_test::ConnectPipe();
+			CHECK(followup);
+			if (followup) {
+				CHECK(CallTestPipe(followup.get(), protocol::Request(protocol::RequestHandshake)).protocol.version == protocol::Version);
+				const auto status = CallTestPipe(followup.get(), protocol::Request(protocol::RequestGetHeadLockStatus));
+				CHECK(status.type == protocol::ResponseHeadLockStatus);
+				CHECK(status.headLockStatus.state == protocol::HeadLockOff);
+				CHECK(status.headLockStatus.configGeneration == 2);
+			}
+		}
+
+		server.Stop();
+	}
+
 }
 
 int main()
@@ -2559,6 +2648,8 @@ int main()
 	TestOriginPendingHeadTurnAcrossGapDoesNotTripOutputLimit();
 	TestLargeReleaseAndCleanExitStatusReset();
 	TestReleaseCarrySafetyEnvelope();
+	TestQuestNegativeSkewLocksInDriver();
+	TestShortIpcReadDisconnectsWithoutExecutingStaleRequest();
 
 	if (failures != 0) {
 		std::printf("%d failures\n", failures);

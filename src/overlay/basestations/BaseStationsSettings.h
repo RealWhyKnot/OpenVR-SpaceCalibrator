@@ -41,13 +41,17 @@ namespace spacecal::basestations {
 		if (!err.empty() || !v.is<picojson::object>()) {
 			return settings;
 		}
-		auto obj = v.get<picojson::object>();
-		settings.automation.powerManagement = obj["power_management"].evaluate_as_boolean();
-		settings.automation.wakeOnStart = obj["wake_on_start"].evaluate_as_boolean();
-		settings.automation.sleepOnExit = obj["sleep_on_exit"].evaluate_as_boolean();
-		settings.automation.useStandby = obj["use_standby"].evaluate_as_boolean();
-		if (obj["nicknames"].is<picojson::object>()) {
-			for (auto& [serial, value] : obj["nicknames"].get<picojson::object>()) {
+		const auto& obj = v.get<picojson::object>();
+		auto boolField = [&](const char* key) {
+			const auto it = obj.find(key);
+			return it != obj.end() && it->second.evaluate_as_boolean();
+		};
+		settings.automation.powerManagement = boolField("power_management");
+		settings.automation.wakeOnStart = boolField("wake_on_start");
+		settings.automation.sleepOnExit = boolField("sleep_on_exit");
+		settings.automation.useStandby = boolField("use_standby");
+		if (const auto it = obj.find("nicknames"); it != obj.end() && it->second.is<picojson::object>()) {
+			for (const auto& [serial, value] : it->second.get<picojson::object>()) {
 				if (value.is<std::string>() && !value.get<std::string>().empty()) {
 					settings.nicknames[serial] = value.get<std::string>();
 				}

@@ -53,9 +53,35 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 		return 0;
 	}
 
+	struct TeardownGuard
+	{
+		~TeardownGuard()
+		{
+			UpdaterCtx.Shutdown();
+			spacecal::basestations::BaseStationsController::Get().Shutdown();
+			DisconnectDriver();
+			if (vr::VRSystem()) vr::VR_Shutdown();
+			DestroyGLFWResources();
+			if (AppWindow.window) {
+				glfwDestroyWindow(AppWindow.window);
+				AppWindow.window = nullptr;
+			}
+			glfwTerminate();
+			if (hSteamMutex != INVALID_HANDLE_VALUE && hSteamMutex != nullptr) {
+				CloseHandle(hSteamMutex);
+				hSteamMutex = INVALID_HANDLE_VALUE;
+			}
+			if (hAppMutex != INVALID_HANDLE_VALUE && hAppMutex != nullptr) {
+				CloseHandle(hAppMutex);
+				hAppMutex = INVALID_HANDLE_VALUE;
+			}
+		}
+	} teardown;
+
 	hAppMutex = CreateMutexA(NULL, FALSE, APP_MUTEX_KEY);
 	if (hAppMutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
 		CloseHandle(hAppMutex);
+		hAppMutex = INVALID_HANDLE_VALUE;
 		MessageBox(nullptr, L"Space Calibrator is already running.", L"Space Calibrator", 0);
 		return 0;
 	}
@@ -96,12 +122,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 		}
 		RunLoop();
 		std::cerr << "run loop exited\n";
-
-		spacecal::basestations::BaseStationsController::Get().Shutdown();
-
-		if (vr::VRSystem()) vr::VR_Shutdown();
-
-		DestroyGLFWResources();
 	}
 	catch (std::runtime_error& e) {
 		std::cerr << "Runtime error: " << e.what() << '\n';
@@ -110,18 +130,5 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 		MessageBox(nullptr, message, L"Runtime Error", 0);
 	}
 
-	if (hSteamMutex != INVALID_HANDLE_VALUE && hSteamMutex != nullptr) {
-		CloseHandle(hSteamMutex);
-		hSteamMutex = nullptr;
-	}
-
-	if (hAppMutex != INVALID_HANDLE_VALUE && hAppMutex != nullptr) {
-		CloseHandle(hAppMutex);
-		hAppMutex = nullptr;
-	}
-
-	if (AppWindow.window) glfwDestroyWindow(AppWindow.window);
-
-	glfwTerminate();
 	return 0;
 }

@@ -18,10 +18,10 @@ namespace jointcal {
 		friend typename Tag::Member Get(Tag) { return member; }
 	};
 
-	struct MountJobField
+	struct MountWorkerField
 	{
-		using Member = std::shared_ptr<MountJob> JointFilter::*;
-		friend Member Get(MountJobField);
+		using Member = MountWorker JointFilter::*;
+		friend Member Get(MountWorkerField);
 	};
 
 	struct MountAdvance
@@ -42,7 +42,7 @@ namespace jointcal {
 		friend Member Get(FilterEstimate);
 	};
 
-	template struct TestAccess<MountJobField, &JointFilter::job_>;
+	template struct TestAccess<MountWorkerField, &JointFilter::mountWorker_>;
 	template struct TestAccess<MountAdvance, &JointFilter::AdvanceMountCheck>;
 	template struct TestAccess<EvaluateMountJob, &JointFilter::EvaluateMountJob>;
 	template struct TestAccess<FilterEstimate, &JointFilter::st_>;
@@ -491,7 +491,7 @@ namespace {
 			filter.Push(MountSample(i, mount));
 		CHECK(filter.HasCalibration());
 		const auto estimate = filter.Get();
-		auto& queued = filter.*Get(jointcal::MountJobField{});
+		auto& queued = (filter.*Get(jointcal::MountWorkerField{})).job;
 		auto job = std::make_shared<jointcal::MountJob>();
 		job->generation = filter.Generation();
 		job->result.ok = true;
@@ -668,7 +668,7 @@ namespace {
 		job->prior = snapshot.verifiedMount;
 		job->generation = filter.Generation();
 		job->verify = true;
-		filter.*Get(jointcal::MountJobField{}) = job;
+		(filter.*Get(jointcal::MountWorkerField{})).job = job;
 
 		std::ostringstream original, resumed;
 		calrec::Recorder first(original), second(resumed);

@@ -559,6 +559,52 @@ namespace {
 		spacecal::skeletal_hook::SetFixedStepSecondsForTest(0.0);
 	}
 
+	void TestSkeletalDisabledFastPathAndConfigRefresh()
+	{
+		spacecal::skeletal_hook::SetFixedStepSecondsForTest(1.0 / spacecal::skeletal::kReferenceRateHz);
+		const auto left = CreateHand(false, kLeftController);
+
+		g_provider.SetFingerSmoothingConfig(FingerConfig(0));
+		PERF_CHECK(!g_provider.IsFingerSmoothingEnabled());
+		PERF_CHECK(g_provider.GetFingerSmoothingConfig().strength == 0);
+		PERF_CHECK(g_provider.GetFingerSmoothingConfig().strength == 0);
+		PERF_CHECK(CaptureHand(left, kWithController, MakeTestHand(0.25f)).passedThrough);
+
+		g_provider.SetFingerSmoothingConfig(FingerConfig(60));
+		PERF_CHECK(g_provider.IsFingerSmoothingEnabled());
+		PERF_CHECK(g_provider.GetFingerSmoothingConfig().strength == 60);
+		const float alpha = spacecal::skeletal::SmoothnessToAlpha(60);
+		const auto seeded = CaptureHand(left, kWithController, MakeTestHand(0.1f));
+		PERF_CHECK(!seeded.passedThrough);
+		CheckFinger(seeded.frame, 2, 0.1f);
+		const auto smoothed = CaptureHand(left, kWithController, MakeTestHand(0.5f));
+		PERF_CHECK(!smoothed.passedThrough);
+		CheckFinger(smoothed.frame, 2, 0.1f + 0.4f * alpha);
+
+		g_provider.SetFingerSmoothingConfig(FingerConfig(0));
+		PERF_CHECK(!g_provider.IsFingerSmoothingEnabled());
+		PERF_CHECK(g_provider.GetFingerSmoothingConfig().strength == 0);
+		PERF_CHECK(CaptureHand(left, kWithController, MakeTestHand(0.9f)).passedThrough);
+
+		protocol::FingerSmoothingConfig thumbOnly{};
+		thumbOnly.strength = 0;
+		thumbOnly.fingerMask = static_cast<uint16_t>(1u << protocol::FingerBit(0, 0));
+		thumbOnly.perFinger[protocol::FingerBit(0, 0)] = 60;
+		g_provider.SetFingerSmoothingConfig(thumbOnly);
+		PERF_CHECK(g_provider.IsFingerSmoothingEnabled());
+		PERF_CHECK(g_provider.GetFingerSmoothingConfig().perFinger[0] == 60);
+		const auto thumbSeed = CaptureHand(left, kWithController, MakeTestHand(0.2f));
+		PERF_CHECK(!thumbSeed.passedThrough);
+		CheckFinger(thumbSeed.frame, 2, 0.2f);
+		const auto thumbSmooth = CaptureHand(left, kWithController, MakeTestHand(0.6f));
+		PERF_CHECK(!thumbSmooth.passedThrough);
+		CheckFinger(thumbSmooth.frame, 2, 0.2f + 0.4f * alpha);
+		CheckFinger(thumbSmooth.frame, 6, 0.6f);
+
+		g_provider.SetFingerSmoothingConfig(FingerConfig(60));
+		spacecal::skeletal_hook::SetFixedStepSecondsForTest(0.0);
+	}
+
 	vr::VRInputComponentHandle_t TestSkeletalConcurrentTeardown()
 	{
 		namespace gate = spacecal::hook_gate;
@@ -1103,6 +1149,68 @@ namespace {
 		ApplyTailBaseline();
 	}
 
+	void TestStickNonStickFastPathAndReregister()
+	{
+		namespace gate = spacecal::hook_gate;
+		auto resetStickHook = [] {
+			gate::Close();
+			const bool drained = gate::Drain(2000);
+			PERF_CHECK(drained);
+			if (drained) {
+				spacecal::stick_hook::Shutdown();
+				spacecal::stick_hook::Init();
+			}
+			gate::Reopen();
+		};
+
+		resetStickHook();
+		vr::VRInputComponentHandle_t trigger = 0, grip = 0, trackpad = 0, stickX = 0;
+		g_input->CreateScalarComponent(kLeftController, "/input/trigger/value", &trigger, vr::VRScalarType_Absolute,
+		                               vr::VRScalarUnits_NormalizedOneSided);
+		g_input->CreateScalarComponent(kLeftController, "/input/grip/value", &grip, vr::VRScalarType_Absolute,
+		                               vr::VRScalarUnits_NormalizedOneSided);
+		g_input->CreateScalarComponent(kRightController, "/input/trackpad/x", &trackpad, vr::VRScalarType_Absolute,
+		                               vr::VRScalarUnits_NormalizedTwoSided);
+		g_input->CreateScalarComponent(kLeftController, "/input/joystick/x", &stickX, vr::VRScalarType_Absolute,
+		                               vr::VRScalarUnits_NormalizedTwoSided);
+
+		protocol::StickSmoothingConfig active{{{2400, 900, 100, 0}, {2400, 900, 100, 0}}};
+		spacecal::stick_hook::SetConfig(active);
+
+		g_input->UpdateScalarComponent(trigger, 0.73f, 0.0);
+		PERF_CHECK(g_fakeInput.lastScalar == 0.73f);
+		g_input->UpdateScalarComponent(grip, 0.41f, 0.0);
+		PERF_CHECK(g_fakeInput.lastScalar == 0.41f);
+		g_input->UpdateScalarComponent(trackpad, -0.85f, 0.0);
+		PERF_CHECK(g_fakeInput.lastScalar == -0.85f);
+
+		perf::Budget(
+		    "stick hook: non-stick scalar passthrough (ns/update)",
+		    1e9 * perf::BestSecondsPerOp(7, 50000, [&](int i) { g_input->UpdateScalarComponent(trigger, (float)(i & 63) / 63.0f, 0.0); }),
+		    1000.0, "ns");
+		spacecal::stick_hook::Pump();
+		perf::Budget("stick hook: idle pump (ns/frame)", 1e9 * perf::BestSecondsPerOp(7, 50000, [](int) { spacecal::stick_hook::Pump(); }),
+		             1000.0, "ns");
+
+		g_input->UpdateScalarComponent(stickX, 1.0f, 0.0);
+		PERF_CHECK(g_fakeInput.lastScalar < 0.1f);
+
+		resetStickHook();
+		vr::VRInputComponentHandle_t newStickY = 0, newTrigger = 0;
+		g_input->CreateScalarComponent(kRightController, "/input/thumbstick/y", &newStickY, vr::VRScalarType_Absolute,
+		                               vr::VRScalarUnits_NormalizedTwoSided);
+		g_input->CreateScalarComponent(kRightController, "/input/trigger/value", &newTrigger, vr::VRScalarType_Absolute,
+		                               vr::VRScalarUnits_NormalizedOneSided);
+		spacecal::stick_hook::SetConfig(active);
+
+		g_input->UpdateScalarComponent(stickX, 0.91f, 0.0);
+		PERF_CHECK(g_fakeInput.lastScalar == 0.91f);
+		g_input->UpdateScalarComponent(newTrigger, 0.62f, 0.0);
+		PERF_CHECK(g_fakeInput.lastScalar == 0.62f);
+		g_input->UpdateScalarComponent(newStickY, -1.0f, 0.0);
+		PERF_CHECK(g_fakeInput.lastScalar > -0.1f);
+	}
+
 	void TestLogCost()
 	{
 		std::vector<uint64_t> samples(2000);
@@ -1291,12 +1399,14 @@ int main()
 	TestPoseShmem();
 	TestSkeletalHook();
 	TestSkeletalHandleHistory();
+	TestSkeletalDisabledFastPathAndConfigRefresh();
 	TestStickHook();
 	TestSteadyStateProfileReapply();
 	TestIpcFuzz();
 	TestPoseTail();
 	TestSkeletalTail();
 	TestStickTail();
+	TestStickNonStickFastPathAndReregister();
 	TestSkeletalUnknownRate(TestSkeletalConcurrentTeardown());
 	TestSkeletalVerboseLogging();
 	TestLogCost();

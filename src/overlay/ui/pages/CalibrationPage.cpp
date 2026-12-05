@@ -146,7 +146,7 @@ namespace {
 
 	struct StatusDisplay
 	{
-		std::string text;
+		const char* text = "";
 		ui::NoteTone tone = ui::NoteTone::Info;
 	};
 
@@ -177,7 +177,7 @@ namespace {
 			if (CalCtx.failureReason == kFailureTargetLate)
 				return {"Tracker poses arrived late. Check connection, then retry.", ui::NoteTone::Error};
 			if (CalCtx.failureReason == kFailurePairTiming) return {"Device poses arrived too far apart. Try again.", ui::NoteTone::Error};
-			return {CalCtx.failureReason, ui::NoteTone::Error};
+			return {CalCtx.failureReason.c_str(), ui::NoteTone::Error};
 		}
 		if (selection.referenceID < 0)
 			return {headset ? "Connect or choose a headset." : "Connect or choose a reference device.", ui::NoteTone::Info};
@@ -190,7 +190,9 @@ namespace {
 			const auto report = GetHeadLockReport();
 			if (headLock || report.stage == spacecal::HeadLockStage::Handback) {
 				const auto hl = spacecal::HeadLockStatusFor(report, true);
-				return {hl.text.empty() ? "Learning mount." : hl.text,
+				static std::string headLockText;
+				headLockText = hl.text;
+				return {headLockText.empty() ? "Learning mount." : headLockText.c_str(),
 				        hl.tone == spacecal::HeadLockStatusTone::Ok ? ui::NoteTone::Ok : ui::NoteTone::Pending};
 			}
 		}
@@ -199,11 +201,11 @@ namespace {
 		if (running && !IsTracking(selection.targetID)) return {"Waiting for tracker tracking.", ui::NoteTone::Pending};
 		if (continuous) {
 			if (CalCtx.hasAppliedCalibrationResult) return {"Continuous calibration active.", ui::NoteTone::Ok};
-			if (!CalCtx.activeBlocker.empty()) return {CalCtx.activeBlocker, ui::NoteTone::Pending};
+			if (!CalCtx.activeBlocker.empty()) return {CalCtx.activeBlocker.c_str(), ui::NoteTone::Pending};
 			return {"Turn and tilt with the devices together.", ui::NoteTone::Pending};
 		}
 		if (oneShot) {
-			if (!CalCtx.activeBlocker.empty()) return {CalCtx.activeBlocker, ui::NoteTone::Pending};
+			if (!CalCtx.activeBlocker.empty()) return {CalCtx.activeBlocker.c_str(), ui::NoteTone::Pending};
 			return {"Hold the devices together. Turn and tilt.", ui::NoteTone::Pending};
 		}
 		if (CalCtx.calibrationSaved) return {"Calibration saved.", ui::NoteTone::Ok};
@@ -212,12 +214,25 @@ namespace {
 
 	float CalibrationStatusHeight(float width)
 	{
+		static float cachedWidth = -1.0f;
+		static const ImFont* cachedFont = nullptr;
+		static float cachedFontSize = -1.0f;
+		static float cachedHeight = 0.0f;
+		const ImFont* font = ImGui::GetFont();
+		const float fontSize = ImGui::GetFontSize();
+		if (cachedWidth == width && cachedFont == font && cachedFontSize == fontSize) {
+			return cachedHeight;
+		}
 		float height = ImGui::GetTextLineHeight() * 2.0f;
 		for (const char* text :
 		     {kFailureReferenceNotTracking, kFailureReferenceNoPairs, kFailureReferenceLate, kFailureTargetLate, kFailurePairTiming,
 		      "Samples didn't line up.\nHold the devices together. Turn and tilt.", "Turn and tilt on another axis."}) {
 			height = std::max(height, ImGui::CalcTextSize(text, nullptr, false, width).y);
 		}
+		cachedWidth = width;
+		cachedFont = font;
+		cachedFontSize = fontSize;
+		cachedHeight = height;
 		return height;
 	}
 
@@ -286,7 +301,7 @@ namespace {
 			const float textTop = ImGui::GetCursorPosY();
 			if (status.tone == ui::NoteTone::Error) ImGui::PushStyleColor(ImGuiCol_Text, ui::StatusColor(ui::NoteTone::Error));
 			ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrapWidth);
-			ImGui::TextUnformatted(status.text.c_str());
+			ImGui::TextUnformatted(status.text);
 			ImGui::PopTextWrapPos();
 			if (status.tone == ui::NoteTone::Error) ImGui::PopStyleColor();
 

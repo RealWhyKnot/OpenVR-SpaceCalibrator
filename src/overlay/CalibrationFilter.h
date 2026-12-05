@@ -64,6 +64,47 @@ namespace jointcal {
 		bool verify = false;
 		MountCandidate result;
 		std::atomic<bool> done{false};
+		std::atomic<bool> cancel{false};
+	};
+
+	struct MountWorker
+	{
+		std::shared_ptr<MountJob> job;
+		std::thread thread;
+
+		MountWorker() = default;
+		~MountWorker() { Cancel(); }
+		MountWorker(const MountWorker& other) : job(other.job && other.job->done.load(std::memory_order_acquire) ? other.job : nullptr) {}
+		MountWorker& operator=(const MountWorker& other)
+		{
+			if (this != &other) {
+				Cancel();
+				job = other.job && other.job->done.load(std::memory_order_acquire) ? other.job : nullptr;
+			}
+			return *this;
+		}
+		MountWorker(MountWorker&& other) noexcept : job(std::move(other.job)), thread(std::move(other.thread)) {}
+		MountWorker& operator=(MountWorker&& other) noexcept
+		{
+			if (this != &other) {
+				Cancel();
+				job = std::move(other.job);
+				thread = std::move(other.thread);
+			}
+			return *this;
+		}
+
+		void Join()
+		{
+			if (thread.joinable()) thread.join();
+		}
+
+		void Cancel()
+		{
+			if (job) job->cancel.store(true, std::memory_order_release);
+			job.reset();
+			Join();
+		}
 	};
 
 	struct FilterEvent
@@ -138,7 +179,7 @@ namespace jointcal {
 			ev_ = FilterEvent();
 			ring_.clear();
 			hist_.clear();
-			job_.reset();
+			mountWorker_.Cancel();
 			mountConsumption_ = {};
 			replayMountConsumption_ = {};
 			st_ = State();
@@ -173,7 +214,10 @@ namespace jointcal {
 		const Mat12& Covariance() const { return P_; }
 		FilterEvent LastEvent() const { return ev_; }
 		MountConsumption LastMountConsumption() const { return mountConsumption_; }
-		bool MountCheckPending() const { return job_ && !replayMountTiming_ && !job_->done.load(std::memory_order_acquire); }
+		bool MountCheckPending() const
+		{
+			return mountWorker_.job && !replayMountTiming_ && !mountWorker_.job->done.load(std::memory_order_acquire);
+		}
 		void ReplayMountTiming(bool enabled) { replayMountTiming_ = enabled; }
 		void ScheduleMountConsumption(MountConsumption consumption) { replayMountConsumption_ = consumption; }
 
@@ -194,7 +238,7 @@ namespace jointcal {
 				++generation_;
 				batchesSinceStart_ = 0;
 				ring_.clear();
-				job_.reset();
+				mountWorker_.Cancel();
 				checkingSlip_ = false;
 				estSigR_ = cfg.sigR;
 				estSigT_ = cfg.sigT;
@@ -220,7 +264,7 @@ namespace jointcal {
 			        ev_,
 			        ring_,
 			        hist_,
-			        job_ && job_->generation == generation_ ? job_ : nullptr,
+			        mountWorker_.job && mountWorker_.job->generation == generation_ ? mountWorker_.job : nullptr,
 			        estSigR_,
 			        estSigT_,
 			        sessionConfirmed_};
@@ -245,7 +289,7 @@ namespace jointcal {
 			                     snapshot.job->rung >= cfg.ladder.size() || !Finite(snapshot.job->prior)))
 				return false;
 			++generation_;
-			job_.reset();
+			mountWorker_.Cancel();
 			st_ = snapshot.estimate;
 			verifiedMount_ = snapshot.verifiedMount;
 			P_ = snapshot.covariance;
@@ -270,17 +314,17 @@ namespace jointcal {
 			sessionConfirmed_ = snapshot.sessionConfirmed;
 			if (snapshot.job) {
 				const MountJob& saved = *snapshot.job;
-				job_ = std::make_shared<MountJob>();
-				job_->window = saved.window;
-				job_->cfg = saved.cfg;
-				job_->stride = saved.stride;
-				job_->m = saved.m;
-				job_->rung = saved.rung;
-				job_->generation = generation_;
-				job_->prior = saved.prior;
-				job_->last = saved.last;
-				job_->verify = saved.verify;
-				if (!replayMountTiming_) EvaluateMountJob(*job_);
+				mountWorker_.job = std::make_shared<MountJob>();
+				mountWorker_.job->window = saved.window;
+				mountWorker_.job->cfg = saved.cfg;
+				mountWorker_.job->stride = saved.stride;
+				mountWorker_.job->m = saved.m;
+				mountWorker_.job->rung = saved.rung;
+				mountWorker_.job->generation = generation_;
+				mountWorker_.job->prior = saved.prior;
+				mountWorker_.job->last = saved.last;
+				mountWorker_.job->verify = saved.verify;
+				if (!replayMountTiming_) EvaluateMountJob(*mountWorker_.job);
 			}
 			return true;
 		}
@@ -315,6 +359,7 @@ namespace jointcal {
 		static constexpr double kMaxVerifySigT = 0.012;
 		static constexpr double kMaxVerifyP80R = 3.0 * kDeg;
 		static constexpr double kMaxVerifyP80T = 0.025;
+		static constexpr double kFastAngVelRad = 1.5;
 
 		std::size_t Capacity() const
 		{
@@ -362,45 +407,62 @@ namespace jointcal {
 			return maxTurn;
 		}
 
+		static double MedianArray(double* v, std::size_t n)
+		{
+			if (n == 0) return 0.0;
+			const std::ptrdiff_t m = static_cast<std::ptrdiff_t>(n / 2);
+			std::nth_element(v, v + m, v + static_cast<std::ptrdiff_t>(n));
+			const double hi = v[static_cast<std::size_t>(m)];
+			if (n % 2) return hi;
+			return 0.5 * (hi + *std::max_element(v, v + m));
+		}
+
 		void UpdateNoiseFloor(It a, It b)
 		{
 			if (jumpEvidence_ > 0) return;
-			const std::size_t count = static_cast<std::size_t>(b - a);
-			if (count < 2) return;
-			std::vector<Vec3> ers, ets;
-			ers.reserve(count);
-			ets.reserve(count);
+			const std::size_t total = static_cast<std::size_t>(b - a);
+			constexpr std::size_t kCap = static_cast<std::size_t>(FilterConfig::kBatch);
+			if (total < 2 || total > kCap) return;
+			std::array<Vec3, kCap> ers, ets;
+			std::array<bool, kCap> quiet{};
 			Vec3 meanR = Vec3::Zero(), meanT = Vec3::Zero();
 			Vec3 er = Vec3::Zero(), et = Vec3::Zero();
-			for (It it = a; it != b; ++it) {
+			std::size_t count = 0;
+			std::size_t idx = 0;
+			for (It it = a; it != b; ++it, ++idx) {
+				if (std::isfinite(it->angVelRad) && it->angVelRad > kFastAngVelRad) continue;
 				Residual(*it, st_, er, et);
-				ers.push_back(er);
-				ets.push_back(et);
+				ers[idx] = er;
+				ets[idx] = et;
+				quiet[idx] = true;
 				meanR += er;
 				meanT += et;
+				++count;
 			}
+			if (count < std::max<std::size_t>(2, total / 2)) return;
 			meanR /= static_cast<double>(count);
 			meanT /= static_cast<double>(count);
 			if (meanR.norm() > std::max(2.0 * estSigR_, 1.0 * kDeg) || meanT.norm() > std::max(2.0 * estSigT_, 0.010)) return;
-			std::vector<double> nr, nt, dr, dt;
-			nr.reserve(count);
-			nt.reserve(count);
-			dr.reserve(count - 1);
-			dt.reserve(count - 1);
+			std::array<double, kCap> nr{}, nt{}, dr{}, dt{};
 			const double bessel = std::sqrt(static_cast<double>(count) / static_cast<double>(count - 1));
 			constexpr double kInvSqrt2 = 0.70710678118654752440;
-			for (std::size_t i = 0; i < count; ++i) {
-				nr.push_back((ers[i] - meanR).norm() * bessel);
-				nt.push_back((ets[i] - meanT).norm() * bessel);
-				if (i > 0) {
-					dr.push_back((ers[i] - ers[i - 1]).norm() * kInvSqrt2);
-					dt.push_back((ets[i] - ets[i - 1]).norm() * kInvSqrt2);
+			std::size_t nIdx = 0, dIdx = 0;
+			for (std::size_t i = 0; i < total; ++i) {
+				if (!quiet[i]) continue;
+				nr[nIdx] = (ers[i] - meanR).norm() * bessel;
+				nt[nIdx] = (ets[i] - meanT).norm() * bessel;
+				++nIdx;
+				if (i > 0 && quiet[i - 1]) {
+					dr[dIdx] = (ers[i] - ers[i - 1]).norm() * kInvSqrt2;
+					dt[dIdx] = (ets[i] - ets[i - 1]).norm() * kInvSqrt2;
+					++dIdx;
 				}
 			}
-			const double rawR = Median(nr) / 1.5382;
-			const double rawT = Median(nt) / 1.5382;
-			const double diffR = Median(dr) / 1.5382;
-			const double diffT = Median(dt) / 1.5382;
+			if (dIdx == 0) return;
+			const double rawR = MedianArray(nr.data(), nIdx) / 1.5382;
+			const double rawT = MedianArray(nt.data(), nIdx) / 1.5382;
+			const double diffR = MedianArray(dr.data(), dIdx) / 1.5382;
+			const double diffT = MedianArray(dt.data(), dIdx) / 1.5382;
 			if (rawR > std::max(2.5 * std::max(diffR, cfg.sigR), 0.5 * kDeg) || rawT > std::max(2.5 * std::max(diffT, cfg.sigT), 0.005))
 				return;
 			const double batchR = std::clamp(rawR, cfg.sigR, kMaxNoiseFloorR);
@@ -410,13 +472,14 @@ namespace jointcal {
 			estSigT_ = std::clamp(estSigT_ + kNoiseEwmaAlpha * (batchT - estSigT_), cfg.sigT, kMaxNoiseFloorT);
 		}
 
-		static Mat6 PivotBlock(const Vec3& a, double varRot, double varPos)
+		static Mat6 PivotBlock(const Vec3& a, const Vec3& varRot, double varPos)
 		{
 			Mat6 A = Mat6::Identity();
 			A.block<3, 3>(3, 0) = Hat(a);
 			Vec6 d;
-			d << varRot, varRot, varRot, varPos, varPos, varPos;
-			return A * d.asDiagonal() * A.transpose();
+			d << varRot.x(), varRot.y(), varRot.z(), varPos, varPos, varPos;
+			Mat6 Q = A * d.asDiagonal() * A.transpose();
+			return 0.5 * (Q + Q.transpose());
 		}
 
 		template <typename Iter> static Vec3 MeanQ(Iter a, Iter b)
@@ -443,7 +506,7 @@ namespace jointcal {
 			return true;
 		}
 
-		bool Update(It a, It b, const Mat12& priorInfo, int iters)
+		bool Update(It a, It b, const Mat12& priorInfo, int iters, const Mat12* firstH = nullptr, const Vec12* firstG = nullptr)
 		{
 			const State st0 = st_;
 			State cur = st_;
@@ -452,7 +515,13 @@ namespace jointcal {
 			const Weights w = W();
 			Eigen::LLT<Mat12> llt;
 			for (int it = 0; it < iters; ++it) {
-				Accumulate(a, b, 1, cur, w, H, g);
+				if (it == 0 && firstH && firstG) {
+					H = *firstH;
+					g = *firstG;
+				}
+				else {
+					Accumulate(a, b, 1, cur, w, H, g);
+				}
 				if (it > 0) g += priorInfo * Minus(cur, st0);
 				const Mat12 L = priorInfo + H;
 				llt.compute(L);
@@ -524,7 +593,7 @@ namespace jointcal {
 			hist_.clear();
 			jumpEvidence_ = 0;
 			batchesSinceStart_ = 0;
-			job_.reset();
+			mountWorker_.Cancel();
 			checkingSlip_ = false;
 			softLocked_ = false;
 			if (!first) {
@@ -539,7 +608,9 @@ namespace jointcal {
 		void Predict(double dt, const Vec3& qbar, double mountNoiseScale = 1.0)
 		{
 			const Vec3 a = st_.Rc * qbar;
-			P_.block<6, 6>(0, 0) += PivotBlock(a, cfg.qRc * dt, cfg.qHead * dt);
+			const double qYaw = cfg.qRc * dt;
+			const double qTilt = 0.05 * qYaw;
+			P_.block<6, 6>(0, 0) += PivotBlock(a, Vec3(qTilt, qYaw, qTilt), cfg.qHead * dt);
 			if (!cfg.lockRelative) {
 				const double s = std::clamp(mountNoiseScale, 0.0, 1.0);
 				for (int i = 6; i < 9; ++i)
@@ -587,7 +658,7 @@ namespace jointcal {
 			Vec6 s0;
 			s0 << cfg.px0Rot, cfg.px0Tr;
 			const Mat6 N = s0.cwiseInverse().asDiagonal() * P.block<6, 6>(6, 6) * s0.cwiseInverse().asDiagonal();
-			Eigen::SelfAdjointEigenSolver<Mat6> es(N);
+			Eigen::SelfAdjointEigenSolver<Mat6> es(N, Eigen::EigenvaluesOnly);
 			return es.info() == Eigen::Success && es.eigenvalues().maxCoeff() <= limit;
 		}
 
@@ -598,19 +669,24 @@ namespace jointcal {
 			if (recent >= kBatchOff) {
 				const It b = ring_.end();
 				const It a = b - recent;
-				Vec3 meanEr = Vec3::Zero(), meanEt = Vec3::Zero();
+				Vec3 meanErWorld = Vec3::Zero(), meanEt = Vec3::Zero();
 				Vec3 er = Vec3::Zero(), et = Vec3::Zero();
 				for (It it = a; it != b; ++it) {
 					Residual(*it, cand.r.state, er, et);
-					meanEr += er;
+					meanErWorld += (cand.r.state.Rc * it->Q) * er;
 					meanEt += et;
 				}
 				const double invN = 1.0 / static_cast<double>(recent);
-				const double driftRot = std::clamp(0.15 * kDeg + (meanEr * invN).norm(), 0.15 * kDeg, 2.5 * kDeg);
+				const Vec3 avgErWorld = meanErWorld * invN;
+				const double tiltErr = std::hypot(avgErWorld.x(), avgErWorld.z());
+				const double yawErr = std::fabs(avgErWorld.y());
+				const double driftTilt = std::clamp(0.05 * kDeg + tiltErr, 0.05 * kDeg, 0.35 * kDeg);
+				const double driftYaw = std::clamp(0.15 * kDeg + yawErr, 0.15 * kDeg, 2.5 * kDeg);
 				const double driftPos = std::clamp(0.002 + (meanEt * invN).norm(), 0.002, 0.040);
 				Mat12 Pprior = cand.P;
 				const Vec3 pivot = cand.r.state.Rc * MeanQ(a, b);
-				Pprior.block<6, 6>(0, 0) += PivotBlock(pivot, driftRot * driftRot, driftPos * driftPos);
+				Pprior.block<6, 6>(0, 0) +=
+				    PivotBlock(pivot, Vec3(driftTilt * driftTilt, driftYaw * driftYaw, driftTilt * driftTilt), driftPos * driftPos);
 				Pprior = 0.5 * (Pprior + Pprior.transpose()).eval();
 				Eigen::LLT<Mat12> lprior(Pprior);
 				if (lprior.info() == Eigen::Success) {
@@ -638,7 +714,7 @@ namespace jointcal {
 			sessionConfirmed_ = true;
 			hist_.clear();
 			jumpEvidence_ = 0;
-			job_.reset();
+			mountWorker_.Cancel();
 			ev_ = {physical ? FilterEvent::MountReplace : FilterEvent::MountConfirm, cand.m, wald};
 		}
 
@@ -706,7 +782,9 @@ namespace jointcal {
 			for (auto it = a; it < b; it += std::min<decltype(b - a)>(stride, b - it)) {
 				Vec3 er, et;
 				Residual(*it, fit, er, et);
-				const double residual = er.squaredNorm() / (w.sigR * w.sigR) + et.squaredNorm() / (w.sigT * w.sigT);
+				double sigR = w.sigR, sigT = w.sigT;
+				EffectiveSigmas(*it, w, sigR, sigT);
+				const double residual = er.squaredNorm() / (sigR * sigR) + et.squaredNorm() / (sigT * sigT);
 				cost += std::min(residual, 400.0);
 			}
 			return cost;
@@ -731,14 +809,20 @@ namespace jointcal {
 		}
 
 		template <typename Iter>
-		static MountCandidate EvaluateMount(const FilterConfig& cfg, Iter a, Iter b, int stride, int m, const State& prior, bool verify)
+		static MountCandidate EvaluateMount(const FilterConfig& cfg, Iter a, Iter b, int stride, int m, const State& prior, bool verify,
+		                                    const std::atomic<bool>* cancel = nullptr)
 		{
+			if (cancel && cancel->load(std::memory_order_acquire)) return MountCandidate();
 			MountCandidate cand = Evaluate(cfg, a, b, stride, m);
 			if (!cand.ok || !verify || !PhysicalChange(prior, cand.r.state)) return cand;
+			if (cancel && cancel->load(std::memory_order_acquire)) return MountCandidate();
 			if (!FitResidualsClean(a, b, stride, cand.r)) return cand;
 			const Iter middle = a + m / 2;
+			if (cancel && cancel->load(std::memory_order_acquire)) return MountCandidate();
 			const MountCandidate first = Evaluate(cfg, a, middle, stride, m / 2);
+			if (cancel && cancel->load(std::memory_order_acquire)) return MountCandidate();
 			const MountCandidate second = Evaluate(cfg, middle, b, stride, m - m / 2);
+			if (cancel && cancel->load(std::memory_order_acquire)) return MountCandidate();
 			const Vec3 qMean = MeanQ(a, b);
 			if (!first.ok || !second.ok || !FitResidualsClean(a, middle, stride, first.r) ||
 			    !FitResidualsClean(middle, b, stride, second.r) || !MountObservable(cfg, first.P, 4.0 * cfg.settleEig) ||
@@ -787,7 +871,7 @@ namespace jointcal {
 			armed_ = false;
 			trusted_ = true;
 			sessionConfirmed_ = true;
-			job_.reset();
+			mountWorker_.Cancel();
 			ev_ = {FilterEvent::MountConfirm, cand.m, wald};
 			return true;
 		}
@@ -825,7 +909,8 @@ namespace jointcal {
 		static void EvaluateMountJob(MountJob& job)
 		{
 			try {
-				job.result = EvaluateMount(job.cfg, job.window.cbegin(), job.window.cend(), job.stride, job.m, job.prior, job.verify);
+				job.result =
+				    EvaluateMount(job.cfg, job.window.cbegin(), job.window.cend(), job.stride, job.m, job.prior, job.verify, &job.cancel);
 			}
 			catch (...) {
 				job.result = MountCandidate();
@@ -837,6 +922,7 @@ namespace jointcal {
 		{
 			int m = 0, stride = 1;
 			if (!Rung(li, m, stride)) return;
+			mountWorker_.Cancel();
 			try {
 				std::shared_ptr<MountJob> job = std::make_shared<MountJob>();
 				job->window.assign(ring_.end() - static_cast<Off>(m), ring_.end());
@@ -848,38 +934,41 @@ namespace jointcal {
 				job->generation = generation_;
 				job->prior = verifiedMount_;
 				job->verify = trusted_;
-				job_ = std::move(job);
+				mountWorker_.job = std::move(job);
 			}
 			catch (...) {
-				job_.reset();
+				mountWorker_.job.reset();
 			}
-			if (!job_ || replayMountTiming_) return;
+			if (!mountWorker_.job || replayMountTiming_) return;
 			try {
-				std::thread([job = job_] { EvaluateMountJob(*job); }).detach();
+				mountWorker_.thread = std::thread([job = mountWorker_.job] { EvaluateMountJob(*job); });
 			}
 			catch (const std::system_error&) {
-				job_->done.store(true, std::memory_order_release);
+				mountWorker_.job->done.store(true, std::memory_order_release);
 			}
 		}
 
 		void AdvanceMountCheck()
 		{
-			if (!cfg.asyncCheck && !job_) {
+			if (!cfg.asyncCheck && !mountWorker_.job) {
 				if (batches_ % cfg.checkEvery == 0) MountCheck();
 				return;
 			}
-			if (!job_) {
+			if (!mountWorker_.job) {
 				if (batches_ % cfg.checkEvery == 0) LaunchRung(0);
 				return;
 			}
 			if (replayMountTiming_) {
 				if (batches_ != replayMountConsumption_.batch) return;
-				if (replayMountConsumption_.ok) EvaluateMountJob(*job_);
+				if (replayMountConsumption_.ok) EvaluateMountJob(*mountWorker_.job);
 			}
-			else if (!job_->done.load(std::memory_order_acquire)) {
+			else if (!mountWorker_.job->done.load(std::memory_order_acquire)) {
 				return;
 			}
-			const std::shared_ptr<MountJob> job = std::move(job_);
+			else {
+				mountWorker_.Join();
+			}
+			const std::shared_ptr<MountJob> job = std::move(mountWorker_.job);
 			if (job->generation != generation_) return;
 			mountConsumption_ = {batches_, job->result.ok};
 			if (JudgeMount(job->result)) return;
@@ -926,7 +1015,7 @@ namespace jointcal {
 			const double headTurn = BatchHeadTurn(a, b);
 			softLocked_ = trusted_ && sessionConfirmed_ && !armed_ && !checkingSlip_ && headTurn < 1.5 * kDeg &&
 			              !BatchOffset(a, b, st_, 0.004, 0.5 * kDeg);
-			Predict(dt, MeanQ(a, b), softLocked_ ? 0.25 : 1.0);
+			Predict(dt, MeanQ(a, b), softLocked_ ? 0.0 : 1.0);
 			Mat12 H = Mat12::Zero();
 			Vec12 g = Vec12::Zero();
 			Accumulate(a, b, 1, st_, W(), H, g);
@@ -977,7 +1066,7 @@ namespace jointcal {
 				jumpEvidence_ = 0;
 			}
 			Eigen::LLT<Mat12> lp(P_);
-			if (lp.info() != Eigen::Success || !Update(a, b, lp.solve(Mat12::Identity()), 1)) {
+			if (lp.info() != Eigen::Success || !Update(a, b, lp.solve(Mat12::Identity()), 1, &H, &g)) {
 				ok_ = false;
 			}
 			else {
@@ -1021,7 +1110,7 @@ namespace jointcal {
 		Mat12 P_ = Mat12::Zero();
 		std::deque<Sample> ring_;
 		std::deque<std::pair<Mat6x12, Vec6>> hist_;
-		std::shared_ptr<MountJob> job_;
+		MountWorker mountWorker_;
 	};
 
 }

@@ -108,7 +108,7 @@ public:
 
 	const Eigen::Vector3d EulerRotation() const
 	{
-		auto rot = m_estimatedTransformation.rotation();
+		const Eigen::Matrix3d rot = m_estimatedTransformation.linear();
 		Eigen::Vector3d euler = rot.eulerAngles(2, 1, 0);
 		if (euler(0) > EIGEN_PI / 2) {
 			euler = Eigen::Vector3d(euler(0) - EIGEN_PI, EIGEN_PI - euler(1), euler(2) - EIGEN_PI);
@@ -331,6 +331,7 @@ private:
 	                                            Eigen::Vector3d* posOffsetV = nullptr, const std::vector<bool>* valids = nullptr) const;
 	void ComputeInstantOffset();
 
-	Eigen::AffineCompact3d EstimateRefToTargetPose(const Eigen::AffineCompact3d& calibration) const;
+	Eigen::AffineCompact3d EstimateRefToTargetPose(const Eigen::AffineCompact3d& calibration,
+	                                               const std::vector<bool>* valids = nullptr) const;
 	bool CalibrateByRelPose(Eigen::AffineCompact3d& out) const;
 };

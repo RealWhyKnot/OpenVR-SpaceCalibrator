@@ -6,9 +6,11 @@
 
 std::string WStringToString(const std::wstring& wstr)
 {
-	int size_needed = WideCharToMultiByte(CP_UTF8, 0, &wstr[0], (int)wstr.size(), nullptr, 0, nullptr, nullptr);
+	if (wstr.empty()) return {};
+	int size_needed = WideCharToMultiByte(CP_UTF8, 0, wstr.data(), (int)wstr.size(), nullptr, 0, nullptr, nullptr);
+	if (size_needed <= 0) return {};
 	std::string str_to(size_needed, 0);
-	WideCharToMultiByte(CP_UTF8, 0, &wstr[0], (int)wstr.size(), &str_to[0], size_needed, nullptr, nullptr);
+	WideCharToMultiByte(CP_UTF8, 0, wstr.data(), (int)wstr.size(), &str_to[0], size_needed, nullptr, nullptr);
 	return str_to;
 }
 
@@ -20,6 +22,10 @@ static std::string LastErrorString(DWORD lastError)
 	LPWSTR buffer = nullptr;
 	size_t size = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr,
 	                             lastError, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (LPWSTR)&buffer, 0, nullptr);
+	if (size == 0 || !buffer) {
+		if (buffer) LocalFree(buffer);
+		return {};
+	}
 	std::wstring message(buffer, size);
 	LocalFree(buffer);
 	return WStringToString(message);
@@ -34,10 +40,16 @@ void IPCClient::Disconnect()
 {
 	if (pipe && pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
 	pipe = INVALID_HANDLE_VALUE;
+	if (ioEvent) {
+		CloseHandle(ioEvent);
+		ioEvent = nullptr;
+	}
 }
 
 void IPCClient::Connect()
 {
+	Disconnect();
+
 	LPCTSTR pipeName = TEXT(OPENVR_SPACECALIBRATOR_PIPE_NAME);
 
 	lastOutcome = spacecal::HandshakeOutcome::Unavailable;
@@ -99,13 +111,20 @@ protocol::Response IPCClient::SendBlocking(const protocol::Request& request)
 	return Receive();
 }
 
-static DWORD RunPipeIo(HANDLE pipe, const void* writeBuffer, void* readBuffer, DWORD size, DWORD& transferred, bool& timedOut)
+static DWORD RunPipeIo(HANDLE pipe, HANDLE& ioEvent, const void* writeBuffer, void* readBuffer, DWORD size, DWORD& transferred,
+                       bool& timedOut)
 {
 	transferred = 0;
 	timedOut = false;
+	if (!ioEvent) {
+		ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (!ioEvent) return GetLastError();
+	}
+	else {
+		ResetEvent(ioEvent);
+	}
 	OVERLAPPED overlapped = {};
-	overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	if (!overlapped.hEvent) return GetLastError();
+	overlapped.hEvent = ioEvent;
 
 	BOOL ok =
 	    writeBuffer ? WriteFile(pipe, writeBuffer, size, nullptr, &overlapped) : ReadFile(pipe, readBuffer, size, nullptr, &overlapped);
@@ -115,7 +134,6 @@ static DWORD RunPipeIo(HANDLE pipe, const void* writeBuffer, void* readBuffer, D
 			timedOut = true;
 			CancelIoEx(pipe, &overlapped);
 			GetOverlappedResult(pipe, &overlapped, &transferred, TRUE);
-			CloseHandle(overlapped.hEvent);
 			return WAIT_TIMEOUT;
 		}
 		ok = GetOverlappedResult(pipe, &overlapped, &transferred, FALSE);
@@ -124,7 +142,6 @@ static DWORD RunPipeIo(HANDLE pipe, const void* writeBuffer, void* readBuffer, D
 	else {
 		GetOverlappedResult(pipe, &overlapped, &transferred, FALSE);
 	}
-	CloseHandle(overlapped.hEvent);
 	return error;
 }
 
@@ -132,7 +149,7 @@ void IPCClient::Send(const protocol::Request& request)
 {
 	DWORD bytesWritten = 0;
 	bool timedOut = false;
-	DWORD error = RunPipeIo(pipe, &request, nullptr, sizeof request, bytesWritten, timedOut);
+	DWORD error = RunPipeIo(pipe, ioEvent, &request, nullptr, sizeof request, bytesWritten, timedOut);
 	if (error != ERROR_SUCCESS) {
 		Disconnect();
 		if (timedOut) throw std::runtime_error("The Space Calibrator driver did not accept an IPC request in time.");
@@ -147,7 +164,7 @@ protocol::Response IPCClient::ReceiveRaw(DWORD& bytesRead, bool& moreData)
 	moreData = false;
 
 	bool timedOut = false;
-	DWORD error = RunPipeIo(pipe, nullptr, &response, sizeof response, bytesRead, timedOut);
+	DWORD error = RunPipeIo(pipe, ioEvent, nullptr, &response, sizeof response, bytesRead, timedOut);
 	if (error != ERROR_SUCCESS) {
 		if (error != ERROR_MORE_DATA) {
 			Disconnect();
@@ -167,6 +184,7 @@ protocol::Response IPCClient::Receive()
 	protocol::Response response = ReceiveRaw(bytesRead, moreData);
 
 	if (moreData || bytesRead != sizeof response) {
+		Disconnect();
 		throw std::runtime_error("The Space Calibrator driver sent a " + std::to_string(bytesRead) + (moreData ? "+" : "") +
 		                         " byte response where " + std::to_string(sizeof response) +
 		                         " was expected. It is a different version than this overlay.");

@@ -2,6 +2,7 @@
 
 #include "ReleaseSelector.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -34,6 +35,7 @@ public:
 
 	void StartCheck(bool manual);
 	void Poll();
+	void Shutdown();
 	void Update();
 	void Skip();
 	void Later();
@@ -60,8 +62,11 @@ private:
 		std::mutex mutex;
 		std::condition_variable finished;
 		bool done = true;
+		std::atomic<bool> cancelled{false};
 		std::optional<Result> pending;
 	};
+
+	static std::string HttpGet(const wchar_t* host, const wchar_t* path, std::string& body, Shared& shared);
 
 	std::thread worker;
 	std::shared_ptr<Shared> shared = std::make_shared<Shared>();

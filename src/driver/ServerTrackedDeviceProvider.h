@@ -113,22 +113,30 @@ public:
 		}
 	};
 
+	bool IsFingerSmoothingEnabled() const { return fingerSmoothingEnabled_.load(std::memory_order_acquire); }
+
 	protocol::FingerSmoothingConfig GetFingerSmoothingConfig() const
 	{
 		struct Cache
 		{
 			uint64_t ownerId = 0;
+			uint32_t seen = UINT32_MAX;
 			protocol::FingerSmoothingConfig config{};
 		};
 		thread_local Cache cache;
 		if (cache.ownerId != instanceId_) {
 			cache.ownerId = instanceId_;
+			cache.seen = UINT32_MAX;
 			cache.config = {};
 		}
-		protocol::FingerSmoothingConfig config{};
-		if (spacecal::ReadSeqlockConsistent(fingerCfgLock, config)) {
-			cache.config = config;
-			return config;
+		if (fingerCfgLock.ReadIfChanged(cache.config, cache.seen)) {
+			return cache.config;
+		}
+		if (cache.seen == UINT32_MAX) {
+			for (int attempt = 0; attempt < 1024; ++attempt) {
+				if (fingerCfgLock.ReadIfChanged(cache.config, cache.seen)) break;
+				YieldProcessor();
+			}
 		}
 		return cache.config;
 	}
@@ -203,7 +211,7 @@ private:
 		bool smooth = false;
 		spacecal::PoseFilter filter;
 		spacecal::RotationFilter rotationFilter;
-		LARGE_INTEGER lastPoseQpc;
+		int64_t lastPoseQpc = 0;
 		uint32_t reseeds = 0;
 		uint8_t lastResult = 0;
 		double rawPosJitter2 = 0.0;
@@ -224,8 +232,6 @@ private:
 	DeviceTransform transforms[vr::k_unMaxTrackedDeviceCount];
 	std::mutex poseMutexes[vr::k_unMaxTrackedDeviceCount];
 
-	DeltaSize currentDeltaSpeed[vr::k_unMaxTrackedDeviceCount];
-
 	DesiredTransform ipcDesired[vr::k_unMaxTrackedDeviceCount];
 	bool ipcRejectLogged[vr::k_unMaxTrackedDeviceCount] = {};
 	spacecal::Seqlock<DesiredTransform> desiredLocks[vr::k_unMaxTrackedDeviceCount];
@@ -236,6 +242,7 @@ private:
 	SmoothingStatsSnapshot lastStatsSnapshots[vr::k_unMaxTrackedDeviceCount];
 	protocol::FingerSmoothingConfig ipcFingerCfg{};
 	spacecal::Seqlock<protocol::FingerSmoothingConfig> fingerCfgLock;
+	std::atomic<bool> fingerSmoothingEnabled_{false};
 
 	struct HeadLockDesired
 	{
@@ -291,12 +298,12 @@ private:
 	void ApplyHeadLockConfig(const HeadLockDesired& desired);
 	protocol::PoseAdmission StepHeadLock(vr::DriverPose_t& pose, const vr::DriverPose_t& native, int64_t now);
 	void PublishHeadLockStatus(const protocol::HeadLockStatus& status, int64_t now, bool force);
-	void PublishTrackerSnapshot(const DeviceTransform& device, uint32_t openVRID, const vr::DriverPose_t& pose);
+	void PublishTrackerSnapshot(const DeviceTransform& device, uint32_t openVRID, const vr::DriverPose_t& pose, int64_t now);
 
 	void NotePoseContinuity(DeviceTransform& device, const vr::DriverPose_t& pose, bool hmd, int64_t now,
 	                        protocol::PoseAdmission admission);
 	void SyncDeviceState(uint32_t openVRID, DeviceTransform& device);
-	void ApplySmoothing(DeviceTransform& device, vr::DriverPose_t& devicePose);
+	void ApplySmoothing(DeviceTransform& device, vr::DriverPose_t& devicePose, int64_t now);
 	void PublishSmoothingStats(uint32_t openVRID, DeviceTransform& device);
 
 	DeltaSize GetTransformDeltaSize(const protocol::AlignmentSpeedParams& params, DeltaSize prior_delta,
@@ -304,6 +311,6 @@ private:
 
 	double GetTransformRate(const protocol::AlignmentSpeedParams& params, DeltaSize delta) const;
 
-	void BlendTransform(DeviceTransform& device, const IsoTransform& deviceWorldPose) const;
+	void BlendTransform(DeviceTransform& device, const IsoTransform& deviceWorldPose, int64_t now) const;
 	void ApplyTransform(DeviceTransform& device, vr::DriverPose_t& devicePose) const;
 };

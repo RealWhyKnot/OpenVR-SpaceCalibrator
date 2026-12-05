@@ -563,6 +563,91 @@ namespace {
 		}
 	}
 
+	void TestAddSampleBlockUpdateExactness()
+	{
+		const Dataset d = MakeDataset(30, 777, 0.15, 0.002, 0.0);
+		const std::vector<jointcal::Sample> js = ToJoint(d.samples);
+		jointcal::State st;
+		st.Rc = jointcal::Exp(jointcal::Vec3(0.03, -0.04, 0.02)) * d.calibration.linear();
+		st.tc = d.calibration.translation() + jointcal::Vec3(0.015, -0.02, 0.01);
+		st.Rx = d.mount.linear() * jointcal::Exp(jointcal::Vec3(-0.02, 0.03, -0.01));
+		st.x = d.mount.translation() + jointcal::Vec3(-0.008, 0.012, -0.005);
+
+		jointcal::Weights w;
+		w.sigR = 0.003;
+		w.sigT = 0.002;
+		w.scaleR = 0.7;
+		w.scaleT = 0.4;
+		w.huberK = jointcal::kDefaultHuberK;
+
+		const double nan = std::numeric_limits<double>::quiet_NaN();
+		const std::pair<double, double> vels[] = {{0.0, 0.0}, {3.5, 1.2}, {-2.0, nan}, {50.0, 25.0}};
+		for (const auto& [angVel, linVel] : vels) {
+			jointcal::Mat12 Hblock = jointcal::Mat12::Zero();
+			jointcal::Vec12 gblock = jointcal::Vec12::Zero();
+			jointcal::Mat12 Hdense = jointcal::Mat12::Zero();
+			jointcal::Vec12 gdense = jointcal::Vec12::Zero();
+			double costBlock = 0.0, costDense = 0.0;
+			for (std::size_t i = 0; i < js.size(); ++i) {
+				jointcal::Sample s = js[i];
+				s.angVelRad = angVel;
+				s.linVelMps = linVel;
+				const double mult = 1.0 + static_cast<double>(i % 3);
+				costBlock += jointcal::AddSample(s, st, w, mult, Hblock, gblock);
+
+				const jointcal::Mat3 Rt = s.R.transpose();
+				const jointcal::Mat3 RcQ = st.Rc * s.Q;
+				const jointcal::Mat3 E = st.Rx.transpose() * Rt * RcQ;
+				const jointcal::Vec3 er = jointcal::Log(E);
+				const jointcal::Vec3 u = st.Rc * s.q;
+				const jointcal::Vec3 et = Rt * (u + st.tc - s.p) - st.x;
+				double sigR = w.sigR, sigT = w.sigT;
+				jointcal::EffectiveSigmas(s, w, sigR, sigT);
+				const double nr = er.norm() / sigR, nt = et.norm() / sigT;
+				const double wr = mult * w.scaleR * jointcal::HuberWeight(nr, w.huberK) / (sigR * sigR);
+				const double wt = mult * w.scaleT * jointcal::HuberWeight(nt, w.huberK) / (sigT * sigT);
+				jointcal::Mat3x12 Jr = jointcal::Mat3x12::Zero(), Jt = jointcal::Mat3x12::Zero();
+				Jr.block<3, 3>(0, 0) = RcQ.transpose();
+				Jr.block<3, 3>(0, 6) = -E.transpose();
+				Jt.block<3, 3>(0, 0) = -Rt * jointcal::Hat(u);
+				Jt.block<3, 3>(0, 3) = Rt;
+				Jt.block<3, 3>(0, 9) = -jointcal::Mat3::Identity();
+				Hdense.noalias() += wr * Jr.transpose() * Jr + wt * Jt.transpose() * Jt;
+				gdense.noalias() += wr * Jr.transpose() * er + wt * Jt.transpose() * et;
+				costDense += mult * (w.scaleR * jointcal::HuberRho(nr, w.huberK) + w.scaleT * jointcal::HuberRho(nt, w.huberK));
+			}
+			CHECK(Hblock.allFinite() && gblock.allFinite() && std::isfinite(costBlock));
+			CHECK((Hblock - Hdense).cwiseAbs().maxCoeff() < 1e-9);
+			CHECK((gblock - gdense).cwiseAbs().maxCoeff() < 1e-9);
+			CHECK(std::fabs(costBlock - costDense) < 1e-9);
+			CHECK((Hblock - Hblock.transpose()).cwiseAbs().maxCoeff() < 1e-9);
+		}
+
+		std::vector<jointcal::Sample> velJs = js;
+		for (jointcal::Sample& s : velJs) {
+			s.angVelRad = 2.5;
+			s.linVelMps = 0.8;
+		}
+		jointcal::Weights wQuad = w;
+		wQuad.huberK = 0.0;
+		jointcal::Mat12 H = jointcal::Mat12::Zero();
+		jointcal::Vec12 g = jointcal::Vec12::Zero();
+		jointcal::Accumulate(velJs.begin(), velJs.end(), 1, st, wQuad, H, g);
+		jointcal::Vec12 gfd = jointcal::Vec12::Zero();
+		const double h = 1e-6;
+		for (int k = 0; k < 12; ++k) {
+			jointcal::Vec12 e = jointcal::Vec12::Zero();
+			e(k) = h;
+			jointcal::State plus = st, minus = st;
+			jointcal::Retract(plus, e);
+			jointcal::Retract(minus, -e);
+			gfd(k) =
+			    (jointcal::Cost(velJs.begin(), velJs.end(), 1, plus, wQuad) - jointcal::Cost(velJs.begin(), velJs.end(), 1, minus, wQuad)) /
+			    (2.0 * h);
+		}
+		CHECK(RelErr(g, gfd) < 1e-8);
+	}
+
 }
 
 int main()
@@ -581,6 +666,7 @@ int main()
 	TestRealisticHeadMotionAccepted();
 	TestWellDeterminedGuards();
 	TestGlobalInit360DegreeTurnWithOutliers();
+	TestAddSampleBlockUpdateExactness();
 
 	if (failures == 0) {
 		std::printf("joint_solver_tests: all tests passed\n");

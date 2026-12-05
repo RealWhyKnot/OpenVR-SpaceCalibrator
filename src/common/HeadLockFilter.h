@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -204,7 +205,10 @@ namespace spacecal::headlock {
 			return nearest;
 		}
 
-		bool Interpolate(double time, T& out, double& upperTime, double maxGap = kGapSeconds) const
+		std::size_t Count() const { return count_; }
+
+		bool Interpolate(double time, T& out, double& upperTime, double maxGap = kGapSeconds, double maxPosJump = INFINITY,
+		                 double maxRotJump = INFINITY) const
 		{
 			if (count_ == 0) return false;
 			const Entry* hi = nullptr;
@@ -228,6 +232,8 @@ namespace spacecal::headlock {
 			if (!lo) return false;
 			const double dt = hi->time - lo->time;
 			if (dt > maxGap) return false;
+			if (std::isfinite(maxPosJump) && detail::Norm(detail::Sub(hi->pose.p, lo->pose.p)) > maxPosJump) return false;
+			if (std::isfinite(maxRotJump) && detail::Angle(detail::Mul(hi->pose.q, detail::Conj(lo->pose.q))) > maxRotJump) return false;
 			upperTime = hi->time;
 			if (dt <= kMinStep) {
 				out = hi->pose;
@@ -293,7 +299,6 @@ namespace spacecal::headlock {
 		double slewPos = 0.015;
 		double maskGain = 5.0;
 		double tauLead = 0.004;
-		double pivotTau = 20.0;
 		double flyPos = 0.10;
 		double flyRot = 10.0 * kDeg;
 		double jumpPos = 0.05;
@@ -699,6 +704,8 @@ namespace spacecal::headlock {
 			ClearHistory();
 			referenceHistory_.Clear();
 			lastObservedTrackerTime_ = -INFINITY;
+			lastPairedTrackerUpper_ = -INFINITY;
+			originTrackerUpper_ = -INFINITY;
 		}
 
 		void AdvanceTime(double now)
@@ -846,7 +853,6 @@ namespace spacecal::headlock {
 				if (bridging_) return StepBridge(in, r, false, carry(), motionDesired);
 				lastEye_ = in.hmd;
 				const double wideA = WideSpeed(in.hmd.q, in.ta);
-				UpdatePivot(in.ta, in.hmd.p);
 				PushRing(in.hmd.q, in.ta);
 				return StepExit(in, in.hmd.q, in.hmd.p, wideA, frameDt, r);
 			}
@@ -866,6 +872,7 @@ namespace spacecal::headlock {
 				if (!std::isfinite(originDeadline_)) originDeadline_ = clockTime_ + kOriginPendingSeconds;
 				originMatchSince_ = INFINITY;
 				originTrackerTime_ = in.ta - kPairSkewSeconds - kMinStep;
+				originTrackerUpper_ = originTrackerTime_;
 				originLastPair_ = -INFINITY;
 			}
 			if (std::isfinite(originDeadline_)) {
@@ -889,7 +896,6 @@ namespace spacecal::headlock {
 					lastTrackerOk_ = trackerOk;
 					if (bridging_) return StepBridge(in, r, false, carry(), motionDesired);
 					r.hold = Hold::OriginPending;
-					UpdatePivot(in.ta, in.hmd.p);
 					if (haveOutput_) r.out = carry();
 					return SaveOutput(r, in.hmd);
 				}
@@ -937,7 +943,6 @@ namespace spacecal::headlock {
 						releaseCarry_ = false;
 					}
 				}
-				UpdatePivot(in.ta, in.hmd.p);
 				return SaveOutput(r, in.hmd);
 			}
 			lastTrackerOk_ = true;
@@ -948,67 +953,126 @@ namespace spacecal::headlock {
 			const bool wasPending = Pending();
 			const bool wasGuardPending = guard_.Pending();
 			Input rawPair = in;
-			const bool newTracker = !guard_.TrackerSeen(in.tb);
-			const auto* matched = newTracker ? referenceHistory_.Nearest(in.tb, guard_.NextReferenceTime()) : nullptr;
-			const bool matchedRefValid =
-			    matched &&
-			    !(headJump && (Distance(matched->pose, lastRaw_) > prm_.jumpPos || Turn(matched->pose, lastRaw_) > prm_.jumpRot));
-			if (matchedRefValid) {
-				rawPair.hmd = matched->pose;
-				rawPair.ta = matched->time;
-			}
-			else if (headJump && std::fabs(in.ta - in.tb) <= kPairSkewSeconds && newTracker) {
-				rawPair.hmd = lastRaw_;
-			}
-			else {
-				bool matchedFromTracker = false;
-				bool duplicateTracker = !newTracker;
-				if (in.tb > in.ta + kPairSkewSeconds) {
-					Pose interpPose;
-					double upperTime = 0.0;
-					if (trackerHistory_.Interpolate(in.ta, interpPose, upperTime)) {
-						if ((trackerStreamAdvanced || !guard_.TrackerSeen(upperTime)) && !guard_.TrackerSeen(in.ta)) {
+			constexpr double kInterpMaxGap = kMaxStepSeconds + 1.0e-9;
+			const bool trackerFresh = !guard_.TrackerSeen(in.tb) && (in.tb - lastPairedTrackerUpper_ >= kMinStep);
+			bool paired = false;
+			bool duplicateTracker = false;
+			double pairedTrackerUpper = in.tb;
+
+			if (in.tb > in.ta) {
+				Pose interpPose;
+				double upperTime = 0.0;
+				if (trackerHistory_.Interpolate(in.ta, interpPose, upperTime, kInterpMaxGap, prm_.jumpPos, prm_.jumpRot)) {
+					const bool upperFresh = trackerStreamAdvanced || (upperTime - lastPairedTrackerUpper_ >= kMinStep);
+					if (upperFresh && !guard_.TrackerSeen(in.ta)) {
+						rawPair.hmd = lastRaw_;
+						rawPair.ta = in.ta;
+						rawPair.tb = in.ta;
+						rawPair.tracker = {interpPose.q, detail::Sub(interpPose.p, in.trackerOffset)};
+						pairedTrackerUpper = upperTime;
+						paired = true;
+					}
+					else {
+						duplicateTracker = true;
+					}
+				}
+				else if (in.tb > in.ta + kPairSkewSeconds) {
+					if (const auto* matchedTracker = trackerHistory_.Nearest(in.ta)) {
+						const bool nearestFresh = trackerStreamAdvanced || (matchedTracker->time - lastPairedTrackerUpper_ >= kMinStep);
+						if (nearestFresh && !guard_.TrackerSeen(matchedTracker->time)) {
 							rawPair.hmd = lastRaw_;
 							rawPair.ta = in.ta;
-							rawPair.tb = in.ta;
-							rawPair.tracker = {interpPose.q, detail::Sub(interpPose.p, in.trackerOffset)};
-							matchedFromTracker = true;
+							rawPair.tb = matchedTracker->time;
+							rawPair.tracker = {matchedTracker->pose.q, detail::Sub(matchedTracker->pose.p, in.trackerOffset)};
+							pairedTrackerUpper = matchedTracker->time;
+							paired = true;
 						}
 						else {
 							duplicateTracker = true;
 						}
 					}
-					else if (const auto* matchedTracker = trackerHistory_.Nearest(in.ta)) {
-						if (!guard_.TrackerSeen(matchedTracker->time)) {
-							rawPair.hmd = lastRaw_;
-							rawPair.ta = in.ta;
-							rawPair.tb = matchedTracker->time;
-							rawPair.tracker = {matchedTracker->pose.q, detail::Sub(matchedTracker->pose.p, in.trackerOffset)};
-							matchedFromTracker = true;
+				}
+				else if (std::fabs(in.ta - in.tb) <= kPairSkewSeconds) {
+					if (trackerFresh) {
+						rawPair.hmd = lastRaw_;
+						rawPair.ta = in.ta;
+						rawPair.tb = in.tb;
+						pairedTrackerUpper = in.tb;
+						paired = true;
+					}
+					else {
+						duplicateTracker = true;
+					}
+				}
+			}
+			else if (in.ta > in.tb) {
+				if (!trackerFresh) {
+					duplicateTracker = true;
+				}
+				else {
+					Pose interpRef;
+					double upperRefTime = 0.0;
+					const bool bracketedRef =
+					    referenceHistory_.Interpolate(in.tb, interpRef, upperRefTime, kInterpMaxGap, prm_.jumpPos, prm_.jumpRot) &&
+					    !(headJump && (Distance(interpRef, lastRaw_) > prm_.jumpPos || Turn(interpRef, lastRaw_) > prm_.jumpRot));
+					if (bracketedRef) {
+						if (in.tb >= guard_.NextReferenceTime()) {
+							rawPair.hmd = interpRef;
+							rawPair.ta = in.tb;
+							rawPair.tb = in.tb;
+							pairedTrackerUpper = in.tb;
+							paired = true;
 						}
 						else {
 							duplicateTracker = true;
 						}
 					}
 					else {
-						duplicateTracker = false;
+						const auto* matched = referenceHistory_.Nearest(in.tb, guard_.NextReferenceTime());
+						const bool matchedRefValid = matched && !(headJump && (Distance(matched->pose, lastRaw_) > prm_.jumpPos ||
+						                                                       Turn(matched->pose, lastRaw_) > prm_.jumpRot));
+						if (matchedRefValid) {
+							rawPair.hmd = matched->pose;
+							rawPair.ta = matched->time;
+							rawPair.tb = in.tb;
+							pairedTrackerUpper = in.tb;
+							paired = true;
+						}
+						else if (headJump && std::fabs(in.ta - in.tb) <= kPairSkewSeconds) {
+							rawPair.hmd = lastRaw_;
+							rawPair.ta = in.ta;
+							rawPair.tb = in.tb;
+							pairedTrackerUpper = in.tb;
+							paired = true;
+						}
 					}
 				}
-				if (!matchedFromTracker) {
-					if (!duplicateTracker) lastPairSkewMs_ = (in.ta - in.tb) * 1000.0;
-					r.hold =
-					    returnVerification_.Active() ? Hold::VerifyingReturn : (!duplicateTracker ? Hold::PairSkew : Hold::TrackerNotNew);
-					if (bridging_) return StepBridge(in, r, false, carry(), motionDesired);
-					if (wasPending || headJump) {
-						StartPending();
-						r.hold = Hold::OriginPending;
-						r.out = carry();
-						return SaveOutput(r, in.hmd);
-					}
-					UpdatePivot(in.ta, in.hmd.p);
-					PushRing(in.hmd.q, in.ta);
+			}
+			else {
+				if (trackerFresh) {
+					rawPair.hmd = lastRaw_;
+					rawPair.ta = in.ta;
+					rawPair.tb = in.tb;
+					pairedTrackerUpper = in.tb;
+					paired = true;
+				}
+				else {
+					duplicateTracker = true;
+				}
+			}
+
+			if (!paired) {
+				if (!duplicateTracker) lastPairSkewMs_ = (in.ta - in.tb) * 1000.0;
+				r.hold = returnVerification_.Active() ? Hold::VerifyingReturn : (!duplicateTracker ? Hold::PairSkew : Hold::TrackerNotNew);
+				if (bridging_) return StepBridge(in, r, false, carry(), motionDesired);
+				if (wasPending || headJump) {
+					StartPending();
+					r.hold = Hold::OriginPending;
+					r.out = carry();
 					return SaveOutput(r, in.hmd);
 				}
+				PushRing(in.hmd.q, in.ta);
+				return SaveOutput(r, in.hmd);
 			}
 			lastPairSkewMs_ = (rawPair.ta - rawPair.tb) * 1000.0;
 			const Pose pairedHead = rawPair.ta == in.ta ? in.hmd : Product(guard_.Basis(), rawPair.hmd);
@@ -1023,6 +1087,7 @@ namespace spacecal::headlock {
 			}
 			const double pendingDt = detail::Min(rawPair.tb - bridgeTrackerTime_, kMotionWindowSeconds);
 			PairState state = guard_.Observe(rawPair, prm_);
+			if (state != PairState::Duplicate && pairedTrackerUpper > lastPairedTrackerUpper_) lastPairedTrackerUpper_ = pairedTrackerUpper;
 			if (prm_.verifyReturns && !exiting_ && !guard_.Pending() && !wasPending && !bridging_ && state != PairState::OriginConfirmed &&
 			    state != PairState::OriginTimeout) {
 				if (!returnVerification_.Active() && state != PairState::Duplicate &&
@@ -1111,7 +1176,6 @@ namespace spacecal::headlock {
 				ClearHistory();
 				ringCount_ = 0;
 				in.hmd = Product(guard_.Basis(), lastRaw_);
-				UpdatePivot(in.ta, in.hmd.p);
 				const Pose desired = Product({rot_, trans_}, in.hmd);
 				if (bridging_ && clockTime_ >= bridgeDeadline_) {
 					pendingDeadline_ = INFINITY;
@@ -1150,7 +1214,6 @@ namespace spacecal::headlock {
 			const Vec3& pa = in.hmd.p;
 			const Quat& qb = rawPair.tracker.q;
 			const Vec3& pb = rawPair.tracker.p;
-			UpdatePivot(in.ta, pa);
 			const double wideA = WideSpeed(qa, in.ta);
 			PushRing(qa, in.ta);
 			if (count_ > 0 && (rawPair.ta - timeUse_ > kGapSeconds || rawPair.tb - timeTracker_ > kGapSeconds)) ClearHistory();
@@ -1197,7 +1260,7 @@ namespace spacecal::headlock {
 			}
 
 			const double age = rawPair.ta - rawPair.tb;
-			const double clampedAge = age < 0.0 ? 0.0 : (age > 0.05 ? 0.05 : age);
+			const double clampedAge = std::clamp(age, -kPairSkewSeconds, kPairSkewSeconds);
 			const double shift = clampedAge - prm_.tauLead;
 			const Quat qbAl = detail::Mul(detail::Exp(detail::Scale(wSmooth_, shift)), qb);
 			const Vec3 pbAl = detail::Add(pb, detail::Scale(vSmooth_, shift));
@@ -1236,7 +1299,7 @@ namespace spacecal::headlock {
 				const double capP = prm_.slewPos * mask * boost * capDt;
 				const Vec3 sr = detail::Limit(detail::Scale(innR, ar), capR);
 				const Vec3 sp = detail::Limit(detail::Scale(innT, ap), capP);
-				Compose(detail::Exp(sr), sp, pa);
+				Compose(detail::Exp(sr), sp, pairedHead.p);
 				r.updated = true;
 				r.recovering = recovering;
 				r.capRot = capR;
@@ -1248,8 +1311,6 @@ namespace spacecal::headlock {
 			}
 			return SaveOutput(r, in.hmd);
 		}
-
-		Vec3 Pivot() const { return pivot_; }
 
 	private:
 		void UpdateOriginHint(Input& in, bool changedOrigin, bool headJump)
@@ -1281,6 +1342,8 @@ namespace spacecal::headlock {
 			returnVerification_ = {};
 			lastTrustedPair_ = -INFINITY;
 			lastObservedTrackerTime_ = -INFINITY;
+			lastPairedTrackerUpper_ = -INFINITY;
+			originTrackerUpper_ = -INFINITY;
 			ClearHistory();
 			referenceHistory_.Clear();
 			trackerHistory_.Clear();
@@ -1320,41 +1383,92 @@ namespace spacecal::headlock {
 				originMatchSince_ = INFINITY;
 				return PairState::OriginPending;
 			}
-			const auto* match = referenceHistory_.Nearest(in.tb, originLastPair_ + kMinStep);
+			constexpr double kInterpMaxGap = kMaxStepSeconds + 1.0e-9;
+			const bool trackerFresh = in.tb - originTrackerTime_ >= kMinStep && in.tb - originTrackerUpper_ >= kMinStep;
+
 			Pose matchedRaw;
 			Pose matchedTracker = in.tracker;
 			double matchedRefTime = 0.0;
 			double matchedTrackerTime = in.tb;
-			if (match && in.tb - originTrackerTime_ >= kMinStep) {
-				matchedRaw = match->pose;
-				matchedRefTime = match->time;
-			}
-			else if (in.tb > in.ta + kPairSkewSeconds && in.ta >= originLastPair_ + kMinStep) {
-				Pose interpPose;
-				double upperTime = 0.0;
-				if (trackerHistory_.Interpolate(in.ta, interpPose, upperTime)) {
-					if ((!trackerStreamAdvanced && upperTime - originTrackerTime_ < kMinStep) || in.ta - originTrackerTime_ < kMinStep)
-						return PairState::Duplicate;
-					matchedRaw = lastRaw_;
-					matchedRefTime = in.ta;
-					matchedTracker = interpPose;
-					matchedTrackerTime = in.ta;
+			double matchedTrackerUpper = in.tb;
+			bool paired = false;
+
+			if (in.tb > in.ta) {
+				if (in.ta >= originLastPair_ + kMinStep) {
+					Pose interpPose;
+					double upperTime = 0.0;
+					if (trackerHistory_.Interpolate(in.ta, interpPose, upperTime, kInterpMaxGap, prm_.jumpPos, prm_.jumpRot)) {
+						const bool upperFresh = trackerStreamAdvanced || (upperTime - originTrackerUpper_ >= kMinStep);
+						if (upperFresh && in.ta - originTrackerTime_ >= kMinStep) {
+							matchedRaw = lastRaw_;
+							matchedRefTime = in.ta;
+							matchedTracker = interpPose;
+							matchedTrackerTime = in.ta;
+							matchedTrackerUpper = upperTime;
+							paired = true;
+						}
+					}
+					else if (in.tb > in.ta + kPairSkewSeconds) {
+						if (const auto* trackerMatch = trackerHistory_.Nearest(in.ta)) {
+							const bool nearestFresh = trackerStreamAdvanced || (trackerMatch->time - originTrackerUpper_ >= kMinStep);
+							if (nearestFresh && trackerMatch->time - originTrackerTime_ >= kMinStep) {
+								matchedRaw = lastRaw_;
+								matchedRefTime = in.ta;
+								matchedTracker = trackerMatch->pose;
+								matchedTrackerTime = trackerMatch->time;
+								matchedTrackerUpper = trackerMatch->time;
+								paired = true;
+							}
+						}
+					}
+					else if (std::fabs(in.ta - in.tb) <= kPairSkewSeconds && trackerFresh) {
+						matchedRaw = lastRaw_;
+						matchedRefTime = in.ta;
+						matchedTracker = in.tracker;
+						matchedTrackerTime = in.tb;
+						matchedTrackerUpper = in.tb;
+						paired = true;
+					}
 				}
-				else {
-					const auto* trackerMatch = trackerHistory_.Nearest(in.ta);
-					if (!trackerMatch || trackerMatch->time - originTrackerTime_ < kMinStep) return PairState::Duplicate;
-					matchedRaw = lastRaw_;
-					matchedRefTime = in.ta;
-					matchedTracker = trackerMatch->pose;
-					matchedTrackerTime = trackerMatch->time;
+			}
+			else if (in.ta > in.tb) {
+				if (trackerFresh) {
+					Pose interpRef;
+					double upperRefTime = 0.0;
+					if (referenceHistory_.Interpolate(in.tb, interpRef, upperRefTime, kInterpMaxGap, prm_.jumpPos, prm_.jumpRot)) {
+						if (in.tb >= originLastPair_ + kMinStep) {
+							matchedRaw = interpRef;
+							matchedRefTime = in.tb;
+							matchedTracker = in.tracker;
+							matchedTrackerTime = in.tb;
+							matchedTrackerUpper = in.tb;
+							paired = true;
+						}
+					}
+					else if (const auto* match = referenceHistory_.Nearest(in.tb, originLastPair_ + kMinStep)) {
+						matchedRaw = match->pose;
+						matchedRefTime = match->time;
+						matchedTracker = in.tracker;
+						matchedTrackerTime = in.tb;
+						matchedTrackerUpper = in.tb;
+						paired = true;
+					}
 				}
 			}
-			else {
-				return PairState::Duplicate;
+			else if (trackerFresh && in.ta >= originLastPair_ + kMinStep) {
+				matchedRaw = lastRaw_;
+				matchedRefTime = in.ta;
+				matchedTracker = in.tracker;
+				matchedTrackerTime = in.tb;
+				matchedTrackerUpper = in.tb;
+				paired = true;
 			}
+
+			if (!paired) return PairState::Duplicate;
 			originLastPair_ = matchedRefTime;
 			if (matchedTrackerTime - originTrackerTime_ > kMotionWindowSeconds) originMatchSince_ = INFINITY;
 			originTrackerTime_ = matchedTrackerTime;
+			if (matchedTrackerUpper > originTrackerUpper_) originTrackerUpper_ = matchedTrackerUpper;
 			const Pose expected = Product(trustedRelation_, matchedTracker);
 			if (OriginPairAgrees(Product(guard_.Basis(), matchedRaw), expected)) {
 				originDeadline_ = INFINITY;
@@ -1428,7 +1542,6 @@ namespace spacecal::headlock {
 			ResetPairHistory();
 			ringCount_ = 0;
 			haveOutput_ = false;
-			haveTime_ = false;
 			recovering_ = false;
 			lastHmdTime_ = -INFINITY;
 			originEventActive_ = false;
@@ -1567,21 +1680,6 @@ namespace spacecal::headlock {
 			innR_ = Turn(corrected, tracker);
 		}
 
-		void UpdatePivot(double ta, const Vec3& pa)
-		{
-			if (!haveTime_ || ta - timeCentre_ > kLongGapSeconds) {
-				pivot_ = pa;
-				ClearHistory();
-			}
-			else {
-				const double dt = ta - timeCentre_;
-				const double ca = 1.0 / (1.0 + prm_.pivotTau / dt);
-				pivot_ = detail::Add(pivot_, detail::Scale(detail::Sub(pa, pivot_), ca));
-			}
-			haveTime_ = true;
-			timeCentre_ = ta;
-		}
-
 		void Compose(const Quat& turn, const Vec3& shift, const Vec3& centre)
 		{
 			const Quat next = detail::Normalize(detail::Mul(turn, rot_));
@@ -1638,6 +1736,7 @@ namespace spacecal::headlock {
 		MountVerification returnVerification_;
 		double lastTrustedPair_ = -INFINITY;
 		double lastObservedTrackerTime_ = -INFINITY;
+		double lastPairedTrackerUpper_ = -INFINITY;
 		PoseHistory<Pose> referenceHistory_;
 		PoseHistory<Pose> trackerHistory_;
 		Pose lastRaw_, lastEye_, lastOutput_, bridgeTracker_;
@@ -1648,7 +1747,8 @@ namespace spacecal::headlock {
 		bool releaseCarry_ = false, safetyExit_ = false;
 		Pose lastOrigin_, trustedOrigin_, trustedRelation_, proposedBasis_;
 		bool haveRawOrigin_ = false, haveOriginAnchor_ = false;
-		double originDeadline_ = INFINITY, originMatchSince_ = INFINITY, originTrackerTime_ = -INFINITY, originLastPair_ = -INFINITY;
+		double originDeadline_ = INFINITY, originMatchSince_ = INFINITY, originTrackerTime_ = -INFINITY, originTrackerUpper_ = -INFINITY,
+		       originLastPair_ = -INFINITY;
 		double lastBridgeTime_ = 0.0, bridgeTrackerTime_ = -1.0e9;
 		bool originTimedOut_ = false;
 		bool originEventActive_ = false;
@@ -1659,17 +1759,14 @@ namespace spacecal::headlock {
 		Params prm_;
 		Quat rot_;
 		Vec3 trans_;
-		Vec3 pivot_;
 		bool identity_ = true;
 		bool exiting_ = false;
 		bool exitDone_ = false;
-		bool haveTime_ = false;
 		bool haveExitTime_ = false;
 		bool lastTrackerOk_ = true;
 		bool haveW_ = false;
 		bool recovering_ = false;
 		int count_ = 0;
-		double timeCentre_ = 0.0;
 		double timeUse_ = 0.0;
 		double timeTracker_ = 0.0;
 		double settleAcc_ = 0.0;
