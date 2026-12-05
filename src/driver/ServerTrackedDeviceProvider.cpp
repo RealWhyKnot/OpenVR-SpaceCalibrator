@@ -41,11 +41,16 @@ try {
 		transforms[id] = DeviceTransform{};
 		ipcDesired[id] = DesiredTransform{};
 		ipcRejectLogged[id] = false;
+		lastStatsSnapshots[id] = SmoothingStatsSnapshot{};
 		desiredLocks[id].Write(ipcDesired[id]);
 		statsLocks[id].Write(SmoothingStatsSnapshot{});
-		trackerSnapshots[id].Write(TrackerSnapshot{});
+		trackerSnapshots[id].writeIndex.store(0, std::memory_order_relaxed);
+		for (auto& slot : trackerSnapshots[id].slots) {
+			slot.Write(TrackerSnapshot{});
+		}
 	}
-	fingerCfgLock.Write(protocol::FingerSmoothingConfig{});
+	ipcFingerCfg = protocol::FingerSmoothingConfig{};
+	fingerCfgLock.Write(ipcFingerCfg);
 	headLock = HeadLockRuntime{};
 	ipcHeadLock = {protocol::DefaultHeadLockConfig(), 0};
 	headLockCfgLock.Write(ipcHeadLock);
@@ -553,9 +558,10 @@ void ServerTrackedDeviceProvider::SetFingerSmoothingConfig(const protocol::Finge
 
 	clamped._pad = 0;
 
-	const protocol::FingerSmoothingConfig previous = GetFingerSmoothingConfig();
+	const protocol::FingerSmoothingConfig previous = ipcFingerCfg;
 	const bool changed = previous.strength != clamped.strength || previous.fingerMask != clamped.fingerMask ||
 	                     std::memcmp(previous.perFinger, clamped.perFinger, sizeof clamped.perFinger) != 0;
+	ipcFingerCfg = clamped;
 	fingerCfgLock.Write(clamped);
 
 	const uint16_t reseedBits = spacecal::skeletal::ComputeFingerSmoothingReseedBits(previous, clamped);
@@ -653,11 +659,22 @@ void ServerTrackedDeviceProvider::ApplyHeadLockConfig(const HeadLockDesired& des
 	rt.appliedGeneration = desired.generation;
 
 	if (!c.enable) {
-		if (rt.phase == HeadLockPhase::Off) rt.outputLimited = false;
-		if (rt.phase == HeadLockPhase::On) {
+		if (rt.phase == HeadLockPhase::Off) {
+			rt.outputLimited = false;
+			rt.exitReason = protocol::HeadLockReasonNone;
+		}
+		else if (rt.phase == HeadLockPhase::On) {
+			rt.outputLimited = false;
+			rt.exitReason = protocol::HeadLockReasonNone;
 			rt.filter.BeginExit(desired.requestedAt);
 			rt.phase = rt.filter.ExitDone() ? HeadLockPhase::Off : HeadLockPhase::Exiting;
 			rt.locked = false;
+		}
+		else if (rt.phase == HeadLockPhase::Exiting && rt.filter.ExitDone()) {
+			rt.phase = HeadLockPhase::Off;
+			rt.locked = false;
+			rt.outputLimited = false;
+			rt.exitReason = protocol::HeadLockReasonNone;
 		}
 		return;
 	}
@@ -681,16 +698,20 @@ void ServerTrackedDeviceProvider::ApplyHeadLockConfig(const HeadLockDesired& des
 	rt.offset = offset;
 	rt.trackerId = c.trackerId;
 
+	rt.outputLimited = false;
+	rt.exitReason = protocol::HeadLockReasonNone;
 	if (rt.phase == HeadLockPhase::Off) {
 		rt.filter.Reset();
-		rt.outputLimited = false;
-		rt.exitReason = protocol::HeadLockReasonNone;
 		rt.lockEvidenceSince = INFINITY;
 		rt.locked = false;
+		rt.snapshot = {};
 		rt.snapshotSeen = UINT32_MAX;
+		rt.carryOutwardPos = 0.0;
+		rt.carryOutwardRot = 0.0;
 	}
 	else if (retarget) {
 		rt.filter.RestartTracking();
+		rt.snapshot = {};
 		rt.snapshotSeen = UINT32_MAX;
 	}
 	rt.phase = HeadLockPhase::On;
@@ -707,11 +728,26 @@ protocol::PoseAdmission ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose
 	const bool renderable = pose.poseIsValid && PoseFinite(pose, false);
 	const bool nativeUsable = renderable && PoseFinite(native, false);
 	rt.filter.AdvanceTime(seconds);
-	if (rt.phase == HeadLockPhase::Exiting && rt.filter.ExitDone()) rt.phase = HeadLockPhase::Off;
+	if (rt.phase == HeadLockPhase::Exiting && rt.filter.ExitDone()) {
+		rt.phase = HeadLockPhase::Off;
+		rt.locked = false;
+		if (!rt.desired.config.enable) {
+			rt.outputLimited = false;
+			rt.exitReason = protocol::HeadLockReasonNone;
+		}
+		else if (rt.desired.generation != rt.appliedGeneration) {
+			ApplyHeadLockConfig(rt.desired);
+		}
+	}
 	const bool hadPrevOutput = rt.filter.HaveOutput();
 	const hl::Pose prevOutput = rt.filter.LastOutput();
 
-	const auto applyBounded = [&](hl::Pose corrected, const IsoTransform* origin = nullptr, bool recoveringOrigin = false) {
+	const auto applyBounded = [&](hl::Pose corrected, const IsoTransform* origin = nullptr, bool recoveringOrigin = false,
+	                              bool carryOnly = false) {
+		if (!carryOnly) {
+			rt.carryOutwardPos = 0.0;
+			rt.carryOutwardRot = 0.0;
+		}
 		if (!nativeUsable) return;
 		const auto raw = HeadLockPose(toIsoPose(native));
 		if (!hl::detail::Usable(raw)) return;
@@ -719,9 +755,48 @@ protocol::PoseAdmission ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose
 		const bool basisUsable = hl::detail::Usable(basis);
 		const hl::Pose base = basisUsable ? hl::Product(basis, raw) : raw;
 		const bool baseUsable = basisUsable && hl::detail::Usable(base);
-		const bool usePrevRef = recoveringOrigin && hadPrevOutput && hl::detail::Usable(prevOutput);
-		const hl::Pose ref = usePrevRef ? prevOutput : (baseUsable ? base : raw);
+		const bool havePrev = hadPrevOutput && hl::detail::Usable(prevOutput);
+		const hl::Pose carried = hl::Product(rt.safeCorrection, raw);
+		const bool haveCarried = havePrev && hl::detail::Usable(carried);
 		const bool correctedUsable = hl::detail::Usable(corrected);
+		const auto withinLimit = [](const hl::Pose& a, const hl::Pose& b) {
+			return hl::Distance(a, b) <= hl::kMaxOutputMetres + 1e-9 && hl::Turn(a, b) <= hl::kMaxOutputRadians + 1e-9;
+		};
+		hl::Pose ref = baseUsable ? base : raw;
+		if (recoveringOrigin) {
+			const auto allowCarrySmooth = [&]() {
+				if (!carryOnly) return true;
+				if (!baseUsable || !correctedUsable) return false;
+				if (withinLimit(corrected, base)) return true;
+				if (!havePrev && !haveCarried) return false;
+				const double dist = hl::Distance(corrected, base);
+				const double ang = hl::Turn(corrected, base);
+				const double baseRefDist = haveCarried ? hl::Distance(carried, base) : hl::Distance(prevOutput, base);
+				const double baseRefTurn = haveCarried ? hl::Turn(carried, base) : hl::Turn(prevOutput, base);
+				const double stepPos = dist > hl::kMaxOutputMetres ? (dist - baseRefDist) : 0.0;
+				const double stepRot = ang > hl::kMaxOutputRadians ? (ang - baseRefTurn) : 0.0;
+				const double nextOutPos = std::fmax(0.0, rt.carryOutwardPos + stepPos);
+				const double nextOutRot = std::fmax(0.0, rt.carryOutwardRot + stepRot);
+				if (nextOutPos > 0.050 || nextOutRot > 5.0 * hl::kDeg) return false;
+				rt.carryOutwardPos = nextOutPos;
+				rt.carryOutwardRot = nextOutRot;
+				return true;
+			};
+			if (baseUsable && correctedUsable && withinLimit(corrected, base)) {
+				ref = base;
+			}
+			else if (allowCarrySmooth()) {
+				if (havePrev && correctedUsable && withinLimit(corrected, prevOutput)) {
+					ref = prevOutput;
+				}
+				else if (haveCarried && correctedUsable && withinLimit(corrected, carried)) {
+					ref = carried;
+				}
+				else if (havePrev) {
+					ref = prevOutput;
+				}
+			}
+		}
 		const double disp = correctedUsable ? hl::Distance(corrected, ref) : INFINITY;
 		const double turn = correctedUsable ? hl::Turn(corrected, ref) : INFINITY;
 		const bool limited = !baseUsable || !correctedUsable || disp > hl::kMaxOutputMetres + 1e-9 || turn > hl::kMaxOutputRadians + 1e-9;
@@ -790,6 +865,8 @@ protocol::PoseAdmission ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose
 			}
 		}
 		if (rt.filter.Identity()) rt.safeCorrection = {};
+		rt.carryOutwardPos = 0.0;
+		rt.carryOutwardRot = 0.0;
 
 		return protocol::PoseAdmission::Ready;
 	}
@@ -804,7 +881,19 @@ protocol::PoseAdmission ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose
 	in.now = seconds;
 
 	if (!exiting) {
-		trackerSnapshots[rt.trackerId].ReadIfChanged(rt.snapshot, rt.snapshotSeen);
+		trackerSnapshots[rt.trackerId].Drain(rt.snapshotSeen, [&](const TrackerSnapshot& sample) {
+			rt.snapshot = sample;
+			if (sample.qpc == 0 || !sample.healthy || !sample.calibrated) {
+				rt.filter.ClearTrackerHistory();
+			}
+			else if (QpcSeconds(now - sample.qpc) <= kHeadLockStaleSeconds &&
+			         std::fabs(QpcSeconds(now) - sample.poseSeconds) <= hl::kPairAgeSeconds) {
+				hl::Pose sampleTracker;
+				sampleTracker.q = {sample.rot[0], sample.rot[1], sample.rot[2], sample.rot[3]};
+				sampleTracker.p = {sample.pos[0], sample.pos[1], sample.pos[2]};
+				rt.filter.PushTracker(sample.poseSeconds, hl::ImpliedHmd(sampleTracker, rt.mount));
+			}
+		});
 		const TrackerSnapshot& snap = rt.snapshot;
 		const bool seen = rt.snapshotSeen != UINT32_MAX && snap.qpc != 0;
 		if (seen) {
@@ -850,14 +939,16 @@ protocol::PoseAdmission ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose
 			rt.phase = rt.filter.ExitDone() ? HeadLockPhase::Off : HeadLockPhase::Exiting;
 			rt.locked = false;
 		}
+		const bool activeRecovery = rt.filter.Pending() || rt.filter.Bridging() || rt.filter.SafetyExiting();
+		const bool carryOnly = rt.filter.ReleaseCarrying() && !activeRecovery;
+		const bool smoothRecovery = activeRecovery || carryOnly;
+		const bool originHold = step.hold == hl::Hold::OriginRecovery || step.hold == hl::Hold::OriginPending;
 		if (step.hold == hl::Hold::BadClock || step.hold == hl::Hold::BadHmd) {
 			if (nativeUsable)
-				applyBounded(hl::Product(rt.safeCorrection, HeadLockPose(toIsoPose(native))), nullptr,
-				             rt.filter.Pending() || rt.filter.Bridging());
+				applyBounded(hl::Product(rt.safeCorrection, HeadLockPose(toIsoPose(native))), nullptr, smoothRecovery, carryOnly);
 		}
-		else if (rt.filter.Pending() || rt.filter.Bridging() || step.hold == hl::Hold::OriginRecovery ||
-		         step.hold == hl::Hold::OriginPending) {
-			applyBounded(step.out, nullptr, true);
+		else if (smoothRecovery || originHold) {
+			applyBounded(step.out, nullptr, true, carryOnly && !originHold);
 		}
 		else if (!rt.filter.Identity()) {
 			const auto origin = AsIso(rt.filter.Delta()) * toIsoWorldTransform(pose);
@@ -865,19 +956,27 @@ protocol::PoseAdmission ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose
 		}
 		else {
 			rt.safeCorrection = {};
+			rt.carryOutwardPos = 0.0;
+			rt.carryOutwardRot = 0.0;
 		}
 		if (exiting && rt.filter.ExitDone()) {
 			rt.phase = HeadLockPhase::Off;
 			rt.locked = false;
+			if (!rt.desired.config.enable) {
+				rt.outputLimited = false;
+				rt.exitReason = protocol::HeadLockReasonNone;
+			}
 		}
 	}
 	else {
 		rt.filter.InvalidatePair();
 		if (nativeUsable) {
 			rt.filter.NoteUnpairedHmd(seconds);
-			if (!rt.filter.Identity() || rt.filter.Pending() || rt.filter.Bridging())
-				applyBounded(hl::Product(rt.safeCorrection, HeadLockPose(toIsoPose(native))), nullptr,
-				             rt.filter.Pending() || rt.filter.Bridging());
+			const bool activeRecovery = rt.filter.Pending() || rt.filter.Bridging() || rt.filter.SafetyExiting();
+			const bool carryOnly = rt.filter.ReleaseCarrying() && !activeRecovery;
+			const bool recovering = activeRecovery || carryOnly;
+			if (!rt.filter.Identity() || recovering)
+				applyBounded(hl::Product(rt.safeCorrection, HeadLockPose(toIsoPose(native))), nullptr, recovering, carryOnly);
 		}
 	}
 
@@ -1000,8 +1099,14 @@ void ServerTrackedDeviceProvider::HandleGetSmoothingStats(const protocol::Smooth
 	if (request.openVRID >= vr::k_unMaxTrackedDeviceCount) {
 		return;
 	}
+	SmoothingStatsSnapshot& cached = lastStatsSnapshots[request.openVRID];
 	SmoothingStatsSnapshot snapshot{};
-	spacecal::ReadSeqlockConsistent(statsLocks[request.openVRID], snapshot);
+	if (spacecal::ReadSeqlockConsistent(statsLocks[request.openVRID], snapshot)) {
+		cached = snapshot;
+	}
+	else {
+		snapshot = cached;
+	}
 	stats.active = ipcSettings.smoothingStrength > 0 && ipcDesired[request.openVRID].smooth && snapshot.filterInitialized;
 	stats.lastResult = snapshot.lastResult;
 	stats.reseeds = snapshot.reseeds;
@@ -1090,6 +1195,8 @@ void ServerTrackedDeviceProvider::SyncDeviceState(uint32_t openVRID, DeviceTrans
 	if (!desiredLocks[openVRID].ReadIfChanged(tf.desired, tf.desiredSeen)) return;
 
 	const DesiredTransform& d = tf.desired;
+	const bool wasEnabled = tf.enabled;
+	const bool wasQuashed = tf.quash;
 	tf.enabled = d.enabled;
 	tf.quash = d.quash;
 	tf.scale = d.scale;
@@ -1105,6 +1212,10 @@ void ServerTrackedDeviceProvider::SyncDeviceState(uint32_t openVRID, DeviceTrans
 	if (d.snapRotationGen != tf.snapRotationGen) {
 		tf.snapRotationGen = d.snapRotationGen;
 		tf.transform.rotation = tf.targetTransform.rotation;
+	}
+	if ((!wasEnabled && d.enabled) || (wasQuashed && !d.quash)) {
+		tf.transform = tf.targetTransform;
+		tf.hasLastPoll = false;
 	}
 	if (tf.smooth != d.smooth) {
 		tf.filter.initialized = false;

@@ -109,8 +109,7 @@ bool InstallHooks(vr::IVRDriverContext* context)
 			vr::EVRInitError error = vr::VRInitError_None;
 			void* iface = context->GetGenericInterface(version, &error);
 			if (iface && iface != context && !InstallReturnedInterface(iface, HooksFor(version))) {
-				LOG("Could not hook %s during driver startup", version);
-				return false;
+				LOG("Warning: could not hook optional interface %s during driver startup; continuing", version);
 			}
 		}
 		constexpr auto query = method_hooks::Method<0, &DetourGetGenericInterface>;

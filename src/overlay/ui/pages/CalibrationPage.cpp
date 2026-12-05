@@ -315,12 +315,18 @@ namespace {
 			const float editWidth = ImGui::CalcTextSize("Edit").x + ImGui::GetStyle().FramePadding.x * 2.0f;
 			const float avail = ImGui::GetContentRegionAvail().x;
 			const float rowRight = ImGui::GetCursorScreenPos().x + avail;
+			const auto& refSystem =
+			    CalCtx.hasSelectionBeforeCommit ? CalCtx.selectionBeforeCommit.referenceTrackingSystem : CalCtx.referenceTrackingSystem;
+			const auto& targetSystem =
+			    CalCtx.hasSelectionBeforeCommit ? CalCtx.selectionBeforeCommit.targetTrackingSystem : CalCtx.targetTrackingSystem;
+			const bool active = CalCtx.enabled;
 			char summary[192] = {};
-			std::snprintf(summary, sizeof summary, "Active: %s -> %s", GetPrettyTrackingSystemName(CalCtx.referenceTrackingSystem),
-			              GetPrettyTrackingSystemName(CalCtx.targetTrackingSystem));
+			std::snprintf(summary, sizeof summary, "%s: %s -> %s", active ? "Active" : "Saved (inactive)",
+			              GetPrettyTrackingSystemName(refSystem), GetPrettyTrackingSystemName(targetSystem));
 
 			ImGui::AlignTextToFramePadding();
-			ImGui::TextColored(ui::StatusColor(ui::NoteTone::Ok), "%s", ICON_MI_CHECK);
+			ImGui::TextColored(ui::StatusColor(active ? ui::NoteTone::Ok : ui::NoteTone::Info), "%s",
+			                   active ? ICON_MI_CHECK : ICON_MI_INFO);
 			ImGui::SameLine(0.0f, 8.0f);
 			ui::TextFit(summary, std::max(1.0f, avail - editWidth - 32.0f));
 

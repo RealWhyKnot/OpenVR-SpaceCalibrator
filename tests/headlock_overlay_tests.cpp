@@ -1014,6 +1014,94 @@ namespace {
 		CHECK(lastWide == HeadLockController::Action::Unlock);
 	}
 
+	void TestStaleConfigGenerationExitDoesNotAbortNewLock()
+	{
+		HeadLockController ctl;
+		ctl.SetMode(spacecal::CalibrationMode::HeadLock, 0.0);
+		ctl.Start();
+
+		protocol::HeadLockStatus prev{};
+		prev.state = protocol::HeadLockOff;
+		prev.reason = protocol::HeadLockReasonOutputLimit;
+		prev.configGeneration = 5;
+		ctl.NoteDriverStatus(prev, 0.5);
+
+		double now = 1.0;
+		long long batch = 0;
+		const auto lock = [&]() {
+			for (int i = 0; i < 40 && ctl.Phase() != HeadLockPhase::Locked; ++i) {
+				spacecal::HeadLockObservation o = GoodObservation();
+				now += 0.5;
+				o.time = now;
+				o.batchCount = ++batch;
+				ctl.Observe(o);
+			}
+			return ctl.Phase() == HeadLockPhase::Locked;
+		};
+
+		CHECK(lock());
+		CHECK(!ctl.TakeUnlock());
+
+		protocol::HeadLockStatus staleOff{};
+		staleOff.state = protocol::HeadLockOff;
+		staleOff.reason = protocol::HeadLockReasonOutputLimit;
+		staleOff.configGeneration = 5;
+		ctl.NoteDriverStatus(staleOff, now + 0.1);
+		CHECK(ctl.Phase() == HeadLockPhase::Locked);
+		CHECK(!ctl.TakeUnlock());
+
+		protocol::HeadLockStatus staleExiting{};
+		staleExiting.state = protocol::HeadLockExiting;
+		staleExiting.reason = protocol::HeadLockReasonMountUnverified;
+		staleExiting.configGeneration = 5;
+		ctl.NoteDriverStatus(staleExiting, now + 0.2);
+		CHECK(ctl.Phase() == HeadLockPhase::Locked);
+		CHECK(!ctl.TakeUnlock());
+
+		protocol::HeadLockStatus freshLocked{};
+		freshLocked.state = protocol::HeadLockLocked;
+		freshLocked.reason = protocol::HeadLockReasonNone;
+		freshLocked.configGeneration = 6;
+		ctl.NoteDriverStatus(freshLocked, now + 0.3);
+		CHECK(ctl.Phase() == HeadLockPhase::Locked);
+
+		protocol::HeadLockStatus freshExit{};
+		freshExit.state = protocol::HeadLockExiting;
+		freshExit.reason = protocol::HeadLockReasonOutputLimit;
+		freshExit.configGeneration = 6;
+		ctl.NoteDriverStatus(freshExit, now + 0.4);
+		CHECK(ctl.Phase() == HeadLockPhase::Handback);
+		CHECK(ctl.TakeUnlock());
+		CHECK(ctl.LastFallback() == spacecal::HeadLockFallback::OutputLimit);
+		Affine handback;
+		CHECK(ctl.TakeHandback(handback));
+
+		protocol::HeadLockStatus offGen6{};
+		offGen6.state = protocol::HeadLockOff;
+		offGen6.reason = protocol::HeadLockReasonNone;
+		offGen6.configGeneration = 6;
+		ctl.NoteDriverStatus(offGen6, now + 0.5);
+		for (int i = 0; i < 8 && ctl.HandbackActive(); ++i) {
+			spacecal::HeadLockObservation o = GoodObservation();
+			now += 0.5;
+			o.time = now;
+			o.batchCount = ++batch;
+			ctl.Observe(o);
+		}
+		CHECK(ctl.Phase() == HeadLockPhase::Engaging);
+		CHECK(lock());
+
+		protocol::HeadLockStatus freshUnverified{};
+		freshUnverified.state = protocol::HeadLockOff;
+		freshUnverified.reason = protocol::HeadLockReasonMountUnverified;
+		freshUnverified.configGeneration = 7;
+		ctl.NoteDriverStatus(freshUnverified, now + 0.1);
+		CHECK(ctl.Phase() == HeadLockPhase::Handback);
+		CHECK(ctl.TakeUnlock());
+		CHECK(ctl.LastFallback() == spacecal::HeadLockFallback::MountUnverified);
+		CHECK(!ctl.TakeHandback(handback));
+	}
+
 }
 
 int main()
@@ -1040,6 +1128,7 @@ int main()
 	TestHandbackTimesOutWithoutDriverStatus();
 	TestSettleRuleRejectsUnsettledFilters();
 	TestRestartAndRecenterDoNotCauseFallback();
+	TestStaleConfigGenerationExitDoesNotAbortNewLock();
 
 	if (failures == 0) {
 		std::printf("headlock_overlay_tests: all tests passed\n");

@@ -265,6 +265,9 @@ static bool ParseCalibration(picojson::object& obj, ProfileCalibration& cal)
 	cal.translation(2) = RequireFinite(obj, "z");
 	if (!obj["scale"].is<picojson::null>()) {
 		cal.scale = RequireFinite(obj, "scale");
+		if (cal.scale <= 0.0) {
+			throw std::runtime_error("scale must be positive");
+		}
 	}
 	LoadStandby(cal.referenceStandby, obj["reference_device"]);
 	LoadStandby(cal.targetStandby, obj["target_device"]);
@@ -457,7 +460,7 @@ static void WriteStandby(StandbyDevice& device, picojson::value& value)
 static bool CalibrationIsWritable(const CalibrationContext& ctx)
 {
 	return ctx.validProfile && ctx.calibratedRotation.allFinite() && ctx.calibratedTranslation.allFinite() &&
-	       std::isfinite(ctx.calibratedScale) && ctx.refToTargetPose.matrix().allFinite();
+	       std::isfinite(ctx.calibratedScale) && ctx.calibratedScale > 0.0 && ctx.refToTargetPose.matrix().allFinite();
 }
 
 static bool ChaperoneIsWritable(const CalibrationContext::Chaperone& chaperone)

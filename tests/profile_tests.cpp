@@ -1736,6 +1736,34 @@ namespace {
 		CHECK(ctx->stickSmoothing.sticks[1].strength == 75);
 	}
 
+	void TestNonPositiveScaleIsRejected()
+	{
+		auto saved = Fresh();
+		Fill(*saved);
+		const std::string good = Write(*saved);
+
+		for (const char* badScale : {"0", "-1", "-0.001"}) {
+			const std::string text = SetLast(good, "scale", badScale);
+			CHECK(text != good);
+			auto ctx = Fresh();
+			CHECK(Parse(*ctx, text) == Outcome::Rejected);
+			CHECK(!ctx->validProfile);
+		}
+
+		for (const double badScale : {0.0, -1.0, -0.001}) {
+			auto ctx = Fresh();
+			Fill(*ctx);
+			ctx->calibratedScale = badScale;
+			CHECK(!CalibrationIsWritable(*ctx));
+			const std::string written = Write(*ctx);
+			CHECK(IsValidJson(written));
+			auto loaded = Fresh();
+			CHECK(Parse(*loaded, written) == Outcome::Loaded);
+			CHECK(!loaded->validProfile);
+			CHECK(loaded->smoothingParams.strength == 37);
+		}
+	}
+
 }
 
 int main()
@@ -1779,6 +1807,7 @@ int main()
 	TestMountSeedSeparatesFilterFromLegacy();
 	TestClearCalibrationForgetsTheFilterMountOnly();
 	TestLegacyRemovedKeysDoNotPoisonRuntime();
+	TestNonPositiveScaleIsRejected();
 
 	if (failures == 0) {
 		std::printf("profile_tests: all tests passed\n");

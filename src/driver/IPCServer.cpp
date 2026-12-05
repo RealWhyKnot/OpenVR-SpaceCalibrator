@@ -11,6 +11,14 @@ namespace {
 
 	constexpr DWORD kPipeRetryBackoffMs = 500;
 	std::atomic<DWORD> g_lastLoggedPipeError{0};
+	thread_local bool g_inCompletionCallback = false;
+
+	struct CompletionCallbackScope
+	{
+		bool previous;
+		CompletionCallbackScope() : previous(g_inCompletionCallback) { g_inCompletionCallback = true; }
+		~CompletionCallbackScope() { g_inCompletionCallback = previous; }
+	};
 
 	void CloseListener(HANDLE pipe, OVERLAPPED& overlap, bool connectPending)
 	{
@@ -165,6 +173,10 @@ void IPCServer::ClosePipeInstance(PipeInstance* pipeInst)
 		headLockOwner = nullptr;
 		if (!stop) driver->HandleSetHeadLock(protocol::DefaultHeadLockConfig());
 	}
+	if (!g_inCompletionCallback && (CancelIoEx(pipeInst->pipe, &pipeInst->overlap) || GetLastError() == ERROR_IO_PENDING)) {
+		DWORD transferred = 0;
+		GetOverlappedResult(pipeInst->pipe, &pipeInst->overlap, &transferred, TRUE);
+	}
 	DisconnectNamedPipe(pipeInst->pipe);
 	CloseHandle(pipeInst->pipe);
 	pipes.erase(pipeInst);
@@ -304,6 +316,7 @@ bool IPCServer::CreateAndConnectInstance(OVERLAPPED& overlap, HANDLE& pipe, bool
 
 void IPCServer::CompletedReadCallback(DWORD err, DWORD bytesRead, LPOVERLAPPED overlap)
 {
+	const CompletionCallbackScope scope;
 	PipeInstance* pipeInst = (PipeInstance*)overlap;
 	BOOL success = FALSE;
 
@@ -328,6 +341,7 @@ void IPCServer::CompletedReadCallback(DWORD err, DWORD bytesRead, LPOVERLAPPED o
 
 void IPCServer::CompletedWriteCallback(DWORD err, DWORD bytesWritten, LPOVERLAPPED overlap)
 {
+	const CompletionCallbackScope scope;
 	PipeInstance* pipeInst = (PipeInstance*)overlap;
 	BOOL success = FALSE;
 

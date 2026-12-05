@@ -2178,6 +2178,310 @@ namespace {
 		delete provider;
 	}
 
+	void TestWirelessHmdTrailingTrackerLocksInDriver()
+	{
+		Harness h;
+		Rig rig(h);
+		rig.moving = true;
+		rig.questError = Iso(Axis(2.0 * kDeg, Eigen::Vector3d::UnitY()), Eigen::Vector3d(0.02, 0.0, -0.01));
+		rig.Calibrate();
+		CHECK(h.Send(MakeConfig(rig.mount)));
+
+		constexpr double kHmdOffset = -0.059;
+		constexpr double kTrackerOffset = -0.010;
+		int pairSkewAfterWarmup = 0;
+		double finalPosErr = 999.0, finalRotErr = 999.0;
+		const int totalFrames = 90 * 25;
+		for (int i = 0; i < totalFrames; ++i) {
+			const double frameNow = i * kFrame;
+			for (int sub = 0; sub < 2; ++sub) {
+				const double trkNow = frameNow + sub * (kFrame * 0.5);
+				SetTime(trkNow);
+				const double trkPoseTime = trkNow + kTrackerOffset;
+				const Iso truth = Truth(trkPoseTime, true);
+				vr::DriverPose_t tracker = BasePose();
+				tracker.poseTimeOffset = kTrackerOffset;
+				SetLocal(tracker, Inverse(rig.calibration) * truth * rig.mount);
+				h.driver->HandleDevicePoseUpdated(kTracker, tracker);
+			}
+			const double hmdNow = frameNow + kFrame * 0.75;
+			SetTime(hmdNow);
+			const double hmdPoseTime = hmdNow + kHmdOffset;
+			const Iso truth = Truth(hmdPoseTime, true);
+			vr::DriverPose_t hmd = BasePose();
+			hmd.poseTimeOffset = kHmdOffset;
+			SetLocal(hmd, rig.questError * truth);
+			h.driver->HandleDevicePoseUpdated(0, hmd);
+			if (i >= 25 && h.Status().reason == protocol::HeadLockReasonPairSkew) ++pairSkewAfterWarmup;
+			finalPosErr = PosErrMm(WorldPose(hmd), truth);
+			finalRotErr = RotErrDeg(WorldPose(hmd), truth);
+		}
+		const auto status = h.Status();
+		CHECK(pairSkewAfterWarmup == 0);
+		CHECK(status.state == protocol::HeadLockLocked);
+		CHECK(finalPosErr < 2.0);
+		CHECK(finalRotErr < 0.2);
+	}
+
+	void TestOriginPendingHeadTurnAcrossGapDoesNotTripOutputLimit()
+	{
+		{
+			Harness h;
+			Rig rig(h);
+			rig.moving = false;
+			rig.questError = Iso(Axis(4.0 * kDeg, Eigen::Vector3d::UnitY()), Eigen::Vector3d(0.025, 0.0, -0.010));
+			StartLocked(h, rig, MakeConfig(rig.mount), 12.0);
+			CHECK(h.Status().state == protocol::HeadLockLocked);
+
+			rig.questError.translation.x() += 0.12;
+			rig.Tick();
+			CHECK(h.Status().reason == protocol::HeadLockReasonOriginPending);
+
+			rig.t += kFrame;
+			SetTime(rig.t);
+			const Iso rotated = Iso(Axis(70.0 * kDeg, Eigen::Vector3d::UnitY()), Eigen::Vector3d(0.08, 0.0, 0.0)) * Truth(rig.t, false);
+			vr::DriverPose_t hmd = BasePose();
+			hmd.result = vr::TrackingResult_Running_OutOfRange;
+			SetLocal(hmd, rotated);
+			h.driver->HandleDevicePoseUpdated(0, hmd);
+
+			const auto status = h.Status();
+			CHECK(status.reason != protocol::HeadLockReasonOutputLimit);
+			CHECK(status.state != protocol::HeadLockExiting && status.state != protocol::HeadLockOff);
+		}
+		{
+			Harness h;
+			Rig rig(h);
+			rig.moving = false;
+			rig.questError = Iso{};
+			StartLocked(h, rig, MakeConfig(rig.mount), 2.0);
+			CHECK(h.Status().state == protocol::HeadLockLocked);
+
+			rig.useTrackerFault = true;
+			rig.trackerFault.poseIsValid = false;
+			rig.questError = Iso(Axis(45.0 * kDeg, Eigen::Vector3d::UnitY()), Eigen::Vector3d(0.55, 0.0, 0.0));
+			rig.Tick();
+			CHECK(h.Status().reason == protocol::HeadLockReasonOriginRecovery);
+
+			rig.t += kFrame;
+			SetTime(rig.t);
+			const Iso turned =
+			    Iso(Axis(50.0 * kDeg, Eigen::Vector3d::UnitY()), Eigen::Vector3d(0.0, 0.0, 0.0)) * rig.questError * Truth(rig.t, false);
+			vr::DriverPose_t hmd = BasePose();
+			hmd.result = vr::TrackingResult_Running_OutOfRange;
+			SetLocal(hmd, turned);
+			h.driver->HandleDevicePoseUpdated(0, hmd);
+
+			const auto status = h.Status();
+			CHECK(status.reason != protocol::HeadLockReasonOutputLimit);
+			CHECK(status.state != protocol::HeadLockExiting && status.state != protocol::HeadLockOff);
+		}
+	}
+
+	void TestLargeReleaseAndCleanExitStatusReset()
+	{
+		{
+			Harness h;
+			Rig rig(h);
+			rig.moving = false;
+			rig.questError = Iso{};
+			StartLocked(h, rig, MakeConfig(rig.mount), 2.0);
+			CHECK(h.Status().state == protocol::HeadLockLocked);
+
+			rig.trackerAlive = false;
+			rig.questError.translation.x() = 15.0;
+			Iso prev = WorldPose(rig.hmdOut);
+			double maxStepMm = 0.0;
+			for (int i = 0; i < 90 * 7; ++i) {
+				rig.Tick();
+				const Iso cur = WorldPose(rig.hmdOut);
+				maxStepMm = std::max(maxStepMm, PosErrMm(prev, cur));
+				prev = cur;
+				const auto s = h.Status();
+				CHECK(s.reason != protocol::HeadLockReasonOutputLimit);
+				CHECK(s.state != protocol::HeadLockExiting && s.state != protocol::HeadLockOff);
+			}
+			CHECK(maxStepMm < 55.0);
+
+			CHECK(h.Send(protocol::DefaultHeadLockConfig()));
+			for (int i = 0; i < 90 * 10; ++i) {
+				rig.Tick();
+				const Iso cur = WorldPose(rig.hmdOut);
+				maxStepMm = std::max(maxStepMm, PosErrMm(prev, cur));
+				prev = cur;
+				if (h.Status().state == protocol::HeadLockOff) break;
+			}
+			CHECK(maxStepMm < 55.0);
+			CHECK(h.Status().state == protocol::HeadLockOff);
+			CHECK(h.Status().reason == protocol::HeadLockReasonNone);
+		}
+		{
+			Harness h;
+			Rig rig(h);
+			rig.moving = false;
+			rig.questError = Iso{};
+			auto config = MakeConfig(rig.mount);
+			config.absorbJumps = 0;
+			config.slewPosMmPerSec = 60.0f;
+			config.tauPosSec = 0.5f;
+			StartLocked(h, rig, config, 2.0);
+
+			rig.questError.translation.x() = 0.35;
+			for (int i = 0; i < 600 && h.Status().reason != protocol::HeadLockReasonOutputLimit; ++i)
+				rig.Tick();
+			CHECK(h.Status().state == protocol::HeadLockExiting);
+			CHECK(h.Status().reason == protocol::HeadLockReasonOutputLimit);
+
+			CHECK(h.Send(protocol::DefaultHeadLockConfig()));
+			for (int i = 0; i < 600 && h.Status().state != protocol::HeadLockOff; ++i)
+				rig.Tick();
+			CHECK(h.Status().state == protocol::HeadLockOff);
+			CHECK(h.Status().reason == protocol::HeadLockReasonNone);
+
+			rig.questError = Iso{};
+			CHECK(h.Send(config));
+			rig.Run(2.0);
+			CHECK(h.Status().state == protocol::HeadLockLocked);
+			rig.questError.translation.x() = 0.35;
+			for (int i = 0; i < 600 && h.Status().reason != protocol::HeadLockReasonOutputLimit; ++i)
+				rig.Tick();
+			for (int i = 0; i < 600 && h.Status().state != protocol::HeadLockOff; ++i)
+				rig.Tick();
+			CHECK(h.Status().state == protocol::HeadLockOff);
+			CHECK(h.Status().reason == protocol::HeadLockReasonOutputLimit);
+
+			auto nextConfig = config;
+			nextConfig.slewPosMmPerSec = 55.0f;
+			rig.questError = Iso{};
+			CHECK(h.Send(nextConfig));
+			rig.Tick();
+			const auto relock = h.Status();
+			CHECK(relock.state != protocol::HeadLockOff);
+			CHECK(relock.reason != protocol::HeadLockReasonOutputLimit);
+		}
+	}
+
+	void TestReleaseCarrySafetyEnvelope()
+	{
+		{
+			Harness h;
+			Rig rig(h);
+			rig.moving = false;
+			rig.questError = Iso{};
+			StartLocked(h, rig, MakeConfig(rig.mount), 2.0);
+			CHECK(h.Status().state == protocol::HeadLockLocked);
+
+			rig.trackerAlive = false;
+			rig.questError.translation.x() = 15.0;
+			Iso prev = WorldPose(rig.hmdOut);
+			double maxStepMm = 0.0;
+			for (int i = 0; i < 90 * 6 + 10; ++i) {
+				rig.Tick();
+				const Iso cur = WorldPose(rig.hmdOut);
+				maxStepMm = std::max(maxStepMm, PosErrMm(prev, cur));
+				prev = cur;
+				CHECK(h.Status().reason != protocol::HeadLockReasonOutputLimit);
+			}
+			CHECK(PosErrMm(WorldPose(rig.hmdOut), WorldPose(rig.hmdIn)) > 1000.0);
+
+			for (int i = 0; i < 90 * 5; ++i) {
+				rig.Tick();
+				const Iso cur = WorldPose(rig.hmdOut);
+				maxStepMm = std::max(maxStepMm, PosErrMm(prev, cur));
+				prev = cur;
+				const auto s = h.Status();
+				CHECK(s.reason != protocol::HeadLockReasonOutputLimit);
+				CHECK(s.state != protocol::HeadLockExiting && s.state != protocol::HeadLockOff);
+			}
+			CHECK(maxStepMm < 55.0);
+			CHECK(PosErrMm(WorldPose(rig.hmdOut), WorldPose(rig.hmdIn)) <= hl::kMaxOutputMetres * 1000.0 + 1.0);
+		}
+		{
+			Harness h;
+			Rig rig(h);
+			rig.moving = true;
+			rig.questError = Iso{};
+			auto config = MakeConfig(rig.mount);
+			config.slewPosMmPerSec = 60.0f;
+			config.tauPosSec = 0.5f;
+			StartLocked(h, rig, config, 2.0);
+			CHECK(h.Status().state == protocol::HeadLockLocked);
+
+			rig.trackerAlive = false;
+			rig.questError.translation.x() = 15.0;
+			for (int i = 0; i < 90 * 6 + 5; ++i) {
+				rig.Tick();
+				CHECK(h.Status().reason != protocol::HeadLockReasonOutputLimit);
+			}
+			CHECK(PosErrMm(WorldPose(rig.hmdOut), WorldPose(rig.hmdIn)) > 1000.0);
+
+			rig.trackerAlive = true;
+			rig.useTrackerFault = true;
+			bool verified = false;
+			const Iso carryDelta = WorldPose(rig.hmdOut) * Inverse(WorldPose(rig.hmdIn));
+			for (int i = 0; i < 600 && h.Status().reason != protocol::HeadLockReasonOutputLimit; ++i) {
+				const auto status = h.Status();
+				if (i > 0 && (status.state == protocol::HeadLockLocked || status.state == protocol::HeadLockLocking) &&
+				    status.reason == protocol::HeadLockReasonNone) {
+					verified = true;
+				}
+				const Iso nextHmd = rig.questError * Truth(rig.t + 0.0005, rig.moving);
+				const Iso baseTarget = verified ? WorldPose(rig.hmdOut) * Inverse(WorldPose(rig.hmdIn)) * nextHmd : carryDelta * nextHmd;
+				const Iso target(baseTarget.rotation, baseTarget.translation - Eigen::Vector3d(verified ? 0.040 : 0.0, 0.0, 0.0));
+				rig.trackerFault = BasePose();
+				SetLocal(rig.trackerFault, Inverse(rig.calibration) * target * rig.mount);
+				rig.Tick();
+			}
+			CHECK(verified);
+			CHECK(h.Status().state == protocol::HeadLockExiting);
+			CHECK(h.Status().reason == protocol::HeadLockReasonOutputLimit);
+		}
+		{
+			Harness h;
+			Rig rig(h);
+			rig.moving = true;
+			rig.questError = Iso{};
+			auto config = MakeConfig(rig.mount);
+			config.slewPosMmPerSec = 60.0f;
+			config.slewRotDegPerSec = 10.0f;
+			config.tauPosSec = 0.5f;
+			config.tauRotSec = 0.5f;
+			StartLocked(h, rig, config, 2.0);
+			CHECK(h.Status().state == protocol::HeadLockLocked);
+
+			rig.trackerAlive = false;
+			rig.questError.translation.x() = 15.0;
+			for (int i = 0; i < 90 * 6 + 5; ++i) {
+				rig.Tick();
+				CHECK(h.Status().reason != protocol::HeadLockReasonOutputLimit);
+			}
+			CHECK(PosErrMm(WorldPose(rig.hmdOut), WorldPose(rig.hmdIn)) > 1000.0);
+
+			rig.trackerAlive = true;
+			rig.useTrackerFault = true;
+			const Iso carryDelta = WorldPose(rig.hmdOut) * Inverse(WorldPose(rig.hmdIn));
+			const Iso yawOffset(Axis(2.0 * kDeg, Eigen::Vector3d::UnitY()), Eigen::Vector3d::Zero());
+			bool verified = false;
+			for (int i = 0; i < 90 * 4; ++i) {
+				const auto status = h.Status();
+				if (i > 0 && (status.state == protocol::HeadLockLocked || status.state == protocol::HeadLockLocking) &&
+				    status.reason == protocol::HeadLockReasonNone) {
+					verified = true;
+				}
+				const Iso nextHmd = rig.questError * Truth(rig.t + 0.0005, rig.moving);
+				const Iso target = verified ? (yawOffset * nextHmd) : (carryDelta * nextHmd);
+				rig.trackerFault = BasePose();
+				SetLocal(rig.trackerFault, Inverse(rig.calibration) * target * rig.mount);
+				rig.Tick();
+				const auto after = h.Status();
+				CHECK(after.reason != protocol::HeadLockReasonOutputLimit);
+				CHECK(after.state != protocol::HeadLockExiting && after.state != protocol::HeadLockOff);
+			}
+			CHECK(verified);
+			CHECK(RotErrDeg(WorldPose(rig.hmdOut), WorldPose(rig.hmdIn)) > 0.5);
+		}
+	}
+
 }
 
 int main()
@@ -2251,6 +2555,10 @@ int main()
 	TestTrackerSwitchKeepsView();
 	TestStatusOverIpcStaysConsistentUnderReads();
 	TestRace();
+	TestWirelessHmdTrailingTrackerLocksInDriver();
+	TestOriginPendingHeadTurnAcrossGapDoesNotTripOutputLimit();
+	TestLargeReleaseAndCleanExitStatusReset();
+	TestReleaseCarrySafetyEnvelope();
 
 	if (failures != 0) {
 		std::printf("%d failures\n", failures);

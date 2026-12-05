@@ -28,6 +28,9 @@ namespace {
 		pose.poseIsValid = valid;
 		pose.deviceIsConnected = connected;
 		pose.result = result;
+		pose.qRotation = {1, 0, 0, 0};
+		pose.qWorldFromDriverRotation = {1, 0, 0, 0};
+		pose.qDriverFromHeadRotation = {1, 0, 0, 0};
 		return pose;
 	}
 
@@ -114,6 +117,43 @@ namespace {
 		CHECK(ClassifySamplePose(outOfRange) == SampleVerdict::Skip);
 	}
 
+	void TestZeroQuaternionIsRejected()
+	{
+		const vr::DriverPose_t healthy = MakePose(true, true, vr::TrackingResult_Running_OK);
+		CHECK(PoseIsFinite(healthy));
+		CHECK(ClassifySamplePose(healthy) == SampleVerdict::Use);
+
+		void (*const zeroSetters[])(vr::DriverPose_t&, const vr::HmdQuaternion_t&) = {
+		    [](vr::DriverPose_t& p, const vr::HmdQuaternion_t& q) { p.qRotation = q; },
+		    [](vr::DriverPose_t& p, const vr::HmdQuaternion_t& q) { p.qWorldFromDriverRotation = q; },
+		};
+		for (auto set : zeroSetters) {
+			vr::DriverPose_t zero = healthy;
+			set(zero, {0.0, 0.0, 0.0, 0.0});
+			CHECK(!PoseIsFinite(zero));
+			CHECK(ClassifySamplePose(zero) == SampleVerdict::Skip);
+
+			vr::DriverPose_t tiny = healthy;
+			set(tiny, {1e-7, 0.0, 0.0, 0.0});
+			CHECK(!PoseIsFinite(tiny));
+			CHECK(ClassifySamplePose(tiny) == SampleVerdict::Skip);
+		}
+
+		vr::DriverPose_t zeroHead = healthy;
+		zeroHead.qDriverFromHeadRotation = {0.0, 0.0, 0.0, 0.0};
+		CHECK(PoseIsFinite(zeroHead));
+		CHECK(ClassifySamplePose(zeroHead) == SampleVerdict::Use);
+
+		PoseCallbacks reference, target;
+		MatchedPoses pair;
+		protocol::DriverPoseShmem::AugmentedPose sample{};
+		sample.pose = healthy;
+		target.Push(1.0, sample);
+		sample.pose.qRotation = {0.0, 0.0, 0.0, 0.0};
+		reference.Push(1.0, sample);
+		CHECK(reference.Match(target, 1.0, pair) == PairAvailability::Gap);
+	}
+
 	void TestRuntimeOnlyTargetLoss()
 	{
 		PoseCallbacks reference, target;
@@ -180,7 +220,7 @@ namespace {
 		sample.continuityEpoch = 3;
 		target.Push(1.14, sample);
 		CHECK(reference.Match(target, 1.14, pair) == PairAvailability::Gap);
-		CHECK(reference.Match(target, 1.14, pair) == PairAvailability::Skewed);
+		CHECK(reference.Match(target, 1.14, pair) == PairAvailability::Waiting);
 		sample.referenceBasisGeneration = sample.continuityEpoch = 1;
 		reference.Push(1.14, sample);
 		CHECK(reference.Match(target, 1.14, pair) == PairAvailability::Fresh);
@@ -223,10 +263,31 @@ namespace {
 			CHECK(reference.LastTiming().rejection == PairRejection::None);
 			CHECK(reference.LastTiming().referenceTime == 1.0 && reference.LastTiming().targetTime == 1.0);
 			target.Push(1.01, sample);
-			CHECK(reference.Match(target, 1.01, pair) == PairAvailability::Skewed);
+			CHECK(reference.Match(target, 1.01, pair) == PairAvailability::Waiting);
+		}
+
+		{
+			PoseCallbacks reference, target;
+			reference.Push(1.0, sample);
+			target.Push(0.99, sample);
+			CHECK(reference.Match(target, 1.0, pair) == PairAvailability::Fresh);
+			target.Push(1.0, sample);
+			CHECK(reference.Match(target, 1.0, pair) == PairAvailability::Skewed);
 			CHECK(reference.LastTiming().rejection == PairRejection::NoReference);
 			CHECK(!reference.LastTiming().referenceCandidate);
-			CHECK(reference.LastTiming().referenceTime == 1.0 && reference.LastTiming().targetTime == 1.01);
+			CHECK(reference.LastTiming().referenceTime == 1.0 && reference.LastTiming().targetTime == 1.0);
+		}
+
+		{
+			PoseCallbacks reference, target;
+			reference.Push(0.99, sample);
+			target.Push(1.0, sample);
+			CHECK(reference.Match(target, 1.0, pair) == PairAvailability::Fresh);
+			reference.Push(0.995, sample);
+			CHECK(reference.Match(target, 1.0, pair) == PairAvailability::Skewed);
+			CHECK(reference.LastTiming().rejection == PairRejection::TargetStale);
+			CHECK(reference.LastTiming().referenceCandidate);
+			CHECK(reference.LastTiming().referenceTime == 0.995 && std::isnan(reference.LastTiming().targetTime));
 		}
 
 		{
@@ -259,6 +320,75 @@ namespace {
 			CHECK(reference.Match(target, 1.0, pair) == PairAvailability::Gap);
 			CHECK(reference.LastTiming().rejection == PairRejection::None);
 			CHECK(std::isnan(reference.LastTiming().targetTime));
+		}
+	}
+
+	void TestSymmetricAnchoringWirelessReferenceTrailingTarget()
+	{
+		protocol::DriverPoseShmem::AugmentedPose refSample{};
+		refSample.pose = MakePose(true, true, vr::TrackingResult_Running_OK);
+		refSample.pose.poseTimeOffset = -0.059;
+		protocol::DriverPoseShmem::AugmentedPose targetSample{};
+		targetSample.pose = MakePose(true, true, vr::TrackingResult_Running_OK);
+		targetSample.pose.poseTimeOffset = -0.010;
+
+		PoseCallbacks reference, target;
+		MatchedPoses pair;
+		for (int step = 0; step < 10; ++step) {
+			const double t = 1.0 + step * 0.010;
+			targetSample.pose.vecPosition[0] = t;
+			target.Push(t, targetSample);
+		}
+		int freshCount = 0;
+		double lastRefTime = -INFINITY;
+		for (int tick = 0; tick < 20; ++tick) {
+			const double now = 1.100 + tick * 0.050;
+			for (int sub = 1; sub <= 5; ++sub) {
+				const double tt = now - 0.050 + sub * 0.010;
+				targetSample.pose.vecPosition[0] = tt;
+				target.Push(tt, targetSample);
+			}
+			refSample.pose.vecPosition[0] = now;
+			reference.Push(now, refSample);
+
+			const PairAvailability avail = reference.Match(target, now, pair);
+			CHECK(avail == PairAvailability::Fresh);
+			if (avail == PairAvailability::Fresh) {
+				++freshCount;
+				CHECK(std::fabs(pair.referenceTime - pair.targetTime) <= 0.010);
+				CHECK(pair.referenceTime > lastRefTime);
+				lastRefTime = pair.referenceTime;
+			}
+			MatchedPoses latestPair;
+			CHECK(reference.MatchLatest(target, now, latestPair));
+			CHECK(std::fabs(latestPair.referenceTime - latestPair.targetTime) <= 0.010);
+		}
+		CHECK(freshCount == 20);
+
+		{
+			PoseCallbacks refLag, tgtLead;
+			refLag.Push(2.0, refSample);
+			tgtLead.Push(2.0, targetSample);
+			CHECK(refLag.Match(tgtLead, 2.0, pair) == PairAvailability::Skewed);
+			const PairTiming& timing = refLag.LastTiming();
+			CHECK(timing.rejection == PairRejection::PairDelta);
+			CHECK(timing.referenceCandidate);
+			CHECK(std::fabs(timing.referenceTime - 1.941) < 1e-9);
+			CHECK(std::fabs(timing.targetTime - 1.990) < 1e-9);
+			CHECK(timing.referenceOffset == -0.059 && timing.targetOffset == -0.010);
+		}
+
+		{
+			PoseCallbacks refLead, tgtLag;
+			for (int step = 0; step < 12; ++step) {
+				const double t = 3.0 + step * 0.010;
+				refLead.Push(t, targetSample);
+			}
+			tgtLag.Push(3.110, refSample);
+			CHECK(refLead.Match(tgtLag, 3.110, pair) == PairAvailability::Fresh);
+			CHECK(std::fabs(pair.referenceTime - pair.targetTime) <= 0.010);
+			CHECK(refLead.MatchLatest(tgtLag, 3.110, pair));
+			CHECK(std::fabs(pair.referenceTime - pair.targetTime) <= 0.010);
 		}
 	}
 
@@ -360,10 +490,12 @@ int main()
 	TestRuntimeState();
 	TestStale();
 	TestNonFinitePoseIsSkipped();
+	TestZeroQuaternionIsRejected();
 	TestRecoveryAdmission();
 	TestRuntimeOnlyTargetLoss();
 	TestPairTimingClassification();
 	TestMatchReportsRejection();
+	TestSymmetricAnchoringWirelessReferenceTrailingTarget();
 	TestPairingDiagnosticsLogsTransitionsOnly();
 	TestPairingDiagnosticsSummary();
 

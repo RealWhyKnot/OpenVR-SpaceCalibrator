@@ -96,20 +96,28 @@ namespace {
 	Sample headLockPair;
 	std::deque<Sample> suspectMountPairs;
 
+	Eigen::Quaterniond NormalizeQuat(const vr::HmdQuaternion_t& q)
+	{
+		const Eigen::Quaterniond out(q.w, q.x, q.y, q.z);
+		const double norm = out.norm();
+		if (!std::isfinite(norm) || norm <= spacecal::headlock::kMinQuatNorm) return Eigen::Quaterniond::Identity();
+		return out.normalized();
+	}
+
 	Pose ConvertPose(const vr::DriverPose_t& driverPose)
 	{
-		Eigen::Quaterniond driverToWorldQ(driverPose.qWorldFromDriverRotation.w, driverPose.qWorldFromDriverRotation.x,
-		                                  driverPose.qWorldFromDriverRotation.y, driverPose.qWorldFromDriverRotation.z);
-		Eigen::Vector3d driverToWorldV(driverPose.vecWorldFromDriverTranslation[0], driverPose.vecWorldFromDriverTranslation[1],
-		                               driverPose.vecWorldFromDriverTranslation[2]);
+		const Eigen::Quaterniond driverToWorldQ = NormalizeQuat(driverPose.qWorldFromDriverRotation);
+		const Eigen::Vector3d driverToWorldV(driverPose.vecWorldFromDriverTranslation[0], driverPose.vecWorldFromDriverTranslation[1],
+		                                     driverPose.vecWorldFromDriverTranslation[2]);
+		const Eigen::Quaterniond localQ = NormalizeQuat(driverPose.qRotation);
 
-		Eigen::Quaterniond driverRot = driverToWorldQ * Eigen::Quaterniond(driverPose.qRotation.w, driverPose.qRotation.x,
-		                                                                   driverPose.qRotation.y, driverPose.qRotation.z);
+		const Eigen::Quaterniond driverRot = (driverToWorldQ * localQ).normalized();
 
-		Eigen::Vector3d driverPos = driverToWorldV + driverToWorldQ * Eigen::Vector3d(driverPose.vecPosition[0], driverPose.vecPosition[1],
-		                                                                              driverPose.vecPosition[2]);
+		const Eigen::Vector3d driverPos =
+		    driverToWorldV +
+		    driverToWorldQ * Eigen::Vector3d(driverPose.vecPosition[0], driverPose.vecPosition[1], driverPose.vecPosition[2]);
 
-		Eigen::AffineCompact3d xform = Eigen::Translation3d(driverPos) * driverRot;
+		const Eigen::AffineCompact3d xform = Eigen::Translation3d(driverPos) * driverRot;
 
 		return Pose(xform);
 	}
@@ -327,7 +335,9 @@ namespace {
 		}
 
 		headLockPair = Sample(ConvertPose(reference), ConvertPose(target), glfwGetTime());
-		if (!headLockPair.ref.rot.allFinite() || !headLockPair.target.rot.allFinite()) return false;
+		if (!headLockPair.ref.rot.allFinite() || !headLockPair.ref.trans.allFinite() || !headLockPair.target.rot.allFinite() ||
+		    !headLockPair.target.trans.allFinite())
+			return false;
 		using spacecal::headlock::PairState;
 		const PairState previous = calibration.PairStatus();
 		const bool accepted = calibration.PushSample(headLockPair, pair.referenceTime, pair.targetTime);
@@ -383,13 +393,21 @@ static double trackingSystemCacheTime = 0.0;
 
 static void RefreshPoseHealth(CalibrationContext& ctx, double time)
 {
-	const int highest = std::max(ctx.referenceID, ctx.targetID);
+	int highest = std::max(ctx.referenceID, ctx.targetID);
+	for (int id = 0; id < (int)vr::k_unMaxTrackedDeviceCount; ++id) {
+		if (lastPoseCallbackTime[id] > 0.0 || ctx.devicePoses[id].deviceIsConnected || ctx.devicePoses[id].poseIsValid) {
+			highest = std::max(highest, id);
+		}
+	}
 	if (highest < 0) return;
 	const uint32_t count = std::min<uint32_t>((uint32_t)highest + 1, vr::k_unMaxTrackedDeviceCount);
 	vr::TrackedDevicePose_t runtimePoses[vr::k_unMaxTrackedDeviceCount] = {};
 	vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseRawAndUncalibrated, 0.0f, runtimePoses, count);
-	for (const int id : {ctx.referenceID, ctx.targetID}) {
-		if (id < 0 || id >= (int)vr::k_unMaxTrackedDeviceCount) continue;
+	for (int id = 0; id < (int)count; ++id) {
+		const bool selected = id == ctx.referenceID || id == ctx.targetID;
+		if (!selected && lastPoseCallbackTime[id] == 0.0 && !ctx.devicePoses[id].deviceIsConnected && !ctx.devicePoses[id].poseIsValid) {
+			continue;
+		}
 		vr::DriverPose_t& pose = ctx.devicePoses[id];
 		const vr::TrackedDevicePose_t& runtime = runtimePoses[id];
 		if (id == ctx.targetID)
@@ -545,7 +563,7 @@ static bool PushDriverSettings(const CalibrationContext& ctx)
 	return spacecal::SendDriverSettings(kAutomaticAlignment, ctx.smoothingParams, fingers, sticks, config, SendDriverState);
 }
 
-static void ScanAndApplyProfileImpl(CalibrationContext& ctx)
+static void ScanAndApplyProfileImpl(CalibrationContext& ctx, bool preferLerp = true)
 {
 	std::unique_ptr<char[]> buffer_array(new char[vr::k_unMaxPropertyStringSize]);
 	char* buffer = buffer_array.get();
@@ -611,12 +629,11 @@ static void ScanAndApplyProfileImpl(CalibrationContext& ctx)
 			continue;
 		}
 
+		const double scale = (std::isfinite(ctx.calibratedScale) && ctx.calibratedScale > 0.0) ? ctx.calibratedScale : 1.0;
 		protocol::Request req(protocol::RequestSetDeviceTransform);
-		req.setDeviceTransform = {id, true, VRTranslationVec(ctx.calibratedTranslation), VRRotationQuat(ctx.calibratedRotation),
-		                          ctx.calibratedScale};
-		req.setDeviceTransform.lerp = CalCtx.state == CalibrationState::Continuous || headLock.HandbackActive();
-		req.setDeviceTransform.quash =
-		    CalCtx.state == CalibrationState::Continuous && id == CalCtx.targetID && CalCtx.quashTargetInContinuous;
+		req.setDeviceTransform = {id, true, VRTranslationVec(ctx.calibratedTranslation), VRRotationQuat(ctx.calibratedRotation), scale};
+		req.setDeviceTransform.lerp = (ctx.state == CalibrationState::Continuous && preferLerp) || headLock.HandbackActive();
+		req.setDeviceTransform.quash = ctx.state == CalibrationState::Continuous && id == ctx.targetID && ctx.quashTargetInContinuous;
 		req.setDeviceTransform.smooth = deviceClass == vr::TrackedDeviceClass_GenericTracker ||
 		                                (ctx.smoothControllers && deviceClass == vr::TrackedDeviceClass_Controller);
 
@@ -633,7 +650,7 @@ static void ScanAndApplyProfileImpl(CalibrationContext& ctx)
 	}
 }
 
-void ScanAndApplyProfile(CalibrationContext& ctx)
+void ScanAndApplyProfile(CalibrationContext& ctx, bool preferLerp = true)
 {
 	if (!vr::VRSystem() || !Driver.IsConnected()) return;
 	const double now = glfwGetTime();
@@ -642,7 +659,7 @@ void ScanAndApplyProfile(CalibrationContext& ctx)
 		lastFullProfileApply = now;
 	}
 	try {
-		ScanAndApplyProfileImpl(ctx);
+		ScanAndApplyProfileImpl(ctx, preferLerp);
 	}
 	catch (const std::runtime_error& e) {
 		VRSessionDriverLost(glfwGetTime(), e.what());
@@ -788,6 +805,21 @@ void StartCalibration()
 	Metrics::WriteLogAnnotation("StartCalibration");
 }
 
+void CancelCalibration()
+{
+	if (CalCtx.state != CalibrationState::Begin && CalCtx.state != CalibrationState::Rotation &&
+	    CalCtx.state != CalibrationState::Translation) {
+		return;
+	}
+	CalCtx.state = CalibrationState::None;
+	CalCtx.RestoreSelectionBeforeCommit();
+	calibration.Clear();
+	CalCtx.failureReason.clear();
+	SetBlocker({});
+	ScanAndApplyProfile(CalCtx);
+	CalCtx.Log("Calibration cancelled\n");
+}
+
 void StartContinuousCalibration()
 {
 	Metrics::WriteDiagnosticEvent(DiagnosticKind::Lifecycle, CalCtx.calibrationMode == spacecal::CalibrationMode::HeadLock
@@ -817,9 +849,11 @@ void EndContinuousCalibration()
 {
 	headLock.Stop(glfwGetTime());
 	SetBlocker({});
-	HeadLockHandOff(CalCtx, spacecal::TakeHeadLockRelease(calibration, headLock));
 	CalCtx.state = CalibrationState::None;
 	CalCtx.RestoreSelectionBeforeCommit();
+	const auto release = spacecal::TakeHeadLockRelease(calibration, headLock);
+	HeadLockHandOff(CalCtx, release);
+	if (!release.released) ScanAndApplyProfile(CalCtx);
 	SaveProfile(CalCtx);
 	Metrics::WriteLogAnnotation("EndContinuousCalibration");
 }
@@ -1052,7 +1086,9 @@ void CalibrationTick(double time)
 	const size_t maxSamples = continuous ? kContinuousCalibrationSamples : kMaximumCalibrationSamples;
 	while (calibration.SampleCount() > maxSamples)
 		calibration.ShiftSample();
-	const bool solved = continuous ? !suspect && !verifying(headLock.Report(time)) && calibration.ApplyAutomaticFilter()
+	bool lerp = false;
+	const bool hadValidProfile = ctx.validProfile;
+	const bool solved = continuous ? !suspect && !verifying(headLock.Report(time)) && calibration.ApplyAutomaticFilter(&lerp)
 	                               : calibration.ComputeAutomaticOneshot();
 	if (continuous) {
 		ctx.Progress(static_cast<int>(calibration.SampleCount()), static_cast<int>(maxSamples));
@@ -1123,7 +1159,8 @@ void CalibrationTick(double time)
 		lastProfileSave = time;
 		SaveProfile(ctx);
 	}
-	if (!headLock.Frozen() || first) ScanAndApplyProfile(ctx);
+	const bool preferLerp = hadValidProfile || lerp;
+	if (!headLock.Frozen() || first) ScanAndApplyProfile(ctx, preferLerp);
 	SetBlocker({});
 	Metrics::NoteCalibrationGenerations(appliedCalibrationGeneration, calibration.FilterBatches(), headLock.Frozen(),
 	                                    static_cast<uint8_t>(calibration.PairStatus()));

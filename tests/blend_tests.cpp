@@ -333,6 +333,53 @@ namespace {
 		CHECK(std::fabs(pose.vecAcceleration[2] + 1.2 * 1.15) < 1e-12);
 	}
 
+	void TestSnapOnEnableAndUnquash()
+	{
+		constexpr uint32_t kEnableDev = 17;
+		const double halfAngle = 0.55;
+		protocol::SetDeviceTransform target(kEnableDev, true, vr::HmdVector3d_t{1.5, -0.4, 2.0},
+		                                    vr::HmdQuaternion_t{std::cos(halfAngle), 0.0, std::sin(halfAngle), 0.0}, 1.0);
+		target.lerp = true;
+		CHECK(g_provider.SetDeviceTransform(target));
+		const vr::DriverPose_t firstEnabled = Update(kEnableDev);
+		const Eigen::Quaterniond expectedRot(std::cos(halfAngle), 0.0, std::sin(halfAngle), 0.0);
+		const Eigen::Vector3d expectedPos = Eigen::Vector3d(1.5, -0.4, 2.0) + expectedRot._transformVector(Eigen::Vector3d(0.2, 1.1, -0.3));
+		CHECK((WorldPosition(firstEnabled) - expectedPos).norm() < 1e-9);
+
+		protocol::SetDeviceTransform nudged = target;
+		nudged.translation.v[0] = 1.60;
+		nudged.lerp = true;
+		CHECK(g_provider.SetDeviceTransform(nudged));
+		const vr::DriverPose_t blended = Update(kEnableDev);
+		const double moved = (WorldPosition(blended) - expectedPos).norm();
+		CHECK(moved > 1e-5 && moved < 0.025);
+
+		constexpr uint32_t kQuashDev = 18;
+		protocol::SetDeviceTransform initial(kQuashDev, true, vr::HmdVector3d_t{0.2, 0.1, -0.2}, vr::HmdQuaternion_t{1.0, 0.0, 0.0, 0.0},
+		                                     1.0);
+		initial.lerp = false;
+		CHECK(g_provider.SetDeviceTransform(initial));
+		Update(kQuashDev);
+
+		protocol::SetDeviceTransform quashed = initial;
+		quashed.quash = true;
+		quashed.translation = {1.2, -0.3, 0.8};
+		quashed.rotation = {std::cos(0.4), 0.0, std::sin(0.4), 0.0};
+		quashed.lerp = true;
+		CHECK(g_provider.SetDeviceTransform(quashed));
+		const vr::DriverPose_t hidden = Update(kQuashDev);
+		CHECK(hidden.vecPosition[1] > 9000.0);
+
+		protocol::SetDeviceTransform unquashed = quashed;
+		unquashed.quash = false;
+		unquashed.lerp = true;
+		CHECK(g_provider.SetDeviceTransform(unquashed));
+		const vr::DriverPose_t restored = Update(kQuashDev);
+		const Eigen::Quaterniond unquashRot(std::cos(0.4), 0.0, std::sin(0.4), 0.0);
+		const Eigen::Vector3d unquashPos = Eigen::Vector3d(1.2, -0.3, 0.8) + unquashRot._transformVector(Eigen::Vector3d(0.2, 1.1, -0.3));
+		CHECK((WorldPosition(restored) - unquashPos).norm() < 1e-9);
+	}
+
 }
 
 int main()
@@ -347,6 +394,7 @@ int main()
 	TestLinearMeterThresholdsAndHysteresis();
 	TestFrameRateInvariantBlendAndZeroQuatRejected();
 	TestScaleAppliesToVelocityAndAcceleration();
+	TestSnapOnEnableAndUnquash();
 
 	if (failures == 0) {
 		std::printf("blend_tests: all tests passed\n");

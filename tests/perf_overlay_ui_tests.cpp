@@ -469,6 +469,17 @@ void StartCalibration()
 {
 	CalCtx.state = CalibrationState::Rotation;
 }
+void CancelCalibration()
+{
+	if (CalCtx.state != CalibrationState::Begin && CalCtx.state != CalibrationState::Rotation &&
+	    CalCtx.state != CalibrationState::Translation) {
+		return;
+	}
+	CalCtx.state = CalibrationState::None;
+	CalCtx.RestoreSelectionBeforeCommit();
+	CalCtx.failureReason.clear();
+	CalCtx.activeBlocker.clear();
+}
 void RelockHeadset(bool) {}
 bool ReadDetectionPair(int, int, Sample&, double&, uint64_t&)
 {

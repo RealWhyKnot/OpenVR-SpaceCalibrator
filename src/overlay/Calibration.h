@@ -323,19 +323,6 @@ struct CalibrationContext
 
 extern CalibrationContext CalCtx;
 
-inline void CancelCalibration()
-{
-	if (CalCtx.state != CalibrationState::Begin && CalCtx.state != CalibrationState::Rotation &&
-	    CalCtx.state != CalibrationState::Translation) {
-		return;
-	}
-	CalCtx.state = CalibrationState::None;
-	CalCtx.RestoreSelectionBeforeCommit();
-	CalCtx.failureReason.clear();
-	CalCtx.activeBlocker.clear();
-	CalCtx.Log("Calibration cancelled\n");
-}
-
 inline bool CopyLiveChaperoneBounds(vr::IVRChaperoneSetup& setup, CalibrationContext::Chaperone& chaperone)
 {
 	setup.RevertWorkingCopy();
@@ -360,6 +347,7 @@ void DisconnectDriver();
 const std::vector<KnownDevice>& GetKnownDevices();
 void CalibrationTick(double time);
 void StartCalibration();
+void CancelCalibration();
 void StartContinuousCalibration();
 void EndContinuousCalibration();
 void SetCalibrationMode(spacecal::CalibrationMode mode);

@@ -309,7 +309,12 @@ namespace spacecal {
 	public:
 		void NoteDriverStatus(const protocol::HeadLockStatus& status, double now)
 		{
-			if (phase_ == HeadLockPhase::Locked &&
+			if (awaitingFreshConfigGen_ && status.configGeneration != lockGenerationFloor_) {
+				awaitingFreshConfigGen_ = false;
+			}
+			const bool staleExit = awaitingFreshConfigGen_ && status.configGeneration == lockGenerationFloor_ &&
+			                       (status.state == protocol::HeadLockOff || status.state == protocol::HeadLockExiting);
+			if (phase_ == HeadLockPhase::Locked && !staleExit &&
 			    (status.reason == protocol::HeadLockReasonOutputLimit || status.reason == protocol::HeadLockReasonMountUnverified)) {
 				const bool unverified = status.reason == protocol::HeadLockReasonMountUnverified;
 				BeginHandback(unverified ? HeadLockFallback::MountUnverified : HeadLockFallback::OutputLimit, now);
@@ -320,6 +325,8 @@ namespace spacecal {
 				statusTime_ = now;
 			status_ = status;
 			haveStatus_ = true;
+			lastConfigGen_ = status.configGeneration;
+			haveConfigGen_ = true;
 			if (phase_ == HeadLockPhase::Engaging && status.state == protocol::HeadLockExiting &&
 			    now - statusTime_ <= kStatusStaleSeconds) {
 				phase_ = HeadLockPhase::Handback;
@@ -342,6 +349,9 @@ namespace spacecal {
 		void DriverDisconnected(double now)
 		{
 			ClearDriverStatus();
+			haveConfigGen_ = false;
+			lastConfigGen_ = 0;
+			awaitingFreshConfigGen_ = false;
 			if (phase_ == HeadLockPhase::Handback) {
 				pendingUnlock_ = true;
 			}
@@ -470,6 +480,8 @@ namespace spacecal {
 			if (RelockWait(o.time) > 0.0) return Action::None;
 			lockedMount_ = o.mount;
 			phase_ = HeadLockPhase::Locked;
+			lockGenerationFloor_ = lastConfigGen_;
+			awaitingFreshConfigGen_ = haveConfigGen_;
 			slipCount_ = 0;
 			slipMm_ = 0.0;
 			slipDeg_ = 0.0;
@@ -505,6 +517,7 @@ namespace spacecal {
 			lastExit_ = now;
 			handbackStart_ = now;
 			phase_ = HeadLockPhase::Handback;
+			awaitingFreshConfigGen_ = false;
 			ClearDriverStatus();
 			status_ = {};
 			statusTime_ = -INFINITY;
@@ -604,6 +617,10 @@ namespace spacecal {
 		protocol::HeadLockStatus status_{};
 		double statusTime_ = 0.0;
 		bool haveStatus_ = false;
+		uint32_t lastConfigGen_ = 0;
+		bool haveConfigGen_ = false;
+		uint32_t lockGenerationFloor_ = 0;
+		bool awaitingFreshConfigGen_ = false;
 	};
 
 }
