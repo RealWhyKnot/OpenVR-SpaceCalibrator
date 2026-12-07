@@ -1,7 +1,4 @@
 * text=auto eol=lf
-.githooks/* text eol=lf
-.github/lint/check-shell text eol=lf
-.github/lint/pre-push-lane text eol=lf
 *.sh text eol=lf
 *.bash text eol=lf
 *.sh.tpl text eol=lf
