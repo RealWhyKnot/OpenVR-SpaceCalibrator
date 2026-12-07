@@ -1,3 +1,4 @@
+#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 
 if (Get-Process vrserver -ErrorAction SilentlyContinue) { throw 'SteamVR is running. Close it and run this script again.' }

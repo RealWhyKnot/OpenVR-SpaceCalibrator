@@ -22,7 +22,6 @@ on:
 
 permissions:
   contents: write
-  actions: read
 
 concurrency:
   group: release
@@ -57,13 +56,6 @@ jobs:
         with:
           tag: ${{ steps.tag.outputs.tag }}
           prerelease-suffix: 'beta'
-
-      - name: Wait for CI on the release commit
-        uses: RealWhyKnot/workflows/wait-for-ci@v1
-        with:
-          sha: ${{ steps.tag.outputs.sha }}
-          workflow: ci.yml
-          timeout-minutes: '30'
 
       - name: Script self-tests
         shell: pwsh

@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+#Requires -Version 7.6
 [CmdletBinding()]
 param(
 	[Parameter(Mandatory = $true)][string]$Setup,
