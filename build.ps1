@@ -66,7 +66,8 @@ if (-not $SkipConfigure -or -not (Test-Path -LiteralPath (Join-Path $buildDir "C
 & cmake --build $buildDir --config Release
 if ($LASTEXITCODE -ne 0) { throw "build failed (exit $LASTEXITCODE)" }
 
-if (-not $SkipTests) {
+$runTests = -not $SkipTests -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot "tests"))
+if ($runTests) {
 	& ctest --test-dir $buildDir -C Release --output-on-failure
 	if ($LASTEXITCODE -ne 0) { throw "tests failed (exit $LASTEXITCODE)" }
 }

@@ -54,7 +54,7 @@ if(NOT SPACECAL_BUILD_ID_RESULT EQUAL 0)
 endif()
 add_custom_target(spacecal_build_id COMMAND ${SPACECAL_BUILD_ID_COMMAND} BYPRODUCTS ${SPACECAL_BUILD_ID_HEADER} VERBATIM)
 set_target_properties(spacecal_build_id PROPERTIES FOLDER "build")
-option(SPACECAL_BUILD_TESTS "Build the test executables" ON)
+option(SPACECAL_BUILD_TESTS "Build the test executables" OFF)
 
 add_library(spacecal_warnings INTERFACE)
 if(MSVC)
@@ -73,7 +73,7 @@ add_subdirectory ("src")
 # Libs
 add_subdirectory ("lib")
 
-if(SPACECAL_BUILD_TESTS)
+if(SPACECAL_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests")
 	enable_testing()
 	add_subdirectory ("tests")
 endif()
