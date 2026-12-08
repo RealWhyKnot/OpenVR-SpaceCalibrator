@@ -35,7 +35,7 @@ cd OpenVR-SpaceCalibrator
 ./build.ps1
 ```
 
-`build.ps1` builds and runs the tests. Run `scripts/install.ps1` to register your build with SteamVR.
+`build.ps1` builds the overlay and driver. Run `scripts/install.ps1` to register your build with SteamVR.
 
 Pushing a `vYYYY.M.D.N` tag publishes a release (add `-beta` for a prerelease).
 
