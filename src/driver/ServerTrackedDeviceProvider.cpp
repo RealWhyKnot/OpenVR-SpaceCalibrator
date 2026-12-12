@@ -198,6 +198,9 @@ namespace {
 	constexpr double kHeadLockEnterDeg = 0.6;
 	constexpr double kHeadLockLeaveMm = 12.0;
 	constexpr double kHeadLockLeaveDeg = 1.2;
+	constexpr double kHeadLockMotionLatencySeconds = 0.015;
+	constexpr double kHeadLockMotionExtraMm = 18.0;
+	constexpr double kHeadLockMotionExtraDeg = 3.0;
 	constexpr double kHeadLockHoldLogThrottleSeconds = 2.0;
 	constexpr float kHeadLockAgeCapMs = 9999.0f;
 
@@ -1035,8 +1038,12 @@ protocol::PoseAdmission ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose
 	else {
 		const double mm = rt.filter.InnovationMm();
 		const double deg = rt.filter.InnovationDeg();
+		const double speedMmPerSec = rt.filter.LinearSpeedMps() * 1000.0;
+		const double speedDegPerSec = rt.filter.AngularSpeedRad() / hl::kDeg;
+		const double leaveMm = kHeadLockLeaveMm + std::fmin(kHeadLockMotionExtraMm, speedMmPerSec * kHeadLockMotionLatencySeconds);
+		const double leaveDeg = kHeadLockLeaveDeg + std::fmin(kHeadLockMotionExtraDeg, speedDegPerSec * kHeadLockMotionLatencySeconds);
 		const bool good = mm < kHeadLockEnterMm && deg < kHeadLockEnterDeg && !rt.filter.Recovering();
-		const bool bad = mm > kHeadLockLeaveMm || deg > kHeadLockLeaveDeg || rt.filter.Recovering();
+		const bool bad = mm > leaveMm || deg > leaveDeg || rt.filter.Recovering();
 		if (rt.locked ? bad : good) {
 			if (!std::isfinite(rt.lockEvidenceSince)) rt.lockEvidenceSince = seconds;
 			if (seconds - rt.lockEvidenceSince >= (rt.locked ? 0.30 : 0.20)) {

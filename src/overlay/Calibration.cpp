@@ -739,8 +739,7 @@ static void HeadLockHandOff(CalibrationContext& ctx, const spacecal::HeadLockRel
 	if (!release.released) return;
 	const auto fallback = headLock.LastFallback();
 	if (fallback == spacecal::HeadLockFallback::MountUnverified) {
-		const auto evidence = FitRigidCalibration(suspectMountPairs);
-		calibration.setRelativeTransformation(evidence.mount, evidence.score <= 1.0, false);
+		spacecal::ApplyMountUnverifiedFallback(calibration, suspectMountPairs);
 		ctx.filterMountTrusted = false;
 		if (!ctx.hasSelectionBeforeCommit) SaveProfile(ctx);
 		suspectMountPairs.clear();
