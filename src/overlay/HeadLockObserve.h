@@ -91,6 +91,20 @@ namespace spacecal {
 		return r;
 	}
 
+	inline void ApplyMountUnverifiedFallback(CalibrationCalc& calc, const std::deque<Sample>& suspectPairs)
+	{
+		const auto evidence = FitRigidCalibration(suspectPairs);
+		if (evidence.score <= 1.0) {
+			calc.setRelativeTransformation(evidence.mount, true, false);
+		}
+		else if (calc.isRelativeTransformationCalibrated()) {
+			calc.setRelativeTransformation(calc.RelativeTransformation(), true, false);
+		}
+		else {
+			calc.setRelativeTransformation(Eigen::AffineCompact3d::Identity(), false, false);
+		}
+	}
+
 	struct HeadLockTick
 	{
 		HeadLockController::Action action = HeadLockController::Action::None;

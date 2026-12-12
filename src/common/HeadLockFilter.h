@@ -636,26 +636,47 @@ namespace spacecal::headlock {
 		bool Active() const { return std::isfinite(start_); }
 		bool Expired(double time) const { return time - start_ >= 1.25; }
 
-		Result Observe(double time, const Pose& head, const Pose& impliedHead, bool close)
+		Result Observe(double time, const Pose& head, const Pose& impliedHead, bool close, double pairSkewSeconds = 0.0)
 		{
 			if (Expired(time)) return Result::Expired;
 			if (!std::isfinite(previous_) || time - previous_ > kMotionWindowSeconds) {
 				headAnchor_ = head;
 				trackerAnchor_ = impliedHead;
+				prevHead_ = head;
 				cleanSince_ = time;
 				matchedMotion_ = false;
 				suspectSince_ = INFINITY;
 			}
+			const double dt = std::isfinite(previous_) ? time - previous_ : 0.0;
+			double posTol = 0.012;
+			double rotTol = 1.5 * kDeg;
+			if (dt >= kMinStep && dt <= kMotionWindowSeconds) {
+				const double skew = std::isfinite(pairSkewSeconds) ? std::fabs(pairSkewSeconds) : 0.0;
+				const double effSkew = detail::Min(skew + 0.004, kPairSkewSeconds);
+				const double headSpeed = Distance(prevHead_, head) / dt;
+				const double headOmega = Turn(prevHead_, head) / dt;
+				posTol += detail::Min(0.012, headSpeed * effSkew);
+				rotTol += detail::Min(2.0 * kDeg, headOmega * effSkew);
+			}
+			prevHead_ = head;
 			previous_ = time;
 			const Pose headMotion = Product(Inverse(headAnchor_), head);
 			const Pose trackerMotion = Product(Inverse(trackerAnchor_), impliedHead);
 			const bool moved = Distance(headMotion, {}) >= 0.025 || Turn(headMotion, {}) >= 8.0 * kDeg;
-			const bool agrees = Distance(headMotion, trackerMotion) < 0.012 && Turn(headMotion, trackerMotion) < 1.5 * kDeg;
+			const bool agrees = Distance(headMotion, trackerMotion) < posTol && Turn(headMotion, trackerMotion) < rotTol;
 			if (moved && agrees) matchedMotion_ = true;
 			if (moved && !agrees) {
 				if (!std::isfinite(suspectSince_)) suspectSince_ = time;
 				cleanSince_ = time;
 				matchedMotion_ = false;
+				if (!reanchored_ && time - start_ <= 0.85 && time - suspectSince_ >= 0.15) {
+					headAnchor_ = head;
+					trackerAnchor_ = impliedHead;
+					cleanSince_ = time;
+					suspectSince_ = INFINITY;
+					reanchored_ = true;
+					return Result::Checking;
+				}
 				if (time - suspectSince_ >= 0.20) return Result::Suspect;
 			}
 			else {
@@ -667,9 +688,9 @@ namespace spacecal::headlock {
 		}
 
 	private:
-		Pose headAnchor_, trackerAnchor_;
+		Pose headAnchor_, trackerAnchor_, prevHead_;
 		double start_ = INFINITY, previous_ = -INFINITY, cleanSince_ = 0.0, suspectSince_ = INFINITY;
-		bool requireMotion_ = false, matchedMotion_ = false;
+		bool requireMotion_ = false, matchedMotion_ = false, reanchored_ = false;
 	};
 
 	struct Counters
@@ -792,6 +813,8 @@ namespace spacecal::headlock {
 		const Counters& Stats() const { return counters_; }
 		double InnovationMm() const { return innT_ * 1000.0; }
 		double InnovationDeg() const { return innR_ / kDeg; }
+		double AngularSpeedRad() const { return haveW_ ? detail::Norm(wSmooth_) : 0.0; }
+		double LinearSpeedMps() const { return haveW_ ? detail::Norm(vSmooth_) : 0.0; }
 		double LastPairSkewMs() const { return lastPairSkewMs_; }
 		bool HaveOutput() const { return haveOutput_; }
 		Pose LastOutput() const { return lastOutput_; }
@@ -1098,7 +1121,8 @@ namespace spacecal::headlock {
 					const bool close = rawPair.calibratedPos < 0.045 && rawPair.calibratedRot < 5.0 * kDeg;
 					const auto result = state == PairState::Duplicate
 					                        ? MountVerification::Result::Checking
-					                        : returnVerification_.Observe(clockTime_, pairedHead, rawPair.tracker, close);
+					                        : returnVerification_.Observe(clockTime_, pairedHead, rawPair.tracker, close,
+					                                                      std::fabs(rawPair.ta - rawPair.tb));
 					if (result == MountVerification::Result::Verified) {
 						returnVerification_ = {};
 						guard_.VerifyReturn(rawPair);
