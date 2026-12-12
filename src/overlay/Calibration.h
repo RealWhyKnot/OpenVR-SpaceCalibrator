@@ -356,6 +356,7 @@ spacecal::HeadLockReport GetHeadLockReport();
 void LoadChaperoneBounds();
 void ApplyChaperoneBounds();
 
+void ScanAndApplyProfile(CalibrationContext& ctx, bool preferLerp = true);
 void ApplySmoothingSettings();
 bool QuerySmoothingStats(uint32_t id, protocol::SmoothingStats& stats);
 

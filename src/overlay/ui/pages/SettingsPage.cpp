@@ -386,6 +386,7 @@ void CCal_DrawSettings()
 	                     ui::ActionKind::Destructive)) {
 		CalCtx.Clear();
 		SaveProfile(CalCtx);
+		ScanAndApplyProfile(CalCtx);
 	}
 
 	if (openPasteBounds) ImGui::OpenPopup("Paste chaperone bounds?");
@@ -417,6 +418,7 @@ void CCal_DrawSettings()
 		if (ui::ActionButton("Save profile", ui::ActionKind::Primary)) {
 			SaveProfile(CalCtx);
 			CalCtx.state = CalibrationState::None;
+			ScanAndApplyProfile(CalCtx);
 			ImGui::CloseCurrentPopup();
 		}
 		ImGui::SameLine();
@@ -426,6 +428,7 @@ void CCal_DrawSettings()
 			CalCtx.calibratedScale = editBackupScale;
 			CalCtx.state = CalibrationState::None;
 			SaveProfile(CalCtx);
+			ScanAndApplyProfile(CalCtx);
 			ImGui::CloseCurrentPopup();
 		}
 		ImGui::EndPopup();
@@ -437,6 +440,7 @@ void CCal_DrawSettings()
 		CalCtx.calibratedScale = editBackupScale;
 		CalCtx.state = CalibrationState::None;
 		SaveProfile(CalCtx);
+		ScanAndApplyProfile(CalCtx);
 	}
 
 	if (save) SaveProfile(CalCtx);
