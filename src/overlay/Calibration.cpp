@@ -651,7 +651,7 @@ static void ScanAndApplyProfileImpl(CalibrationContext& ctx, bool preferLerp = t
 	}
 }
 
-void ScanAndApplyProfile(CalibrationContext& ctx, bool preferLerp = true)
+void ScanAndApplyProfile(CalibrationContext& ctx, bool preferLerp)
 {
 	if (!vr::VRSystem() || !Driver.IsConnected()) return;
 	const double now = glfwGetTime();
