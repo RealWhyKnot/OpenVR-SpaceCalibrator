@@ -172,6 +172,7 @@ namespace jointcal {
 			jumpEvidence_ = 0;
 			batchesSinceStart_ = 0;
 			batches_ = 0;
+			lastMountCheckBatch_ = 0;
 			tPrev_ = 0;
 			estSigR_ = cfg.sigR;
 			estSigT_ = cfg.sigT;
@@ -294,6 +295,7 @@ namespace jointcal {
 			verifiedMount_ = snapshot.verifiedMount;
 			P_ = snapshot.covariance;
 			batches_ = snapshot.batches;
+			lastMountCheckBatch_ = cfg.checkEvery > 0 ? snapshot.batches - (snapshot.batches % cfg.checkEvery) : snapshot.batches;
 			trusted_ = snapshot.trusted;
 			armed_ = snapshot.armed;
 			checkingSlip_ = snapshot.checkingSlip;
@@ -538,8 +540,9 @@ namespace jointcal {
 			return true;
 		}
 
-		bool Start(It a, It b, const Vec3& up, double varTilt, bool first)
+		bool Start(It a, It b, const Vec3& up, double varTilt, bool first, bool* preservedRing = nullptr)
 		{
+			if (preservedRing) *preservedRing = false;
 			State cand = st_;
 			StaticInit(a, b, cand);
 			const Vec3 Y = Vec3::UnitY();
@@ -589,16 +592,22 @@ namespace jointcal {
 				return false;
 			}
 			const bool cleanRestart = !first && FitWindowClean(a, b, st_);
+			const bool eraseRing = !first && (!wasArmed || (sinceStart >= cfg.checkEvery && cleanRestart));
+			if (preservedRing) *preservedRing = !first && !eraseRing;
 			have_ = true;
 			hist_.clear();
 			jumpEvidence_ = 0;
 			batchesSinceStart_ = 0;
-			mountWorker_.Cancel();
-			checkingSlip_ = false;
+			if (first || eraseRing) {
+				mountWorker_.Cancel();
+				checkingSlip_ = false;
+			}
 			softLocked_ = false;
 			if (!first) {
-				++generation_;
-				if (!wasArmed || (sinceStart >= cfg.checkEvery && cleanRestart)) ring_.erase(ring_.begin(), a);
+				if (eraseRing) {
+					++generation_;
+					ring_.erase(ring_.begin(), a);
+				}
 				estSigR_ = cfg.sigR;
 				estSigT_ = cfg.sigT;
 			}
@@ -950,12 +959,19 @@ namespace jointcal {
 
 		void AdvanceMountCheck()
 		{
+			constexpr std::size_t kMinMountSamples = std::size_t{8} * static_cast<std::size_t>(FilterConfig::kBatch);
 			if (!cfg.asyncCheck && !mountWorker_.job) {
-				if (batches_ % cfg.checkEvery == 0) MountCheck();
+				if (batches_ - lastMountCheckBatch_ >= cfg.checkEvery && ring_.size() >= kMinMountSamples) {
+					lastMountCheckBatch_ = batches_;
+					MountCheck();
+				}
 				return;
 			}
 			if (!mountWorker_.job) {
-				if (batches_ % cfg.checkEvery == 0) LaunchRung(0);
+				if (batches_ - lastMountCheckBatch_ >= cfg.checkEvery && ring_.size() >= kMinMountSamples) {
+					lastMountCheckBatch_ = batches_;
+					LaunchRung(0);
+				}
 				return;
 			}
 			if (replayMountTiming_) {
@@ -1055,9 +1071,11 @@ namespace jointcal {
 					const int w = cfg.wins[fired];
 					const Vec3 up = st_.Rc.transpose() * Vec3::UnitY();
 					const double vt = std::max(P_(0, 0), P_(2, 2)) + cfg.sigTiltStep * cfg.sigTiltStep;
-					if (Start(b - static_cast<Off>(w) * kBatchOff, b, up, vt, false)) {
+					bool preservedRing = false;
+					if (Start(b - static_cast<Off>(w) * kBatchOff, b, up, vt, false, &preservedRing)) {
 						ev_ = {FilterEvent::Jump, w, firedStat};
 						armed_ = true;
+						if (preservedRing) AdvanceMountCheck();
 						return;
 					}
 				}
@@ -1098,6 +1116,7 @@ namespace jointcal {
 		int jumpEvidence_ = 0;
 		int batchesSinceStart_ = 0;
 		long long batches_ = 0;
+		long long lastMountCheckBatch_ = 0;
 		MountConsumption mountConsumption_, replayMountConsumption_;
 		bool replayMountTiming_ = false;
 		double tPrev_ = 0;
