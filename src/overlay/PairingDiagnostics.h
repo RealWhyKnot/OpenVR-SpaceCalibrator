@@ -27,7 +27,9 @@ namespace spacecal {
 				case PairAvailability::Fresh: ++accepted; break;
 				case PairAvailability::Gap: ++gap; break;
 				case PairAvailability::Waiting: ++waiting; break;
-				case PairAvailability::Skewed: ++rejected[static_cast<size_t>(rejection)]; break;
+				case PairAvailability::Skewed:
+					if (rejection > PairRejection::None && rejection < PairRejection::Count) ++rejected[static_cast<size_t>(rejection)];
+					break;
 			}
 		}
 
@@ -90,6 +92,62 @@ namespace spacecal {
 		line += tail;
 		return line;
 	}
+
+	class SteadyPairing
+	{
+	public:
+		bool Note(double now, PairAvailability availability, const PairTiming& timing)
+		{
+			if (!std::isfinite(windowStart_)) windowStart_ = lastFresh_ = now;
+			if (availability == PairAvailability::Gap && inGap_) return false;
+			if (availability == PairAvailability::Gap) inGap_ = true;
+			if (availability == PairAvailability::Fresh) {
+				lastFresh_ = now;
+				inGap_ = false;
+			}
+			window_.Add(availability, timing.rejection);
+			if (availability != PairAvailability::Skewed) return false;
+			if (std::isfinite(timing.referenceTime) && std::isfinite(timing.targetTime))
+				worstSkewMs_ = (std::max)(worstSkewMs_, std::fabs(timing.referenceTime - timing.targetTime) * 1000.0);
+			if (loggedSkew_) return false;
+			loggedSkew_ = true;
+			return true;
+		}
+
+		bool Stalled(double now) const { return now - lastFresh_ >= 5.0; }
+
+		std::string Summary(double now)
+		{
+			const double elapsed = now - windowStart_;
+			if (!std::isfinite(elapsed) || elapsed < 60.0) return {};
+			std::string summary;
+			const auto skewed = window_.RejectedTotal();
+			if (skewed || window_.gap) {
+				char line[220];
+				snprintf(line, sizeof line, "Pose pairs over %.0f s, %u fresh, %u gap%s, %u skewed", elapsed, window_.accepted, window_.gap,
+				         window_.gap == 1 ? "" : "s", skewed);
+				summary = line;
+				if (skewed) {
+					const auto count = [&](PairRejection reason) {
+						return window_.rejected[static_cast<size_t>(reason)];
+					};
+					snprintf(line, sizeof line, " (%u over %.0f ms, %u no reference, %u stale reference, %u stale target), worst %.1f ms",
+					         count(PairRejection::PairDelta), headlock::kPairSkewSeconds * 1000.0, count(PairRejection::NoReference),
+					         count(PairRejection::ReferenceStale), count(PairRejection::TargetStale), worstSkewMs_);
+					summary += line;
+				}
+			}
+			window_ = {};
+			worstSkewMs_ = 0.0;
+			windowStart_ = now;
+			return summary;
+		}
+
+	private:
+		PairingCounts window_;
+		double windowStart_ = NAN, lastFresh_ = NAN, worstSkewMs_ = 0.0;
+		bool loggedSkew_ = false, inGap_ = false;
+	};
 
 	class PairingDiagnostics
 	{

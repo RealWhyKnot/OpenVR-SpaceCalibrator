@@ -16,8 +16,6 @@ namespace Metrics {
 		Lifecycle,
 		Handshake,
 		Blocker,
-		HeadLock,
-		HeadLockDriver,
 		Settings,
 		Pairing,
 		PairingSummary,
@@ -100,6 +98,8 @@ namespace Metrics {
 	class HeadLockLog
 	{
 	public:
+		const protocol::HeadLockStatus& Last() const { return last_; }
+
 		HeadLockLogDecision Observe(const protocol::HeadLockStatus& status, double time)
 		{
 			const auto ordinary = [](uint8_t state) {
@@ -116,7 +116,10 @@ namespace Metrics {
 			holdPending_ |= holdChanged || status.holds != last_.holds || status.flyawayRejects != last_.flyawayRejects;
 			const bool flushHold = holdPending_ && time - lastHoldFlush_ >= 1.0;
 			const bool lifecycle = changed && !holdChanged && (!ordinary(status.state) || !ordinary(last_.state));
-			const bool immediate = lifecycle || flushOrdinary || status.rebaseGeneration != last_.rebaseGeneration || flushHold;
+			const bool critical =
+			    changed && (status.reason == protocol::HeadLockReasonOutputLimit ||
+				            status.reason == protocol::HeadLockReasonMountUnverified || status.state == protocol::HeadLockExiting);
+			const bool immediate = critical || lifecycle || flushOrdinary || status.rebaseGeneration != last_.rebaseGeneration || flushHold;
 			const bool summary = ordinary(status.state) && time - lastSummary_ >= 30.0;
 			last_ = status;
 			if (ordinaryPending_ && immediate) {
@@ -145,6 +148,8 @@ namespace Metrics {
 		bool ordinaryPending_ = false;
 	};
 
+	void ResetHeadLockStatus();
+	void AppendHeadLockTelemetry(std::string& line);
 	void NoteHeadLockStatus(const protocol::HeadLockStatus& status, double time);
 	void NoteCalibrationGenerations(uint64_t applied, long long shadow, bool frozen, uint8_t pairState);
 
