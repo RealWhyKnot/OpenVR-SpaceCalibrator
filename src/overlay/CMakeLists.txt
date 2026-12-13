@@ -45,6 +45,7 @@ set(CALIBRATION_REPLAY_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/CalibrationCalc.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/CalibrationValidity.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/CalibrationMetrics.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/CalibrationReplay.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/CalibrationRecording.cpp)
 list(REMOVE_ITEM SOURCES_API ${CALIBRATION_REPLAY_SOURCES})
 add_library(calibration_replay_support STATIC ${CALIBRATION_REPLAY_SOURCES})

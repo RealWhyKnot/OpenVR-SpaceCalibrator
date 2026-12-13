@@ -5,14 +5,17 @@
 #include <iosfwd>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace calrec {
 
-	inline constexpr int kFormatVersion = 1;
+	inline constexpr std::string_view kFormatHeader = "spacecal-replay 1";
 
 	struct SolveOutcome
 	{
+		static SolveOutcome Capture(const CalibrationCalc& calc, bool returned, bool lerp);
+
 		bool returned = false;
 		bool lerp = false;
 		bool valid = false;

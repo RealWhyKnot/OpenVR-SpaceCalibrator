@@ -1,5 +1,4 @@
 #include "CalibrationCalc.h"
-#include "Calibration.h"
 #include "CalibrationJoint.h"
 #include "CalibrationMath.h"
 #include "CalibrationMetrics.h"
@@ -197,11 +196,11 @@ void CalibrationCalc::AdvancePairTime(double time)
 	if (time < m_rebaseDeadline) return;
 
 	const bool cleanNonHeld =
-	    m_filterHeld == 0 && m_rebaseCleanApplies >= kFilterConfirmBatches && m_filter.LastBatchOk() && m_filter.HasCalibration();
+	    m_filterHeld == 0 && m_rebase.cleanApplies >= kFilterConfirmBatches && m_filter.LastBatchOk() && m_filter.HasCalibration();
 	const bool settledCandidateReady =
 	    m_filterAge >= kFilterConfirmBatches && m_filter.LastBatchOk() && m_filter.HasCalibration() &&
-	    (m_rebaseJumpRestarted || m_rebaseMountReplaced ||
-		 (!m_filter.CheckingSlip() && !m_filter.MountCheckPending() && m_rebaseStableBatches >= kFilterConfirmBatches));
+	    (m_rebase.jumpRestarted || m_rebase.mountReplaced ||
+		 (!m_filter.CheckingSlip() && !m_filter.MountCheckPending() && m_rebase.stableBatches >= kFilterConfirmBatches));
 	bool settledRecovery = false;
 	if (settledCandidateReady) {
 		const jointcal::State& state = m_filter.Get();
@@ -212,7 +211,7 @@ void CalibrationCalc::AdvancePairTime(double time)
 		Eigen::Vector3d posOffset = Eigen::Vector3d::Zero();
 		if (ValidateCalibration(candidate, &error, &posOffset, nullptr, true) && error <= kFilterHoldMetres) {
 			const double mountDiff = m_relativePosCalibrated ? (posOffset - m_refToTargetPose.translation()).norm() : 0.0;
-			const bool mountConsistent = m_rebaseJumpRestarted || m_rebaseMountReplaced || !m_relativePosCalibrated ||
+			const bool mountConsistent = m_rebase.jumpRestarted || m_rebase.mountReplaced || !m_relativePosCalibrated ||
 			                             m_filter.HasRecoveryWindow() || mountDiff <= kFilterHoldMetres ||
 			                             (m_filter.HasMountCheckWindow() && error <= 0.008 && mountDiff <= 0.030);
 			if (mountConsistent) settledRecovery = true;
@@ -281,32 +280,16 @@ void CalibrationCalc::BeginRebaseRecovery()
 	m_filterHeld = 0;
 	m_recoveringRebase = engine == ContinuousEngine::Filter && m_isValid;
 	m_rebaseDeadline = 0.0;
-	m_rebaseJumpRestarted = false;
-	m_rebaseMountReplaced = false;
-	m_rebaseCleanApplies = 0;
-	m_hasRebaseCandidate = false;
-	m_rebaseStableBatches = 0;
-	if (m_recoveringRebase) {
-		if (!m_hasRebaseAnchor) {
-			m_rebaseAnchor = m_estimatedTransformation;
-			m_hasRebaseAnchor = true;
-		}
-	}
-	else {
-		m_hasRebaseAnchor = false;
-	}
+	const auto previousAnchor = m_rebase.anchor;
+	m_rebase = {};
+	if (m_recoveringRebase) m_rebase.anchor = previousAnchor.value_or(m_estimatedTransformation);
 }
 
 void CalibrationCalc::ClearRebaseRecovery()
 {
 	m_recoveringRebase = false;
 	m_rebaseDeadline = 0.0;
-	m_hasRebaseAnchor = false;
-	m_rebaseJumpRestarted = false;
-	m_rebaseMountReplaced = false;
-	m_rebaseCleanApplies = 0;
-	m_hasRebaseCandidate = false;
-	m_rebaseStableBatches = 0;
+	m_rebase = {};
 }
 
 void CalibrationCalc::Clear()
@@ -347,7 +330,7 @@ CalibrationCalc::FilterContinuity CalibrationCalc::GetFilterContinuity() const
 	return {m_pairGuard.Checkpoint(), m_guardMount,         m_driverBasis, m_pairStatus,
 	        m_lastPairTime,           m_filterBatches,      m_filterAge,   m_filterHeld,
 	        m_guardMountSet,          m_waitForDriverBasis, m_filterFresh, m_recoveringRebase,
-	        m_driverBasisDeadline,    m_rebaseDeadline};
+	        m_driverBasisDeadline,    m_rebaseDeadline,     m_rebase};
 }
 
 void CalibrationCalc::RestoreFilterContinuity(const FilterContinuity& continuity)
@@ -367,13 +350,8 @@ void CalibrationCalc::RestoreFilterContinuity(const FilterContinuity& continuity
 	m_filterFresh = continuity.fresh;
 	m_recoveringRebase = continuity.recoveringRebase;
 	m_rebaseDeadline = continuity.rebaseDeadline;
-	m_hasRebaseAnchor = m_recoveringRebase && m_isValid;
-	if (m_hasRebaseAnchor) m_rebaseAnchor = m_estimatedTransformation;
-	m_rebaseJumpRestarted = false;
-	m_rebaseMountReplaced = false;
-	m_rebaseCleanApplies = 0;
-	m_hasRebaseCandidate = false;
-	m_rebaseStableBatches = 0;
+	m_rebase = continuity.rebase;
+	if (m_recoveringRebase && m_isValid && !m_rebase.anchor) m_rebase.anchor = m_estimatedTransformation;
 	ResetQuarantineTracking();
 }
 
@@ -461,7 +439,7 @@ void CalibrationCalc::FeedFilter(const Sample& sample)
 	if (event.kind == jointcal::FilterEvent::Start || event.kind == jointcal::FilterEvent::Jump) {
 		m_filterAge = 0;
 		if (event.kind == jointcal::FilterEvent::Jump) {
-			if (m_recoveringRebase) m_rebaseJumpRestarted = true;
+			if (m_recoveringRebase) m_rebase.jumpRestarted = true;
 			const size_t keep = std::min(m_samples.size(), static_cast<size_t>(std::max(event.window, 1)) * jointcal::FilterConfig::kBatch);
 			while (m_samples.size() > keep)
 				m_samples.pop_front();
@@ -473,7 +451,7 @@ void CalibrationCalc::FeedFilter(const Sample& sample)
 	if (event.kind == jointcal::FilterEvent::MountReplace || event.kind == jointcal::FilterEvent::MountConfirm) {
 		if (event.kind == jointcal::FilterEvent::MountReplace) {
 			m_pairGuard.Reseed();
-			if (m_recoveringRebase) m_rebaseMountReplaced = true;
+			if (m_recoveringRebase) m_rebase.mountReplaced = true;
 		}
 		m_guardMount = FilterPose(m_filter.Get().Rx, m_filter.Get().x);
 		m_guardMountSet = true;
@@ -484,25 +462,26 @@ void CalibrationCalc::FeedFilter(const Sample& sample)
 		candidate.linear() = state.Rc;
 		candidate.translation() = state.tc;
 		if (candidate.matrix().allFinite()) {
-			if (m_hasRebaseCandidate && sample.target.trans.allFinite()) {
-				const double stepMove = (candidate * sample.target.trans - m_lastRebaseCandidate * sample.target.trans).norm();
-				const double stepTurn = Eigen::AngleAxisd(candidate.linear() * m_lastRebaseCandidate.linear().transpose()).angle();
+			if (m_rebase.candidate && sample.target.trans.allFinite()) {
+				const double stepMove = (candidate * sample.target.trans - *m_rebase.candidate * sample.target.trans).norm();
+				const double stepTurn = Eigen::AngleAxisd(candidate.linear() * m_rebase.candidate->linear().transpose()).angle();
 				constexpr double kSettleMoveMetres = 0.002;
 				constexpr double kSettleTurnRadians = 0.15 * EIGEN_PI / 180.0;
-				if (stepMove <= kSettleMoveMetres && stepTurn <= kSettleTurnRadians)
-					++m_rebaseStableBatches;
-				else
-					m_rebaseStableBatches = 0;
+				if (stepMove <= kSettleMoveMetres && stepTurn <= kSettleTurnRadians) {
+					if (m_rebase.stableBatches < kFilterConfirmBatches) ++m_rebase.stableBatches;
+				}
+				else {
+					m_rebase.stableBatches = 0;
+				}
 			}
 			else {
-				m_rebaseStableBatches = 0;
+				m_rebase.stableBatches = 0;
 			}
-			m_lastRebaseCandidate = candidate;
-			m_hasRebaseCandidate = true;
+			m_rebase.candidate = candidate;
 		}
 		else {
-			m_hasRebaseCandidate = false;
-			m_rebaseStableBatches = 0;
+			m_rebase.candidate.reset();
+			m_rebase.stableBatches = 0;
 		}
 	}
 	AnnotateFilterEvent(event);
@@ -587,7 +566,7 @@ bool CalibrationCalc::RebaseCorrectionIsSafe(const Eigen::AffineCompact3d& calib
 	if (!sample.valid) return false;
 	const Eigen::Vector3d eye =
 	    sample.target.trans - sample.target.rot * (m_refToTargetPose.linear().transpose() * m_refToTargetPose.translation());
-	const Eigen::AffineCompact3d& anchor = m_hasRebaseAnchor ? m_rebaseAnchor : m_estimatedTransformation;
+	const Eigen::AffineCompact3d& anchor = m_rebase.anchor ? *m_rebase.anchor : m_estimatedTransformation;
 	const double moved = (calibration * eye - anchor * eye).norm();
 	const double turned = Eigen::AngleAxisd(calibration.linear() * anchor.linear().transpose()).angle();
 	if (movedOut) *movedOut = moved;
@@ -615,7 +594,7 @@ CalibrationCalc::FilterOutcome CalibrationCalc::ApplyFilter(bool& lerp)
 	double turned = 0.0;
 	if (m_recoveringRebase && !RebaseCorrectionIsSafe(calibration, &moved, &turned)) {
 		++m_filterHeld;
-		m_rebaseCleanApplies = 0;
+		m_rebase.cleanApplies = 0;
 		NoteFilterHold("rebase-anchor", moved * 1000.0, turned * 180.0 / EIGEN_PI, NAN);
 		return FilterOutcome::Held;
 	}
@@ -640,11 +619,11 @@ CalibrationCalc::FilterOutcome CalibrationCalc::ApplyFilter(bool& lerp)
 	}
 	if (m_recoveringRebase) {
 		const bool highRms = error > kFilterHoldMetres;
-		const bool mountJump = !m_rebaseJumpRestarted && !m_rebaseMountReplaced && m_relativePosCalibrated &&
+		const bool mountJump = !m_rebase.jumpRestarted && !m_rebase.mountReplaced && m_relativePosCalibrated &&
 		                       (posOffset - m_refToTargetPose.translation()).norm() > kFilterHoldMetres;
 		if (highRms || mountJump) {
 			++m_filterHeld;
-			m_rebaseCleanApplies = 0;
+			m_rebase.cleanApplies = 0;
 			NoteFilterHold(highRms ? "rebase-rms" : "rebase-mount", moved * 1000.0, turned * 180.0 / EIGEN_PI, error * 1000.0);
 			return FilterOutcome::Held;
 		}
@@ -663,7 +642,7 @@ CalibrationCalc::FilterOutcome CalibrationCalc::ApplyFilter(bool& lerp)
 	m_lastLegacyFallbackLogTime = -INFINITY;
 	m_filterHeld = 0;
 	if (m_recoveringRebase) {
-		++m_rebaseCleanApplies;
+		if (m_rebase.cleanApplies < kFilterConfirmBatches) ++m_rebase.cleanApplies;
 		if (m_filter.HasRecoveryWindow()) ClearRebaseRecovery();
 	}
 	lerp = m_isValid;
@@ -1386,7 +1365,6 @@ bool CalibrationCalc::ComputeOneshotImpl(const bool ignoreOutliers)
 	}
 	else {
 		NoteRejection(SolveRejection::FailedValidation, error, 0.0);
-		CalCtx.Log("Not updating: Low-quality calibration result\n");
 		return false;
 	}
 }
@@ -1537,16 +1515,6 @@ bool CalibrationCalc::ComputeLegacyIncremental(bool& lerp, double relPoseMaxErro
 	if (newCalibrationValid) {
 		lerp = m_isValid;
 		m_relativePosCalibrated = m_relativePosCalibrated || newError < 0.005;
-		if (!m_isValid) {
-			CalCtx.Log("Applying initial transformation...");
-		}
-		else if (m_relativePosCalibrated) {
-			CalCtx.Log("Applying updated transformation...");
-		}
-		else {
-			CalCtx.Log("Applying temporary transformation...");
-		}
-
 		m_isValid = true;
 		m_lastApplyFromFilter = false;
 		m_estimatedTransformation = calibration;

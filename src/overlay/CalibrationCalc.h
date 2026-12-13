@@ -9,6 +9,7 @@
 #include <vector>
 #include <deque>
 #include <iostream>
+#include <optional>
 
 class CalibrationCalc;
 
@@ -64,6 +65,13 @@ public:
 		double axisVariance = 0.0;
 	};
 
+	struct RebaseProgress
+	{
+		std::optional<Eigen::AffineCompact3d> anchor, candidate;
+		bool jumpRestarted = false, mountReplaced = false;
+		int cleanApplies = 0, stableBatches = 0;
+	};
+
 	struct FilterContinuity
 	{
 		spacecal::headlock::PairGuardState guard;
@@ -74,6 +82,7 @@ public:
 		int age = 0, held = 0;
 		bool guardMountSet = false, waitForDriverBasis = false, fresh = false, recoveringRebase = false;
 		double driverBasisDeadline = 0.0, rebaseDeadline = 0.0;
+		RebaseProgress rebase;
 	};
 
 	bool enableStaticRecalibration;
@@ -94,11 +103,11 @@ public:
 		m_estimatedTransformation = state.transformation;
 		m_axisVariance = state.axisVariance;
 		m_lastApplyFromFilter = state.valid && FilterActive();
-		if (m_hasRebaseAnchor) {
+		if (m_rebase.anchor) {
 			if (state.valid)
-				m_rebaseAnchor = state.transformation;
+				m_rebase.anchor = state.transformation;
 			else
-				m_hasRebaseAnchor = false;
+				m_rebase.anchor.reset();
 		}
 	}
 
@@ -252,14 +261,7 @@ private:
 	bool m_filterFresh = false;
 	bool m_recoveringRebase = false;
 	double m_rebaseDeadline = 0.0;
-	Eigen::AffineCompact3d m_rebaseAnchor = Eigen::AffineCompact3d::Identity();
-	bool m_hasRebaseAnchor = false;
-	bool m_rebaseJumpRestarted = false;
-	bool m_rebaseMountReplaced = false;
-	int m_rebaseCleanApplies = 0;
-	Eigen::AffineCompact3d m_lastRebaseCandidate = Eigen::AffineCompact3d::Identity();
-	bool m_hasRebaseCandidate = false;
-	int m_rebaseStableBatches = 0;
+	RebaseProgress m_rebase;
 	static constexpr double kRebaseRecoverySeconds = 5.0;
 	int m_filterAge = 0;
 	int m_filterHeld = 0;
