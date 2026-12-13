@@ -1,8 +1,8 @@
 #include "stdafx.h"
 #include "LegacyInstall.h"
 #include "UninstallHelperScript.h"
+#include "VRSession.h"
 
-#include <openvr.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <sddl.h>
@@ -159,12 +159,11 @@ LegacyInstallInfo DetectLegacyInstalls()
 		const fs::path root = KnownFolder(*folder);
 		if (!root.empty()) addDirectory(root / L"SpaceCalibrator", info.programFilesDirs);
 	}
-	char runtime[MAX_PATH] = {};
-	unsigned runtimeLength = 0;
-	if (vr::VR_GetRuntimePath(runtime, MAX_PATH, &runtimeLength)) {
+	const auto runtime = OpenVRRuntimePath();
+	if (!runtime.empty()) {
+		const fs::path root(std::u8string_view(reinterpret_cast<const char8_t*>(runtime.data()), runtime.size()));
 		for (const auto* name : {"01spacecalibrator", "000spacecalibrator"})
-			addDirectory(fs::path(std::u8string_view(reinterpret_cast<const char8_t*>(runtime))) / "drivers" / name,
-			             info.runtimeDriverDirs);
+			addDirectory(root / "drivers" / name, info.runtimeDriverDirs);
 	}
 	DWORD installed = 0;
 	info.steamAppInstalled =
