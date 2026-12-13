@@ -46,26 +46,7 @@ static double lastProfileSave = -1.0e9;
 static double lastCalibrationStallLog = -1.0e9;
 static constexpr double kFullProfileApplySeconds = 30.0;
 static constexpr double kCalibrationStallLogSeconds = 5.0;
-static constexpr double kSteadySkewSummarySeconds = 60.0;
-static constexpr double kSteadySkewStallSeconds = 5.0;
-static constexpr double kHeadLockFlapCooldownSeconds = 1.0;
-
-struct SteadySkewStats
-{
-	uint32_t pairDelta = 0;
-	uint32_t noReference = 0;
-	uint32_t refStale = 0;
-	uint32_t targetStale = 0;
-	uint32_t fresh = 0;
-	double worstSkewMs = 0.0;
-	double windowStart = -1.0e9;
-	double lastFreshTime = -1.0e9;
-	bool firstLogged = false;
-};
-static SteadySkewStats steadySkew;
-static protocol::HeadLockStatus lastHeadLockDriverStatus{};
-static bool haveLastHeadLockDriverStatus = false;
-static double lastOrdinaryHeadLockEvent = -1.0e9;
+static spacecal::SteadyPairing steadyPairing;
 
 namespace {
 	using DiagnosticKind = Metrics::DiagnosticKind;
@@ -172,62 +153,17 @@ namespace {
 		return kFailureSamplesMismatch;
 	}
 
-	std::string FormatHeadLockTelemetry(const protocol::HeadLockStatus& status)
-	{
-		char buf[160];
-		snprintf(buf, sizeof buf, "inn=%.1fmm/%.2fdeg delta=%.1fmm/%.2fdeg rebase=%.1fmm/%.2fdeg age=%.0fms", status.innovationMm,
-		         status.innovationDeg, status.deltaMm, status.deltaDeg, status.rebaseMm, status.rebaseDeg, status.trackerAgeMs);
-		return buf;
-	}
-
 	void NotePairing(const CalibrationContext& ctx, double now, spacecal::PairAvailability availability, const spacecal::PairTiming& timing)
 	{
 		if (ctx.state == CalibrationState::Continuous && ctx.hasAppliedCalibrationResult) {
-			if (steadySkew.windowStart < -1.0e8) {
-				steadySkew.windowStart = now;
-				steadySkew.lastFreshTime = now;
+			if (steadyPairing.Note(now, availability, timing)) {
+				Metrics::WriteDiagnosticEvent(DiagnosticKind::Pairing,
+				                              spacecal::DescribePairTiming(timing, ctx.referenceStandby.serial, ctx.targetStandby.serial));
 			}
-			if (availability == spacecal::PairAvailability::Fresh) {
-				++steadySkew.fresh;
-				steadySkew.lastFreshTime = now;
-			}
-			else if (availability == spacecal::PairAvailability::Skewed) {
-				switch (timing.rejection) {
-					case spacecal::PairRejection::PairDelta: ++steadySkew.pairDelta; break;
-					case spacecal::PairRejection::NoReference: ++steadySkew.noReference; break;
-					case spacecal::PairRejection::ReferenceStale: ++steadySkew.refStale; break;
-					case spacecal::PairRejection::TargetStale: ++steadySkew.targetStale; break;
-					case spacecal::PairRejection::None:
-					case spacecal::PairRejection::Count: break;
-				}
-				if (std::isfinite(timing.referenceTime) && std::isfinite(timing.targetTime)) {
-					steadySkew.worstSkewMs = std::max(steadySkew.worstSkewMs, std::fabs(timing.referenceTime - timing.targetTime) * 1000.0);
-				}
-				if (!steadySkew.firstLogged) {
-					steadySkew.firstLogged = true;
-					Metrics::WriteDiagnosticEvent(DiagnosticKind::Pairing, spacecal::DescribePairTiming(timing, ctx.referenceStandby.serial,
-					                                                                                    ctx.targetStandby.serial));
-				}
-			}
-			if (now - steadySkew.windowStart >= kSteadySkewSummarySeconds) {
-				const uint32_t skewed = steadySkew.pairDelta + steadySkew.noReference + steadySkew.refStale + steadySkew.targetStale;
-				if (skewed > 0) {
-					char line[220];
-					snprintf(line, sizeof line,
-					         "Pair skew summary (60s): %u skewed (%u delta>25ms, %u no-ref, %u ref-stale, %u tgt-stale) / %u fresh, "
-					         "worst %.1f ms",
-					         skewed, steadySkew.pairDelta, steadySkew.noReference, steadySkew.refStale, steadySkew.targetStale,
-					         steadySkew.fresh, steadySkew.worstSkewMs);
-					Metrics::WriteDiagnosticEvent(DiagnosticKind::PairingSummary, line);
-					Metrics::WriteLogAnnotation(line);
-				}
-				steadySkew.pairDelta = 0;
-				steadySkew.noReference = 0;
-				steadySkew.refStale = 0;
-				steadySkew.targetStale = 0;
-				steadySkew.fresh = 0;
-				steadySkew.worstSkewMs = 0.0;
-				steadySkew.windowStart = now;
+			const auto summary = steadyPairing.Summary(now);
+			if (!summary.empty()) {
+				Metrics::WriteDiagnosticEvent(DiagnosticKind::PairingSummary, summary);
+				Metrics::WriteLogAnnotation(summary.c_str());
 			}
 			return;
 		}
@@ -293,29 +229,16 @@ namespace {
 		NotePairing(ctx, time, availability, poseCallbacks[referenceId].LastTiming());
 		if (availability != spacecal::PairAvailability::Fresh) {
 			using spacecal::PairAvailability;
-			const bool steadyRunning = ctx.state == CalibrationState::Continuous && ctx.hasAppliedCalibrationResult &&
-			                           (steadySkew.lastFreshTime < -1.0e8 || time - steadySkew.lastFreshTime < kSteadySkewStallSeconds);
-			switch (availability) {
-				case PairAvailability::Gap: SetBlocker("Waiting for a fresh pair of poses after a tracking gap."); break;
-				case PairAvailability::Skewed: {
-					const char* blocker = PairRejectionBlocker(poseCallbacks[referenceId].LastTiming().rejection);
-					if (steadyRunning) {
-						if (CalCtx.activeBlocker != blocker) CalCtx.activeBlocker.assign(blocker);
-					}
-					else {
-						SetBlocker(blocker);
-					}
-					break;
-				}
-				default:
-					if (steadyRunning) {
-						if (CalCtx.activeBlocker != "Waiting for a new pose pair.")
-							CalCtx.activeBlocker.assign("Waiting for a new pose pair.");
-					}
-					else {
-						SetBlocker("Waiting for a new pose pair.");
-					}
-					break;
+			const char* blocker = "Waiting for a new pose pair.";
+			if (availability == PairAvailability::Gap)
+				blocker = "Waiting for a fresh pair of poses after a tracking gap.";
+			else if (availability == PairAvailability::Skewed)
+				blocker = PairRejectionBlocker(poseCallbacks[referenceId].LastTiming().rejection);
+			if (ctx.state == CalibrationState::Continuous && ctx.hasAppliedCalibrationResult && !steadyPairing.Stalled(time)) {
+				if (CalCtx.activeBlocker != blocker) CalCtx.activeBlocker.assign(blocker);
+			}
+			else {
+				SetBlocker(blocker);
 			}
 			return false;
 		}
@@ -515,10 +438,8 @@ void DisconnectDriver()
 	SetBlocker({});
 	calibration.ResetReferenceFrame();
 	headLockLastPoll = -1.0e9;
-	steadySkew = {};
-	lastHeadLockDriverStatus = {};
-	haveLastHeadLockDriverStatus = false;
-	lastOrdinaryHeadLockEvent = -1.0e9;
+	steadyPairing = {};
+	Metrics::ResetHeadLockStatus();
 }
 
 static bool SendDriverState(const protocol::Request& request)
@@ -702,30 +623,6 @@ static void PollHeadLockStatus(double time)
 		const protocol::HeadLockStatus& status = response.headLockStatus;
 		headLock.NoteDriverStatus(status, time);
 		Metrics::NoteHeadLockStatus(status, time);
-		const bool stateChanged = !haveLastHeadLockDriverStatus || status.state != lastHeadLockDriverStatus.state ||
-		                          status.reason != lastHeadLockDriverStatus.reason;
-		const bool rebaseChanged = haveLastHeadLockDriverStatus && status.rebaseGeneration != lastHeadLockDriverStatus.rebaseGeneration;
-		if (stateChanged || rebaseChanged) {
-			const auto isOrdinary = [](uint8_t s) {
-				return s == protocol::HeadLockLocked || s == protocol::HeadLockLocking;
-			};
-			const bool ordinaryToggle = haveLastHeadLockDriverStatus && status.state != lastHeadLockDriverStatus.state &&
-			                            isOrdinary(status.state) && isOrdinary(lastHeadLockDriverStatus.state);
-			const bool critical = rebaseChanged || status.reason == protocol::HeadLockReasonOutputLimit ||
-			                      status.reason == protocol::HeadLockReasonMountUnverified || status.state == protocol::HeadLockExiting ||
-			                      (ordinaryToggle && time - lastOrdinaryHeadLockEvent >= kHeadLockFlapCooldownSeconds);
-			const std::string line = std::string("Head-Lock driver ") + spacecal::HeadLockDriverStateName(status.state) + " (" +
-			                         spacecal::HeadLockHoldReasonName(status.reason) + ") " + FormatHeadLockTelemetry(status);
-			if (critical) {
-				if (ordinaryToggle) lastOrdinaryHeadLockEvent = time;
-				Metrics::WriteDiagnosticEvent(DiagnosticKind::Lifecycle, line);
-			}
-			else {
-				Metrics::WriteDiagnosticEvent(DiagnosticKind::HeadLockDriver, line);
-			}
-		}
-		lastHeadLockDriverStatus = status;
-		haveLastHeadLockDriverStatus = true;
 	}
 	catch (const std::runtime_error& e) {
 		VRSessionDriverLost(glfwGetTime(), e.what());
@@ -748,7 +645,7 @@ static void HeadLockHandOff(CalibrationContext& ctx, const spacecal::HeadLockRel
 		ctx.calibratedTranslation = calibration.Transformation().translation() * 100.0;
 	}
 	std::string line = std::string("head-lock released: ") + spacecal::HeadLockFallbackName(headLock.LastFallback());
-	if (haveLastHeadLockDriverStatus) line += " " + FormatHeadLockTelemetry(lastHeadLockDriverStatus);
+	Metrics::AppendHeadLockTelemetry(line);
 	Metrics::WriteLogAnnotation(line.c_str());
 	Metrics::WriteDiagnosticEvent(DiagnosticKind::Lifecycle, line);
 	ScanAndApplyProfile(ctx);
@@ -763,7 +660,7 @@ static void HeadLockStep(CalibrationContext& ctx, double time, bool havePair)
 	                                                           havePair ? &headLockPair : nullptr, PollHeadLockStatus);
 	if (previousPhase != headLock.Phase()) {
 		std::string line = std::string("Head-Lock phase changed to ") + spacecal::HeadLockPhaseName(headLock.Phase());
-		if (haveLastHeadLockDriverStatus) line += " " + FormatHeadLockTelemetry(lastHeadLockDriverStatus);
+		Metrics::AppendHeadLockTelemetry(line);
 		Metrics::WriteDiagnosticEvent(DiagnosticKind::Lifecycle, line);
 	}
 	HeadLockHandOff(ctx, tick.release);
@@ -784,7 +681,7 @@ static void PrepareCalibration()
 	CalCtx.calibrationSaved = false;
 	CalCtx.attemptStarted = glfwGetTime();
 	lastCalibrationStallLog = -1.0e9;
-	steadySkew = {};
+	steadyPairing = {};
 	pairing.Begin();
 	suspectMountPairs.clear();
 	AssignTargets();

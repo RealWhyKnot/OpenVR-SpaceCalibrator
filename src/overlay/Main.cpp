@@ -10,6 +10,7 @@
 #include "OverlayApp.h"
 #include "Updater.h"
 #include "VRSession.h"
+#include "Version.h"
 #include "basestations/BaseStationsController.h"
 
 #include <GLFW/glfw3.h>
@@ -20,6 +21,8 @@
 #include <cstdio>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 #pragma comment(linker, "\"/manifestdependency:type='win32' \
 name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
@@ -42,13 +45,18 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 {
 	if (_getcwd(cwd, MAX_PATH) == nullptr) {}
 	HandleCommandLine(lpCmdLine);
-	Metrics::WriteDiagnosticEvent(Metrics::DiagnosticKind::Lifecycle, "Overlay started, build " SPACECAL_BUILD_ID);
+	const auto lifecycle = [](std::string_view message) {
+		Metrics::WriteDiagnosticEvent(Metrics::DiagnosticKind::Lifecycle,
+		                              std::string(message) + ", pid " + std::to_string(GetCurrentProcessId()));
+	};
+	lifecycle("Overlay started, build " SPACECAL_BUILD_ID ", version " SPACECAL_VERSION_STRING " (" SPACECAL_CHANNEL ")");
 
 #ifdef DEBUG_LOGS
 	CreateConsole();
 #endif
 
 	if (!InitGlfw()) {
+		lifecycle("Overlay startup failed during GLFW initialization");
 		MessageBox(nullptr, L"Failed to initialize GLFW", L"", 0);
 		return 0;
 	}
@@ -82,6 +90,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 	if (hAppMutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
 		CloseHandle(hAppMutex);
 		hAppMutex = INVALID_HANDLE_VALUE;
+		lifecycle("Overlay startup skipped because another instance is running");
 		MessageBox(nullptr, L"Space Calibrator is already running.", L"Space Calibrator", 0);
 		return 0;
 	}
@@ -98,6 +107,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 				if (GetLastError() == ERROR_ALREADY_EXISTS) {
 					CloseHandle(hSteamMutex);
 					hSteamMutex = INVALID_HANDLE_VALUE;
+					lifecycle("Overlay startup skipped because the Steam instance is running");
 					return 0;
 				}
 			}
@@ -121,9 +131,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 			}
 		}
 		RunLoop();
-		std::cerr << "run loop exited\n";
+		lifecycle("Overlay exiting normally");
 	}
-	catch (std::runtime_error& e) {
+	catch (const std::runtime_error& e) {
+		lifecycle("Overlay exiting after a runtime error");
 		std::cerr << "Runtime error: " << e.what() << '\n';
 		wchar_t message[1024];
 		swprintf(message, 1024, L"%hs", e.what());

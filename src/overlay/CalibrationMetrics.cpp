@@ -60,7 +60,6 @@ namespace Metrics {
 	static bool logFileIsOpen = false;
 	static bool failedToOpenLogFile = false;
 	static double lastFlush = 0.0;
-	static protocol::HeadLockStatus headLockStatus{};
 	static HeadLockLog headLockLog;
 	static bool haveHeadLockStatus = false;
 	static uint64_t appliedGeneration = 0;
@@ -331,7 +330,7 @@ namespace Metrics {
 				fields[i].writer(logFile);
 			}
 		}
-		const auto& s = headLockStatus;
+		const auto& s = headLockLog.Last();
 		logFile << ',' << int(s.state) << ',' << int(s.reason) << ',' << s.innovationMm << ',' << s.innovationDeg << ',' << s.deltaMm << ','
 		        << s.deltaDeg << ',' << s.rebaseMm << ',' << s.rebaseDeg << ',' << s.rebaseGeneration << ',' << s.holds << ','
 		        << s.flyawayRejects << ',' << appliedGeneration << ',' << shadowGeneration << ',' << calibrationFrozen << ','
@@ -356,13 +355,35 @@ namespace Metrics {
 		pairStatus = pairState;
 	}
 
+	void ResetHeadLockStatus()
+	{
+		headLockLog = {};
+		haveHeadLockStatus = false;
+	}
+
+	void AppendHeadLockTelemetry(std::string& line)
+	{
+		if (!haveHeadLockStatus) return;
+		const auto& status = headLockLog.Last();
+		char buf[192];
+		snprintf(buf, sizeof buf, " inn=%.1fmm/%.2fdeg delta=%.1fmm/%.2fdeg rebase=%.1fmm/%.2fdeg age=%.0fms holds=%u", status.innovationMm,
+		         status.innovationDeg, status.deltaMm, status.deltaDeg, status.rebaseMm, status.rebaseDeg, status.trackerAgeMs,
+		         status.holds);
+		line += buf;
+	}
+
 	void NoteHeadLockStatus(const protocol::HeadLockStatus& status, double time)
 	{
+		const bool rebased = haveHeadLockStatus && status.rebaseGeneration != headLockLog.Last().rebaseGeneration;
 		const auto decision = headLockLog.Observe(status, time);
-		const bool rebased = haveHeadLockStatus && status.rebaseGeneration != headLockStatus.rebaseGeneration;
-		headLockStatus = status;
 		haveHeadLockStatus = true;
 		if (!decision.immediate && !decision.summary) return;
+		if (decision.immediate) {
+			std::string event = std::string("Head-Lock driver ") + spacecal::HeadLockDriverStateName(status.state) + " (" +
+			                    spacecal::HeadLockHoldReasonName(status.reason) + ")";
+			AppendHeadLockTelemetry(event);
+			WriteDiagnosticEvent(DiagnosticKind::Lifecycle, event);
+		}
 		char line[384];
 		snprintf(line, sizeof line,
 		         "Head-Lock %s%s (%s), inn %.1f mm / %.2f deg, delta %.1f mm / %.2f deg, rebase %.1f mm / %.2f deg, age %.0f ms, "
