@@ -413,9 +413,7 @@ static void RefreshPoseHealth(CalibrationContext& ctx, double time)
 		}
 		vr::DriverPose_t& pose = ctx.devicePoses[id];
 		const vr::TrackedDevicePose_t& runtime = runtimePoses[id];
-		if (id == ctx.targetID)
-			poseCallbacks[id].NoteRuntimeTracking(runtime.bDeviceIsConnected && runtime.bPoseIsValid &&
-			                                      runtime.eTrackingResult == vr::TrackingResult_Running_OK);
+		if (id == ctx.targetID) poseCallbacks[id].NoteRuntimeTracking(runtime);
 		spacecal::ApplyRuntimePoseState(pose, runtime.bDeviceIsConnected, runtime.bPoseIsValid, runtime.eTrackingResult);
 		spacecal::MarkPoseIfStale(pose, lastPoseCallbackTime[id], time);
 	}

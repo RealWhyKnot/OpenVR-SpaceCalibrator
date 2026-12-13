@@ -220,17 +220,28 @@ namespace spacecal {
 			basisGeneration_ = sample.referenceBasisGeneration;
 			continuityEpoch_ = sample.continuityEpoch;
 			admission_ = sample.admission;
+			driverOutOfRange_ = sample.admission == protocol::PoseAdmission::Unavailable && sample.pose.deviceIsConnected &&
+			                    !sample.pose.poseIsValid && sample.pose.result == vr::TrackingResult_Running_OutOfRange;
 			if (usable) {
 				if (time > latestTime_) latestTime_ = time;
 				history_.Push(time, sample.pose);
 			}
 		}
 
-		void NoteRuntimeTracking(bool tracking)
+		void NoteRuntimeTracking(const vr::TrackedDevicePose_t& runtime)
 		{
-			if (!tracking) DiscardHistory();
-			if (tracking && !runtimeTracking_) ++runtimeEpoch_;
-			runtimeTracking_ = tracking;
+			runtimeTracking_ =
+			    runtime.bDeviceIsConnected && runtime.bPoseIsValid && runtime.eTrackingResult == vr::TrackingResult_Running_OK;
+			if (!runtimeTracking_) {
+				const bool sameOcclusion = driverOutOfRange_ && runtime.bDeviceIsConnected && !runtime.bPoseIsValid &&
+				                           runtime.eTrackingResult == vr::TrackingResult_Running_OutOfRange;
+				runtimeBreak_ |= !sameOcclusion;
+				DiscardHistory();
+			}
+			else if (runtimeBreak_) {
+				++runtimeEpoch_;
+				runtimeBreak_ = false;
+			}
 		}
 
 		bool RecoveringOrigin() const { return admission_ == protocol::PoseAdmission::RecoveringOrigin; }
@@ -532,6 +543,7 @@ namespace spacecal {
 		uint32_t basisGeneration_ = 0, continuityEpoch_ = 0, runtimeEpoch_ = 0;
 		protocol::PoseAdmission admission_ = protocol::PoseAdmission::Unavailable;
 		bool gap_ = false, runtimeTracking_ = true;
+		bool driverOutOfRange_ = false, runtimeBreak_ = false;
 	};
 
 	inline const char* SampleVerdictName(SampleVerdict verdict)
