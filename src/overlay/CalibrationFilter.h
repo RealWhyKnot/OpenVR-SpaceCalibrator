@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -128,6 +129,13 @@ namespace jointcal {
 		bool ok = false;
 	};
 
+	struct FilterProgress
+	{
+		long long lastMountCheckBatch = 0;
+		long long batchesSinceStart = 0;
+		bool softLocked = false;
+	};
+
 	struct FilterCheckpoint
 	{
 		State estimate;
@@ -151,6 +159,7 @@ namespace jointcal {
 		double estSigR = kNoiseFloorR;
 		double estSigT = kNoiseFloorT;
 		bool sessionConfirmed = false;
+		std::optional<FilterProgress> progress;
 	};
 
 	class JointFilter
@@ -268,7 +277,8 @@ namespace jointcal {
 			        mountWorker_.job && mountWorker_.job->generation == generation_ ? mountWorker_.job : nullptr,
 			        estSigR_,
 			        estSigT_,
-			        sessionConfirmed_};
+			        sessionConfirmed_,
+			        FilterProgress{lastMountCheckBatch_, batchesSinceStart_, softLocked_}};
 		}
 
 		bool Restore(const FilterCheckpoint& snapshot)
@@ -289,18 +299,24 @@ namespace jointcal {
 			                     static_cast<size_t>(snapshot.job->m) != snapshot.job->window.size() || snapshot.job->stride < 1 ||
 			                     snapshot.job->rung >= cfg.ladder.size() || !Finite(snapshot.job->prior)))
 				return false;
+			const auto progress = snapshot.progress.value_or(
+			    FilterProgress{cfg.checkEvery > 0 ? snapshot.batches - (snapshot.batches % cfg.checkEvery) : snapshot.batches,
+				               static_cast<long long>(snapshot.samples.size() / FilterConfig::kBatch)});
+			if (progress.lastMountCheckBatch < 0 || progress.lastMountCheckBatch > snapshot.batches || progress.batchesSinceStart < 0 ||
+			    progress.batchesSinceStart > snapshot.batches)
+				return false;
 			++generation_;
 			mountWorker_.Cancel();
 			st_ = snapshot.estimate;
 			verifiedMount_ = snapshot.verifiedMount;
 			P_ = snapshot.covariance;
 			batches_ = snapshot.batches;
-			lastMountCheckBatch_ = cfg.checkEvery > 0 ? snapshot.batches - (snapshot.batches % cfg.checkEvery) : snapshot.batches;
+			lastMountCheckBatch_ = progress.lastMountCheckBatch;
 			trusted_ = snapshot.trusted;
 			armed_ = snapshot.armed;
 			checkingSlip_ = snapshot.checkingSlip;
 			checkingRecentSlip_ = snapshot.checkingRecentSlip;
-			softLocked_ = false;
+			softLocked_ = progress.softLocked;
 			have_ = snapshot.have;
 			ok_ = snapshot.ok;
 			hasPrev_ = snapshot.hasPrev;
@@ -310,7 +326,7 @@ namespace jointcal {
 			ev_ = snapshot.event;
 			ring_ = snapshot.samples;
 			hist_ = snapshot.innovations;
-			batchesSinceStart_ = static_cast<int>(ring_.size() / FilterConfig::kBatch);
+			batchesSinceStart_ = progress.batchesSinceStart;
 			estSigR_ = std::clamp(std::isfinite(snapshot.estSigR) ? snapshot.estSigR : cfg.sigR, cfg.sigR, kMaxNoiseFloorR);
 			estSigT_ = std::clamp(std::isfinite(snapshot.estSigT) ? snapshot.estSigT : cfg.sigT, cfg.sigT, kMaxNoiseFloorT);
 			sessionConfirmed_ = snapshot.sessionConfirmed;
@@ -582,7 +598,7 @@ namespace jointcal {
 			if (lx.info() != Eigen::Success) return false;
 			info.block<6, 6>(6, 6) = lx.solve(Mat6::Identity());
 			const bool wasArmed = armed_;
-			const int sinceStart = batchesSinceStart_;
+			const auto sinceStart = batchesSinceStart_;
 			const State keep = st_;
 			const Mat12 keepP = P_;
 			st_ = std::move(cand);
@@ -1114,7 +1130,7 @@ namespace jointcal {
 		bool softLocked_ = false;
 		int pending_ = 0;
 		int jumpEvidence_ = 0;
-		int batchesSinceStart_ = 0;
+		long long batchesSinceStart_ = 0;
 		long long batches_ = 0;
 		long long lastMountCheckBatch_ = 0;
 		MountConsumption mountConsumption_, replayMountConsumption_;
