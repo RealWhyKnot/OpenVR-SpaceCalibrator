@@ -25,6 +25,15 @@ struct VRSessionState
 
 extern VRSessionState VRSess;
 
+inline std::string OpenVRRuntimePath()
+{
+	char path[32768] = {};
+	uint32_t required = 0;
+	if (!vr::VR_GetRuntimePath(path, sizeof path, &required) || required < 2 || required > sizeof path || path[required - 1] != '\0')
+		return {};
+	return path;
+}
+
 bool IsVRServerRunning();
 void VRSessionTick(double time);
 void VRSessionHandleLost(double time);

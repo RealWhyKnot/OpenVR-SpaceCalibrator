@@ -29,20 +29,13 @@ void HandleCommandLine(LPWSTR lpCmdLine)
 		lpCmdLine[--length] = 0;
 	}
 	if (lstrcmp(lpCmdLine, L"-openvrpath") == 0) {
-		auto vrErr = vr::VRInitError_None;
-		vr::VR_Init(&vrErr, vr::VRApplication_Utility);
-		if (vrErr == vr::VRInitError_None) {
-			char cruntimePath[MAX_PATH] = {0};
-			unsigned int pathLen;
-			vr::VR_GetRuntimePath(cruntimePath, MAX_PATH, &pathLen);
-
-			printf("%s", cruntimePath);
-			vr::VR_Shutdown();
-			exit(0);
+		const auto path = OpenVRRuntimePath();
+		if (path.empty()) {
+			fprintf(stderr, "Could not determine the OpenVR runtime path.\n");
+			exit(-2);
 		}
-		fprintf(stderr, "Failed to initialize OpenVR: %s\n", vr::VR_GetVRInitErrorAsEnglishDescription(vrErr));
-		vr::VR_Shutdown();
-		exit(-2);
+		printf("%s", path.c_str());
+		exit(0);
 	}
 	else if (lstrcmp(lpCmdLine, L"-installmanifest") == 0) {
 		auto vrErr = vr::VRInitError_None;
