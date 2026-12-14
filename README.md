@@ -25,6 +25,8 @@ The overlay checks GitHub on startup and applies updates once SteamVR closes. Ch
 
 Turn on **Debug logs** under **Settings > Diagnostics & Maintenance**, reproduce the issue, and attach the logs from `%USERPROFILE%\AppData\LocalLow\SpaceCalibrator\Logs` (plus `update.log` for updater issues) when you [open an issue](https://github.com/RealWhyKnot/OpenVR-SpaceCalibrator/issues/new/choose).
 
+Use **Mark logs** to save recent motion around a problem. The [tracking log guide](docs/tracking.md) explains how to check a session, export poses and driver callbacks to CSV, and review the data before sharing it.
+
 ## Building
 
 Requires Visual Studio 2022 or newer (C++ workload), CMake 3.24+, and Git.
