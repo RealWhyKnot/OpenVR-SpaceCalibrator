@@ -204,10 +204,17 @@ void LogFlush()
 
 static void WriteLogLine(bool flush, const char* fmt, va_list args)
 {
-	const tm now = TimeForLog();
+	const auto nowPoint = std::chrono::system_clock::now();
+	const auto nowSec = std::chrono::time_point_cast<std::chrono::seconds>(nowPoint);
+	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(nowPoint - nowSec).count();
+	const auto nowTime = std::chrono::system_clock::to_time_t(nowSec);
+	tm now{};
+	if (localtime_s(&now, &nowTime) != 0) {
+		now = tm{};
+	}
 	char line[kLineBytes];
-	const int prefix = snprintf(line, sizeof line, "[%02d:%02d:%02d] %04d-%02d-%02d ", now.tm_hour, now.tm_min, now.tm_sec,
-	                            now.tm_year + 1900, now.tm_mon + 1, now.tm_mday);
+	const int prefix = snprintf(line, sizeof line, "[%02d:%02d:%02d.%03lld] %04d-%02d-%02d ", now.tm_hour, now.tm_min, now.tm_sec,
+	                            (long long)ms, now.tm_year + 1900, now.tm_mon + 1, now.tm_mday);
 	if (prefix < 0 || (size_t)prefix >= sizeof line - 2) return;
 	const size_t room = sizeof line - (size_t)prefix - 1;
 	const int body = vsnprintf(line + prefix, room, fmt, args);
