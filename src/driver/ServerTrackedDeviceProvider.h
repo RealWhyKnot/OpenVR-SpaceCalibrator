@@ -9,6 +9,7 @@
 #include "IsometryTransform.h"
 #include "Seqlock.h"
 #include "HeadLockFilter.h"
+#include "HeadLockRecorder.h"
 
 #include <Eigen/Dense>
 
@@ -42,15 +43,15 @@ public:
 
 	virtual void Cleanup() override;
 
-	virtual const char* const* GetInterfaceVersions() { return vr::k_InterfaceVersions; }
+	virtual const char* const* GetInterfaceVersions() override { return vr::k_InterfaceVersions; }
 
 	virtual void RunFrame() override;
 
-	virtual bool ShouldBlockStandbyMode() { return false; }
+	virtual bool ShouldBlockStandbyMode() override { return false; }
 
-	virtual void EnterStandby() {}
+	virtual void EnterStandby() override {}
 
-	virtual void LeaveStandby() {}
+	virtual void LeaveStandby() override {}
 
 
 	ServerTrackedDeviceProvider() : server(this) {}
@@ -63,6 +64,8 @@ public:
 	void HandleGetSmoothingStats(const protocol::SmoothingStatsRequest& request, protocol::SmoothingStats& stats);
 	void SetFingerSmoothingConfig(const protocol::FingerSmoothingConfig& config);
 	bool HandleSetHeadLock(const protocol::HeadLockConfig& config);
+	void SetHeadLockTraceFolder(const std::wstring& folder) { headLockTrace.Configure(folder); }
+	std::vector<spacecal::headlock::TraceEvent> HeadLockTraceSnapshot() const { return headLockTrace.Snapshot(); }
 	bool HandleGetHeadLockStatus(protocol::HeadLockStatus& status);
 
 	struct TrackerSnapshot
@@ -221,6 +224,7 @@ private:
 		uint32_t snapTranslationGen = 0;
 		uint32_t snapRotationGen = 0;
 		int64_t lastReady = 0;
+		int64_t lastContinuityLog = 0;
 		uint32_t continuityEpoch = 0;
 		bool continuityInterrupted = false;
 		spacecal::headlock::Pose lastOrigin, lastRaw;
@@ -277,6 +281,7 @@ private:
 		int64_t lastHmdCallback = 0;
 		spacecal::headlock::Pose safeCorrection;
 		bool outputLimited = false;
+		spacecal::headlock::Incident incident = spacecal::headlock::Incident::None;
 		double carryOutwardPos = 0.0;
 		double carryOutwardRot = 0.0;
 		int64_t lastStatusQpc = 0;
@@ -293,6 +298,7 @@ private:
 	std::atomic<int64_t> headLockOriginEvent{0};
 	std::atomic<uint32_t> headLockTracker{UINT32_MAX};
 	int64_t (*headLockClock)() = nullptr;
+	spacecal::headlock::FlightRecorder headLockTrace;
 
 	int64_t HeadLockNow() const;
 	void ApplyHeadLockConfig(const HeadLockDesired& desired);
@@ -300,7 +306,7 @@ private:
 	void PublishHeadLockStatus(const protocol::HeadLockStatus& status, int64_t now, bool force);
 	void PublishTrackerSnapshot(const DeviceTransform& device, uint32_t openVRID, const vr::DriverPose_t& pose, int64_t now);
 
-	void NotePoseContinuity(DeviceTransform& device, const vr::DriverPose_t& pose, bool hmd, int64_t now,
+	void NotePoseContinuity(uint32_t openVRID, DeviceTransform& device, const vr::DriverPose_t& pose, bool hmd, int64_t now,
 	                        protocol::PoseAdmission admission);
 	void SyncDeviceState(uint32_t openVRID, DeviceTransform& device);
 	void ApplySmoothing(DeviceTransform& device, vr::DriverPose_t& devicePose, int64_t now);
