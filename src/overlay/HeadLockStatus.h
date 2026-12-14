@@ -39,6 +39,9 @@ namespace spacecal {
 			case protocol::HeadLockReasonTrackerQuarantine:
 			case protocol::HeadLockReasonVerifyingReturn: return "Checking the tracker mount.";
 			case protocol::HeadLockReasonPairSkew: return "Waiting for matching poses.";
+			case protocol::HeadLockReasonOutputLimit: return "Safety limit reached. Returning to headset tracking.";
+			case protocol::HeadLockReasonMountUnverified: return "Mount could not be verified.";
+			case protocol::HeadLockReasonOriginUnverified: return "Headset origin could not be verified.";
 			default: return "Locking...";
 		}
 	}
