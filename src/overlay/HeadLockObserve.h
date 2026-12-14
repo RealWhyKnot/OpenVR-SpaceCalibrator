@@ -91,6 +91,13 @@ namespace spacecal {
 		return r;
 	}
 
+	inline void ResetHeadLockFit(CalibrationCalc& calc, const Eigen::AffineCompact3d& mount, bool keepMount)
+	{
+		calc.Clear();
+		calc.ResetReferenceFrame();
+		if (keepMount) calc.setRelativeTransformation(mount, true);
+	}
+
 	inline void ApplyMountUnverifiedFallback(CalibrationCalc& calc, const std::deque<Sample>& suspectPairs)
 	{
 		const auto evidence = FitRigidCalibration(suspectPairs);

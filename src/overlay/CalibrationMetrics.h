@@ -117,8 +117,9 @@ namespace Metrics {
 			const bool flushHold = holdPending_ && time - lastHoldFlush_ >= 1.0;
 			const bool lifecycle = changed && !holdChanged && (!ordinary(status.state) || !ordinary(last_.state));
 			const bool critical =
-			    changed && (status.reason == protocol::HeadLockReasonOutputLimit ||
-				            status.reason == protocol::HeadLockReasonMountUnverified || status.state == protocol::HeadLockExiting);
+			    changed &&
+			    (status.reason == protocol::HeadLockReasonOutputLimit || status.reason == protocol::HeadLockReasonMountUnverified ||
+				 status.reason == protocol::HeadLockReasonOriginUnverified || status.state == protocol::HeadLockExiting);
 			const bool immediate = critical || lifecycle || flushOrdinary || status.rebaseGeneration != last_.rebaseGeneration || flushHold;
 			const bool summary = ordinary(status.state) && time - lastSummary_ >= 30.0;
 			last_ = status;

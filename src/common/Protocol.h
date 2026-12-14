@@ -59,7 +59,7 @@ namespace vr {
 #endif
 
 namespace protocol {
-	const uint32_t Version = 15;
+	const uint32_t Version = 16;
 
 	enum RequestType
 	{
@@ -156,7 +156,8 @@ namespace protocol {
 		HeadLockReasonPairSkew = 8,
 		HeadLockReasonOutputLimit = 9,
 		HeadLockReasonVerifyingReturn = 10,
-		HeadLockReasonMountUnverified = 11
+		HeadLockReasonMountUnverified = 11,
+		HeadLockReasonOriginUnverified = 12
 	};
 
 	struct HeadLockConfig
@@ -172,7 +173,7 @@ namespace protocol {
 		float tauRotSec;
 		float tauPosSec;
 		vr::HmdVector3_t targetOffset;
-		uint32_t _pad2;
+		uint32_t restoreNative;
 	};
 
 	struct HeadLockStatus
@@ -218,7 +219,7 @@ namespace protocol {
 
 	inline bool HeadLockConfigValid(const HeadLockConfig& c)
 	{
-		if (c.enable > 1 || c.absorbJumps > 1) return false;
+		if (c.enable > 1 || c.absorbJumps > 1 || c.restoreNative > 1 || (c.enable && c.restoreNative)) return false;
 		if (!(c.slewRotDegPerSec >= kHeadLockSlewRotMin && c.slewRotDegPerSec <= kHeadLockSlewRotMax)) return false;
 		if (!(c.slewPosMmPerSec >= kHeadLockSlewPosMin && c.slewPosMmPerSec <= kHeadLockSlewPosMax)) return false;
 		if (!(c.tauRotSec >= kHeadLockTauMin && c.tauRotSec <= kHeadLockTauMax)) return false;
