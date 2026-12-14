@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cmath>
 #include <istream>
+#include <limits>
 #include <memory>
 #include <string_view>
 
@@ -207,6 +208,20 @@ namespace calrec {
 			if (!reader.AtEnd() && (!reader.Number(checkpoint.estSigR) || !std::isfinite(checkpoint.estSigR))) return false;
 			if (!reader.AtEnd() && (!reader.Number(checkpoint.estSigT) || !std::isfinite(checkpoint.estSigT))) return false;
 			if (!reader.AtEnd() && !reader.Flag(checkpoint.sessionConfirmed)) return false;
+			if (reader.Take("quarantine")) {
+				auto& progress = continuity.quarantine.emplace();
+				if (!reader.IntegerValue(progress.samples) || progress.samples == 0 || progress.samples > 1000000 ||
+				    continuity.pairStatus != spacecal::headlock::PairState::TrackerQuarantine)
+					return false;
+				for (auto* sample : {&progress.anchor, &progress.previous}) {
+					if (!reader.Number(sample->timestamp) || !std::isfinite(sample->timestamp)) return false;
+					for (auto* pose : {&sample->ref, &sample->target})
+						if (!reader.SamplePose(*pose) || !pose->rot.allFinite() || !pose->trans.allFinite()) return false;
+					sample->valid = true;
+				}
+				if (progress.anchor.timestamp > progress.previous.timestamp || progress.previous.timestamp > continuity.lastPairTime)
+					return false;
+			}
 			return true;
 		}
 
@@ -254,6 +269,35 @@ namespace calrec {
 				calc.InterruptSamples();
 				return {};
 			}
+			if (kind == "ref-frame") {
+				int refId = 0, tgtId = 0;
+				uint32_t refEpoch = 0, tgtEpoch = 0, basisGen = 0, tgtRtEpoch = 0;
+				bool discarded = false, rebase = false;
+				if (!reader.IntegerValue(refId) || !reader.IntegerValue(tgtId) || !reader.IntegerValue(refEpoch) ||
+				    !reader.IntegerValue(tgtEpoch) || !reader.IntegerValue(basisGen) || !reader.IntegerValue(tgtRtEpoch) ||
+				    !reader.Flag(discarded) || !reader.Flag(rebase) || !reader.AtEnd())
+					return "ref-frame needs 6 integers and 2 flags";
+				if (!discarded) calc.InterruptSamples(false);
+				++report.refFrameEvents;
+				return {};
+			}
+			if (kind == "hl-status") {
+				double ts = 0.0, innMm = 0.0, innDeg = 0.0, deltaMm = 0.0, deltaDeg = 0.0, rebaseMm = 0.0, rebaseDeg = 0.0;
+				unsigned phase = 0, state = 0, reason = 0;
+				uint32_t rebases = 0;
+				if (!reader.Number(ts) || !reader.IntegerValue(phase) || !reader.IntegerValue(state) || !reader.IntegerValue(reason) ||
+				    !reader.IntegerValue(rebases) || !reader.Number(innMm) || !reader.Number(innDeg) || !reader.Number(deltaMm) ||
+				    !reader.Number(deltaDeg) || !reader.Number(rebaseMm) || !reader.Number(rebaseDeg) || !reader.AtEnd())
+					return "hl-status needs 11 values";
+				if (!std::isfinite(ts) || ts < 0 || phase > static_cast<unsigned>(spacecal::HeadLockPhase::Handback) ||
+				    state > protocol::HeadLockExiting || reason > protocol::HeadLockReasonOriginUnverified)
+					return "invalid hl-status state or time";
+				for (auto value : {innMm, innDeg, deltaMm, deltaDeg, rebaseMm, rebaseDeg})
+					if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max())
+						return "invalid hl-status measurement";
+				++report.headLockStatusEvents;
+				return {};
+			}
 			if (kind == "engine") {
 				bool filter;
 				if (!reader.Flag(filter) || !reader.AtEnd()) return "engine needs a filter flag";
@@ -267,6 +311,20 @@ namespace calrec {
 				calc.enableStaticRecalibration = options.enableStatic.value_or(enableStatic);
 				calc.lockRelativePosition = options.lockRelative.value_or(lockRelative);
 				calc.solveTilt = solveTilt;
+				return {};
+			}
+			if (kind == "auto-progress") {
+				CalibrationCalc::AutomaticProgress progress;
+				if (!reader.IntegerValue(progress.pushedSamples) || !reader.IntegerValue(progress.lastFitSamples) ||
+				    !reader.IntegerValue(progress.lastFallbackSample) || !reader.IntegerValue(progress.oneShotProgressPct) ||
+				    !reader.Number(progress.lastApply) || !reader.Number(progress.lastFallbackAttempt) ||
+				    !reader.Flag(progress.lastApplyFromFilter))
+					return "invalid automatic solve progress";
+				auto& fit = progress.previousFit;
+				if (!reader.AtEnd() && (!reader.Number(fit.score) || !std::isfinite(fit.score) || !reader.Transform(fit.calibration) ||
+				                        !reader.Transform(fit.mount) || !reader.AtEnd()))
+					return "invalid previous fit";
+				if (!calc.RestoreProgress(progress)) return "inconsistent automatic solve progress";
 				return {};
 			}
 			if (kind == "filter-state") {
@@ -348,8 +406,28 @@ namespace calrec {
 				using spacecal::headlock::PairState;
 				if (current == PairState::OriginConfirmed) ++report.originRebases;
 				if (previous != PairState::TrackerQuarantine && current == PairState::TrackerQuarantine) ++report.trackerQuarantines;
-				if (accepted) ++report.acceptedSamples;
+				if (accepted) {
+					++report.acceptedSamples;
+					if (calc.engine == ContinuousEngine::Filter && !calc.Filter().Trusted()) ++report.untrustedSamples;
+				}
 				if (batches != calc.FilterBatches()) {
+					const auto& diag = calc.Filter().LastMountDiag();
+					if (diag.evaluated) {
+						++report.mountCheckAttempts;
+						if (diag.accepted) {
+							++report.mountCheckAccepts;
+						}
+						else {
+							const size_t idx = static_cast<size_t>(diag.reject);
+							if (idx < report.mountRejectCounts.size()) ++report.mountRejectCounts[idx];
+							if (!diag.trusted && std::isfinite(diag.maxEig) && diag.maxEig < report.bestUntrustedMaxEig) {
+								report.bestUntrustedMaxEig = diag.maxEig;
+								report.bestUntrustedWindow = diag.window;
+								report.bestUntrustedSigRDeg = diag.sigRDeg;
+								report.bestUntrustedSigTMm = diag.sigTMm;
+							}
+						}
+					}
 					const auto event = calc.Filter().LastEvent().kind;
 					if (event == jointcal::FilterEvent::Jump) ++report.filterRestarts;
 					if (event == jointcal::FilterEvent::MountReplace) ++report.mountReplacements;
@@ -410,6 +488,12 @@ namespace calrec {
 					                                  : calc.ComputeOneshot(solve.call.ignoreOutliers);
 				}
 				solve.replayed = SolveOutcome::Capture(calc, returned, lerp);
+				if (returned) {
+					if (calc.LastApplyFromFilter())
+						++report.filterSolves;
+					else if (calc.engine == ContinuousEngine::Filter)
+						++report.legacyFallbackSolves;
+				}
 				if (returned && Metrics::error_rawComputed.lastTs() == Metrics::CurrentTime)
 					solve.rmsMm = Metrics::error_rawComputed.last();
 				report.solves.push_back(solve);
@@ -423,8 +507,18 @@ namespace calrec {
 	ReplayReport Replay(std::istream& in, CalibrationCalc& calc, const ReplayOptions& options)
 	{
 		ReplayReport report;
-		CalibrationObserver* const observer = calc.observer;
-		const bool logging = Metrics::enableLogs;
+		struct RestoreLogging
+		{
+			CalibrationCalc& calc;
+			CalibrationObserver* observer;
+			bool enabled;
+
+			~RestoreLogging()
+			{
+				calc.observer = observer;
+				Metrics::enableLogs = enabled;
+			}
+		} restore{calc, calc.observer, Metrics::enableLogs};
 		Metrics::enableLogs = false;
 		calc.observer = nullptr;
 		calc.ReplayMountTiming(false);
@@ -434,13 +528,16 @@ namespace calrec {
 		replayLock.SetMode(spacecal::CalibrationMode::HeadLock, 0.0);
 		replayLock.Start();
 
-		std::string line;
+		constexpr std::streamsize maxLine = 16 * 1024 * 1024;
+		auto buffer = std::make_unique_for_overwrite<char[]>(maxLine + 1);
 		std::deque<bool> admission;
 		size_t number = 0;
 		bool sawHeader = false;
-		while (std::getline(in, line)) {
+		while (in.getline(buffer.get(), maxLine + 1)) {
 			++number;
-			if (!line.empty() && line.back() == '\r') line.pop_back();
+			const auto length = static_cast<size_t>(in.gcount() - (in.eof() ? 0 : 1));
+			std::string_view line(buffer.get(), length);
+			if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
 			if (!sawHeader) {
 				if (line != kFormatHeader) {
 					report.error = "line 1: expected '" + std::string(kFormatHeader) + "'";
@@ -455,10 +552,10 @@ namespace calrec {
 				break;
 			}
 		}
+		if (report.error.empty() && (in.bad() || (in.fail() && !in.eof())))
+			report.error = "line " + std::to_string(number + 1) + (in.bad() ? " read failed" : " exceeds the recording size limit");
 		if (!sawHeader && report.error.empty()) report.error = "empty recording";
 
-		calc.observer = observer;
-		Metrics::enableLogs = logging;
 		report.ok = report.error.empty();
 		return report;
 	}

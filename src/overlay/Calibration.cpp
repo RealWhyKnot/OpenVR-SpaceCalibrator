@@ -11,6 +11,7 @@
 #include "PairingDiagnostics.h"
 #include "PoseHealth.h"
 #include "TrackingSystemFixups.h"
+#include "TrackingLog.h"
 #include "VRSession.h"
 #include "VRState.h"
 
@@ -45,7 +46,7 @@ static double lastFullProfileApply = -1.0e9;
 static double lastProfileSave = -1.0e9;
 static double lastCalibrationStallLog = -1.0e9;
 static constexpr double kFullProfileApplySeconds = 30.0;
-static constexpr double kCalibrationStallLogSeconds = 5.0;
+static constexpr double kCalibrationStallLogSeconds = 30.0;
 static spacecal::SteadyPairing steadyPairing;
 
 namespace {
@@ -68,7 +69,7 @@ namespace {
 			    *serials[i] == observedSerials[i])
 				continue;
 			if (Metrics::WriteDiagnosticEvent(DiagnosticKind::Lifecycle,
-			                                  std::string("First pose callback for ") + roles[i] + " " + *serials[i]))
+			                                  std::string("First pose callback for ") + roles[i] + " device " + std::to_string(id)))
 				observedSerials[i] = *serials[i];
 		}
 	}
@@ -104,25 +105,20 @@ namespace {
 		return pose;
 	}
 
-	void AnnotatePoseHealth(const char* role, spacecal::SampleVerdict& previous, spacecal::SampleVerdict current,
-	                        const vr::DriverPose_t& pose)
+	spacecal::SampleVerdict lastReferenceVerdict = spacecal::SampleVerdict::Use;
+	spacecal::SampleVerdict lastTargetVerdict = spacecal::SampleVerdict::Use;
+
+	void AnnotatePoseHealth(Metrics::Recurring kind, spacecal::SampleVerdict current, const vr::DriverPose_t& pose)
 	{
+		const bool reference = kind == Metrics::Recurring::ReferenceHealth;
+		const char* role = reference ? "reference" : "target";
+		auto& previous = reference ? lastReferenceVerdict : lastTargetVerdict;
 		if (current == previous) return;
 		previous = current;
 		char buf[160];
 		snprintf(buf, sizeof buf, "pose health: %s %s (valid %d, connected %d, result %d)", role, spacecal::SampleVerdictName(current),
 		         (int)pose.poseIsValid, (int)pose.deviceIsConnected, (int)pose.result);
-		Metrics::WriteLogAnnotation(buf);
-	}
-
-	double PoseClockSeconds(int64_t ticks)
-	{
-		static const double frequency = [] {
-			LARGE_INTEGER freq;
-			QueryPerformanceFrequency(&freq);
-			return static_cast<double>(freq.QuadPart);
-		}();
-		return ticks / frequency;
+		Metrics::WriteRecurring(kind, buf);
 	}
 
 	const char* PairRejectionBlocker(spacecal::PairRejection rejection)
@@ -130,8 +126,8 @@ namespace {
 		using spacecal::PairRejection;
 		switch (rejection) {
 			case PairRejection::NoReference: return "No new reference pose arrived within 25 ms of the target pose.";
-			case PairRejection::ReferenceStale: return "Reference pose is more than 100 ms old.";
-			case PairRejection::TargetStale: return "Target pose is more than 100 ms old.";
+			case PairRejection::ReferenceStale: return "Reference pose is too old after latency compensation.";
+			case PairRejection::TargetStale: return "Target pose is too old after latency compensation.";
 			case PairRejection::PairDelta: return "Reference and target pose timestamps are more than 25 ms apart.";
 			case PairRejection::None:
 			case PairRejection::Count: break;
@@ -157,8 +153,8 @@ namespace {
 	{
 		if (ctx.state == CalibrationState::Continuous && ctx.hasAppliedCalibrationResult) {
 			if (steadyPairing.Note(now, availability, timing)) {
-				Metrics::WriteDiagnosticEvent(DiagnosticKind::Pairing,
-				                              spacecal::DescribePairTiming(timing, ctx.referenceStandby.serial, ctx.targetStandby.serial));
+				Metrics::WriteDiagnosticEvent(DiagnosticKind::Pairing, spacecal::DescribePairTiming(timing, std::to_string(ctx.referenceID),
+				                                                                                    std::to_string(ctx.targetID)));
 			}
 			const auto summary = steadyPairing.Summary(now);
 			if (!summary.empty()) {
@@ -167,7 +163,7 @@ namespace {
 			}
 			return;
 		}
-		pairing.Note(now, availability, timing, ctx.referenceStandby.serial, ctx.targetStandby.serial,
+		pairing.Note(now, availability, timing, std::to_string(ctx.referenceID), std::to_string(ctx.targetID),
 		             [](std::string_view line) { return Metrics::WriteDiagnosticEvent(DiagnosticKind::Pairing, line); });
 		pairing.Summarize(now, [](std::string_view line) { return Metrics::WriteDiagnosticEvent(DiagnosticKind::PairingSummary, line); });
 	}
@@ -176,9 +172,7 @@ namespace {
 	{
 		vr::DriverPose_t reference = ctx.devicePoses[ctx.referenceID];
 		vr::DriverPose_t target = ctx.devicePoses[ctx.targetID];
-		LARGE_INTEGER now;
-		QueryPerformanceCounter(&now);
-		const double time = PoseClockSeconds(now.QuadPart);
+		const double time = spacecal::tracking::ClockSeconds();
 		const int referenceId = ctx.referenceID, targetId = ctx.targetID;
 		const bool recoveringOrigin = poseCallbacks[referenceId].RecoveringOrigin() || poseCallbacks[targetId].RecoveringOrigin();
 		if (recoveringOrigin) {
@@ -204,12 +198,10 @@ namespace {
 			return false;
 		}
 
-		static spacecal::SampleVerdict lastReferenceVerdict = spacecal::SampleVerdict::Use;
-		static spacecal::SampleVerdict lastTargetVerdict = spacecal::SampleVerdict::Use;
 		const auto referenceVerdict = reference.deviceIsConnected ? spacecal::ClassifySamplePose(reference) : spacecal::SampleVerdict::Lost;
 		const auto targetVerdict = target.deviceIsConnected ? spacecal::ClassifySamplePose(target) : spacecal::SampleVerdict::Lost;
-		AnnotatePoseHealth("reference", lastReferenceVerdict, referenceVerdict, reference);
-		AnnotatePoseHealth("target", lastTargetVerdict, targetVerdict, target);
+		AnnotatePoseHealth(Metrics::Recurring::ReferenceHealth, referenceVerdict, reference);
+		AnnotatePoseHealth(Metrics::Recurring::TargetHealth, targetVerdict, target);
 
 		if (referenceVerdict != spacecal::SampleVerdict::Use || targetVerdict != spacecal::SampleVerdict::Use) {
 			SetBlocker(referenceVerdict != spacecal::SampleVerdict::Use
@@ -217,10 +209,10 @@ namespace {
 						   : (target.deviceIsConnected ? "Target tracker pose is invalid." : "Target tracker is disconnected."));
 			return false;
 		}
-		if (std::fabs(reference.poseTimeOffset) > spacecal::kStalePoseSec || std::fabs(target.poseTimeOffset) > spacecal::kStalePoseSec) {
-			SetBlocker(std::fabs(reference.poseTimeOffset) > spacecal::kStalePoseSec
-			               ? "Reference device pose timestamp differs from its callback by over 100 ms."
-						   : "Target tracker pose timestamp differs from its callback by over 100 ms.");
+		if (!spacecal::headlock::ValidPoseOffset(reference.poseTimeOffset) || !spacecal::headlock::ValidPoseOffset(target.poseTimeOffset)) {
+			SetBlocker(!spacecal::headlock::ValidPoseOffset(reference.poseTimeOffset)
+			               ? "Reference pose offset is outside the supported range (-500 to +100 ms)."
+						   : "Target pose offset is outside the supported range (-500 to +100 ms).");
 			return false;
 		}
 
@@ -319,10 +311,14 @@ static double trackingSystemCacheTime = 0.0;
 
 static void RefreshPoseHealth(CalibrationContext& ctx, double time)
 {
-	int highest = std::max(ctx.referenceID, ctx.targetID);
-	for (int id = 0; id < (int)vr::k_unMaxTrackedDeviceCount; ++id) {
-		if (lastPoseCallbackTime[id] > 0.0 || ctx.devicePoses[id].deviceIsConnected || ctx.devicePoses[id].poseIsValid) {
-			highest = std::max(highest, id);
+	auto& tracking = spacecal::tracking::Current();
+	int highest = vr::k_unMaxTrackedDeviceCount - 1;
+	if (!tracking.Active()) {
+		highest = std::max(ctx.referenceID, ctx.targetID);
+		for (int id = 0; id < (int)vr::k_unMaxTrackedDeviceCount; ++id) {
+			if (lastPoseCallbackTime[id] > 0.0 || ctx.devicePoses[id].deviceIsConnected || ctx.devicePoses[id].poseIsValid) {
+				highest = std::max(highest, id);
+			}
 		}
 	}
 	if (highest < 0) return;
@@ -330,13 +326,14 @@ static void RefreshPoseHealth(CalibrationContext& ctx, double time)
 	vr::TrackedDevicePose_t runtimePoses[vr::k_unMaxTrackedDeviceCount] = {};
 	vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseRawAndUncalibrated, 0.0f, runtimePoses, count);
 	for (int id = 0; id < (int)count; ++id) {
+		const auto& runtime = runtimePoses[id];
+		tracking.Runtime(id, time, runtime);
 		const bool selected = id == ctx.referenceID || id == ctx.targetID;
 		if (!selected && lastPoseCallbackTime[id] == 0.0 && !ctx.devicePoses[id].deviceIsConnected && !ctx.devicePoses[id].poseIsValid) {
 			continue;
 		}
 		vr::DriverPose_t& pose = ctx.devicePoses[id];
-		const vr::TrackedDevicePose_t& runtime = runtimePoses[id];
-		if (id == ctx.targetID) poseCallbacks[id].NoteRuntimeTracking(runtime);
+		if (id == ctx.targetID) poseCallbacks[id].NoteRuntimeTracking(runtime, time);
 		spacecal::ApplyRuntimePoseState(pose, runtime.bDeviceIsConnected, runtime.bPoseIsValid, runtime.eTrackingResult);
 		spacecal::MarkPoseIfStale(pose, lastPoseCallbackTime[id], time);
 	}
@@ -360,6 +357,7 @@ static void MaintainKnownDevices(double time)
 	const auto& state = VRState::LoadCached();
 	bool changed = false;
 	for (const auto& device : state.devices) {
+		spacecal::tracking::Current().Device(device);
 		auto existing = std::find_if(knownDevices.begin(), knownDevices.end(), [&](const KnownDevice& known) {
 			return known.trackingSystem == device.trackingSystem && known.serial == device.serial;
 		});
@@ -423,6 +421,9 @@ std::string LoadedDriverBuildId()
 
 void DisconnectDriver()
 {
+	spacecal::tracking::Current().Stop();
+	calrec::SyncWithLogging(calibration, true);
+	Metrics::CloseLog();
 	Driver.Disconnect();
 	shmem.Close();
 	driverState.Clear();
@@ -623,6 +624,12 @@ static void PollHeadLockStatus(double time)
 		const protocol::HeadLockStatus& status = response.headLockStatus;
 		headLock.NoteDriverStatus(status, time);
 		Metrics::NoteHeadLockStatus(status, time);
+		spacecal::tracking::Current().HeadLock(spacecal::tracking::ClockSeconds(), static_cast<int>(headLock.Phase()), status);
+		if (calibration.observer) {
+			calibration.observer->OnHeadLockStatus(time, static_cast<uint8_t>(headLock.Phase()), status.state, status.reason,
+			                                       status.rebaseGeneration, status.innovationMm, status.innovationDeg, status.deltaMm,
+			                                       status.deltaDeg, status.rebaseMm, status.rebaseDeg);
+		}
 	}
 	catch (const std::runtime_error& e) {
 		VRSessionDriverLost(glfwGetTime(), e.what());
@@ -830,10 +837,8 @@ void RelockHeadset(bool relearn)
 bool ReadDetectionPair(int referenceId, int trackerId, Sample& sample, double& timestamp, uint64_t& continuity)
 {
 	using namespace spacecal;
-	LARGE_INTEGER now;
-	QueryPerformanceCounter(&now);
 	MatchedPoses pair;
-	if (!poseCallbacks[referenceId].MatchLatest(poseCallbacks[trackerId], PoseClockSeconds(now.QuadPart), pair)) return false;
+	if (!poseCallbacks[referenceId].MatchLatest(poseCallbacks[trackerId], spacecal::tracking::ClockSeconds(), pair)) return false;
 	sample = Sample(ConvertPose(pair.reference), ConvertPose(pair.target), pair.targetTime);
 	sample.angVelRad = (std::max)(pair.refAngVelRad, pair.targetAngVelRad);
 	sample.linVelMps = (std::max)(pair.refLinVelMps, pair.targetLinVelMps);
@@ -853,6 +858,8 @@ bool ReferenceOriginRecovering()
 	return id >= 0 && id < (int)vr::k_unMaxTrackedDeviceCount && poseCallbacks[id].RecoveringOrigin();
 }
 
+static void UpdateCalibration(CalibrationContext& ctx, double time);
+
 void CalibrationTick(double time)
 {
 	if (!vr::VRSystem() || VRSess.state != VRConnectionState::Connected || !shmem) return;
@@ -863,23 +870,52 @@ void CalibrationTick(double time)
 	ctx.timeLastTick = time;
 	if (ctx.state != CalibrationState::ContinuousStandby) standbyWasActive = false;
 	calrec::SyncWithLogging(calibration);
+	auto& tracking = spacecal::tracking::Current();
+	if (!Metrics::enableLogs && tracking.Active()) {
+		tracking.Stop();
+		Metrics::CloseLog();
+	}
+	else if (Metrics::enableLogs && !tracking.Active()) {
+		lastReferenceVerdict = lastTargetVerdict = spacecal::SampleVerdict::Use;
+		tracking.Start(spacecal::tracking::ClockSeconds(), time, Metrics::timestamp(), Driver.LoadedBuildId());
+		for (const auto& device : VRState::LoadCached().devices)
+			tracking.Device(device);
+	}
 	MaintainKnownDevices(time);
-	shmem.ReadNewPoses([&](const protocol::DriverPoseShmem::AugmentedPose& augmented_pose) {
+	const auto skipped = shmem.ReadNewPoses([&](const protocol::DriverPoseShmem::AugmentedPose& augmented_pose) {
 		if (augmented_pose.deviceId >= 0 && augmented_pose.deviceId < vr::k_unMaxTrackedDeviceCount) {
 			ctx.devicePoses[augmented_pose.deviceId] = augmented_pose.pose;
-			const double callbackTime = PoseClockSeconds(augmented_pose.sample_time.QuadPart);
+			const double callbackTime = spacecal::tracking::ClockSeconds(augmented_pose.sample_time.QuadPart);
+			tracking.Callback(callbackTime, augmented_pose);
 			poseCallbacks[augmented_pose.deviceId].Push(callbackTime, augmented_pose);
 			lastPoseCallbackTime[augmented_pose.deviceId] = callbackTime;
 		}
 	});
-	LARGE_INTEGER now;
-	QueryPerformanceCounter(&now);
 	NoteSelectedCallbacks(ctx);
-	RefreshPoseHealth(ctx, PoseClockSeconds(now.QuadPart));
+	RefreshPoseHealth(ctx, spacecal::tracking::ClockSeconds());
 	calibration.AdvancePairTime(time);
 
 	PollHeadLockStatus(time);
+	UpdateCalibration(ctx, time);
+	if (tracking.Active()) {
+		spacecal::tracking::Context snapshot{ctx.referenceID, ctx.targetID, static_cast<int>(ctx.state),
+		                                     static_cast<int>(ctx.calibrationMode), appliedCalibrationGeneration};
+		snapshot.frozen = headLock.Frozen();
+		snapshot.quashTarget = ctx.state == CalibrationState::Continuous && ctx.quashTargetInContinuous;
+		snapshot.smoothing = ctx.smoothingParams.strength;
+		snapshot.smoothControllers = ctx.smoothControllers;
+		snapshot.validProfile = ctx.validProfile;
+		if (ctx.validProfile) {
+			snapshot.translation = VRTranslationVec(ctx.calibratedTranslation);
+			snapshot.rotation = VRRotationQuat(ctx.calibratedRotation);
+			snapshot.scale = ctx.calibratedScale;
+		}
+		tracking.Tick(spacecal::tracking::ClockSeconds(), snapshot, skipped);
+	}
+}
 
+static void UpdateCalibration(CalibrationContext& ctx, double time)
+{
 	if (ctx.state == CalibrationState::Continuous && time - ctx.timeLastAssign >= 1.0) {
 		ctx.timeLastAssign = time;
 		const VRState& state = VRState::LoadCached();
@@ -978,6 +1014,7 @@ void CalibrationTick(double time)
 	calibration.SetPairPolicy(true, driverBasisExpected, driverBasisExpected);
 	auto availability = spacecal::PairAvailability::Gap;
 	const bool collected = CollectSample(ctx, availability);
+	spacecal::tracking::Current().Pair(availability, poseCallbacks[ctx.referenceID].LastTiming(), collected);
 	static bool collecting = true;
 	if (availability == spacecal::PairAvailability::Gap) {
 		calibration.InterruptSamples();
@@ -1009,8 +1046,8 @@ void CalibrationTick(double time)
 		calibration.ShiftSample();
 	bool lerp = false;
 	const bool hadValidProfile = ctx.validProfile;
-	const bool solved = continuous ? !suspect && !verifying(headLock.Report(time)) && calibration.ApplyAutomaticFilter(&lerp)
-	                               : calibration.ComputeAutomaticOneshot();
+	const bool canSolve = !continuous || (!suspect && !verifying(headLock.Report(time)));
+	const bool solved = canSolve && (continuous ? calibration.ApplyAutomaticFilter(&lerp) : calibration.ComputeAutomaticOneshot());
 	if (continuous) {
 		ctx.Progress(static_cast<int>(calibration.SampleCount()), static_cast<int>(maxSamples));
 	}

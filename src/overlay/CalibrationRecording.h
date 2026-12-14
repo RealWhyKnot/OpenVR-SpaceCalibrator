@@ -2,6 +2,7 @@
 
 #include "CalibrationCalc.h"
 
+#include <array>
 #include <iosfwd>
 #include <optional>
 #include <string>
@@ -36,7 +37,11 @@ namespace calrec {
 		void OnClear() override;
 		void OnSolveState(const CalibrationCalc& calc) override;
 		void OnGap() override;
+		void OnReferenceFrame(int referenceID, int targetID, uint32_t referenceEpoch, uint32_t targetEpoch, uint32_t basisGeneration,
+		                      uint32_t targetRuntimeEpoch, bool discarded, bool rebase) override;
 		void OnReferenceBasis(const spacecal::headlock::Pose& basis, bool confirmedRebase, bool discardSamples) override;
+		void OnHeadLockStatus(double time, uint8_t phase, uint8_t state, uint8_t reason, uint32_t rebases, float innMm, float innDeg,
+		                      float deltaMm, float deltaDeg, float rebaseMm, float rebaseDeg) override;
 		void OnSample(const Sample& sample) override;
 		void OnTimedSample(const Sample& sample, double referenceTime, double trackerTime) override;
 		void OnPairPolicy(bool motionGuard, bool originGuard, bool driverBasis) override;
@@ -51,6 +56,9 @@ namespace calrec {
 
 		std::ostream& out_;
 		double lastFlush_ = 0.0;
+		double lastStatusTime_ = -INFINITY;
+		uint8_t phase_ = 0, state_ = 0, reason_ = 0;
+		uint32_t rebases_ = 0;
 		std::optional<bool> asyncMountCheck_;
 	};
 
@@ -84,6 +92,18 @@ namespace calrec {
 		size_t headLockReleases = 0;
 		size_t originRebases = 0;
 		size_t trackerQuarantines = 0;
+		size_t filterSolves = 0;
+		size_t legacyFallbackSolves = 0;
+		size_t untrustedSamples = 0;
+		size_t mountCheckAttempts = 0;
+		size_t mountCheckAccepts = 0;
+		std::array<size_t, 8> mountRejectCounts{};
+		double bestUntrustedMaxEig = INFINITY;
+		int bestUntrustedWindow = 0;
+		double bestUntrustedSigRDeg = 0.0;
+		double bestUntrustedSigTMm = 0.0;
+		size_t refFrameEvents = 0;
+		size_t headLockStatusEvents = 0;
 		std::vector<ReplayedSolve> solves;
 		std::vector<Sample> kept;
 	};
@@ -94,6 +114,6 @@ namespace calrec {
 	double TranslationGapMm(const Eigen::AffineCompact3d& a, const Eigen::AffineCompact3d& b);
 	double RotationGapDeg(const Eigen::AffineCompact3d& a, const Eigen::AffineCompact3d& b);
 
-	void SyncWithLogging(CalibrationCalc& calc);
+	void SyncWithLogging(CalibrationCalc& calc, bool disconnect = false);
 
 }

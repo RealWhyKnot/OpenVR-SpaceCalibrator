@@ -137,6 +137,15 @@ namespace calrec {
 			PutNumber(out, checkpoint.estSigR);
 			PutNumber(out, checkpoint.estSigT);
 			PutFlag(out, checkpoint.sessionConfirmed);
+			if (continuity.quarantine) {
+				const auto& progress = *continuity.quarantine;
+				out << " quarantine " << progress.samples;
+				for (const auto* sample : {&progress.anchor, &progress.previous}) {
+					PutNumber(out, sample->timestamp);
+					PutPose(out, sample->ref.rot, sample->ref.trans);
+					PutPose(out, sample->target.rot, sample->target.trans);
+				}
+			}
 		}
 
 		void WriteFilterState(std::ostream& out, const CalibrationCalc& calc)
@@ -172,6 +181,8 @@ namespace calrec {
 
 	void Recorder::Begin(const CalibrationCalc& calc)
 	{
+		lastStatusTime_ = -INFINITY;
+		asyncMountCheck_.reset();
 		out_ << kFormatHeader << '\n';
 		OnClear();
 		out_ << "engine " << (calc.engine == ContinuousEngine::Filter ? '1' : '0') << '\n';
@@ -191,6 +202,20 @@ namespace calrec {
 		OnPairPolicy(calc.guardPairMotion, calc.guardOrigin, calc.useDriverBasis);
 		OnMountCheckMode(calc.asyncMountCheck);
 		if (calc.engine == ContinuousEngine::Filter) WriteFilterState(out_, calc);
+		const auto& progress = calc.Progress();
+		if (progress.pushedSamples || calc.isValid()) {
+			out_ << "auto-progress " << progress.pushedSamples << ' ' << progress.lastFitSamples << ' ' << progress.lastFallbackSample
+			     << ' ' << progress.oneShotProgressPct;
+			PutNumber(out_, progress.lastApply);
+			PutNumber(out_, progress.lastFallbackAttempt);
+			PutFlag(out_, progress.lastApplyFromFilter);
+			if (std::isfinite(progress.previousFit.score)) {
+				PutNumber(out_, progress.previousFit.score);
+				PutTransform(out_, progress.previousFit.calibration);
+				PutTransform(out_, progress.previousFit.mount);
+			}
+			out_ << '\n';
+		}
 		Flush(true);
 	}
 
@@ -247,12 +272,48 @@ namespace calrec {
 		Flush(true);
 	}
 
+	void Recorder::OnReferenceFrame(int referenceID, int targetID, uint32_t referenceEpoch, uint32_t targetEpoch, uint32_t basisGeneration,
+	                                uint32_t targetRuntimeEpoch, bool discarded, bool rebase)
+	{
+		out_ << "ref-frame " << referenceID << ' ' << targetID << ' ' << referenceEpoch << ' ' << targetEpoch << ' ' << basisGeneration
+		     << ' ' << targetRuntimeEpoch;
+		PutFlag(out_, discarded);
+		PutFlag(out_, rebase);
+		out_ << '\n';
+		Flush(true);
+	}
+
 	void Recorder::OnReferenceBasis(const spacecal::headlock::Pose& basis, bool confirmedRebase, bool discardSamples)
 	{
 		out_ << "basis";
 		PutGuardPose(out_, basis);
 		PutFlag(out_, confirmedRebase);
 		if (discardSamples) PutFlag(out_, discardSamples);
+		out_ << '\n';
+		Flush(true);
+	}
+
+	void Recorder::OnHeadLockStatus(double time, uint8_t phase, uint8_t state, uint8_t reason, uint32_t rebases, float innMm, float innDeg,
+	                                float deltaMm, float deltaDeg, float rebaseMm, float rebaseDeg)
+	{
+		if (phase == phase_ && state == state_ && reason == reason_ && rebases == rebases_ && time >= lastStatusTime_ &&
+		    time - lastStatusTime_ < 30.0)
+			return;
+		lastStatusTime_ = time;
+		phase_ = phase;
+		state_ = state;
+		reason_ = reason;
+		rebases_ = rebases;
+		out_ << "hl-status";
+		PutNumber(out_, time);
+		out_ << ' ' << static_cast<unsigned>(phase) << ' ' << static_cast<unsigned>(state) << ' ' << static_cast<unsigned>(reason) << ' '
+		     << rebases;
+		PutNumber(out_, innMm);
+		PutNumber(out_, innDeg);
+		PutNumber(out_, deltaMm);
+		PutNumber(out_, deltaDeg);
+		PutNumber(out_, rebaseMm);
+		PutNumber(out_, rebaseDeg);
 		out_ << '\n';
 		Flush(true);
 	}
@@ -317,26 +378,30 @@ namespace calrec {
 		PutFlag(out_, call.ignoreOutliers);
 		PutOutcome(out_, SolveOutcome::Capture(calc, returned, lerp));
 		out_ << '\n';
-		Flush(!returned || calc.Filter().LastEvent().kind != jointcal::FilterEvent::None);
+		Flush();
 	}
 
-	void SyncWithLogging(CalibrationCalc& calc)
+	void SyncWithLogging(CalibrationCalc& calc, bool disconnect)
 	{
 		static std::ofstream file;
 		static std::unique_ptr<Recorder> recorder;
-		static bool failed = false;
+		static double retryAt = 0, sizeCheckAt = 0;
 		static ContinuousEngine recordedEngine = ContinuousEngine::Legacy;
 
-		if (!Metrics::enableLogs) {
+		if (!Metrics::enableLogs || disconnect) {
 			if (recorder) {
 				if (calc.observer == recorder.get()) calc.observer = nullptr;
 				recorder.reset();
 				file.close();
 			}
-			failed = false;
+			retryAt = sizeCheckAt = 0;
 			return;
 		}
-		if (recorder && recorder->NeedsSegment(Metrics::kReplaySegmentBytes)) {
+		const auto now = Metrics::timestamp();
+		const bool checkSize = now >= sizeCheckAt;
+		if (checkSize) sizeCheckAt = now + 1.0;
+		if (recorder && (!file.good() || (checkSize && recorder->NeedsSegment(Metrics::kReplaySegmentBytes)))) {
+			if (!file.good()) retryAt = now + 30;
 			calc.observer = nullptr;
 			recorder.reset();
 			file.close();
@@ -350,9 +415,9 @@ namespace calrec {
 			}
 			return;
 		}
-		if (failed) return;
+		if (now < retryAt) return;
 		if (!Metrics::OpenLogStream(L"spacecal_replay", file)) {
-			failed = true;
+			retryAt = now + 30;
 			return;
 		}
 		recorder = std::make_unique<Recorder>(file);

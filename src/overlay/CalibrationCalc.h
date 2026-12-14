@@ -43,7 +43,9 @@ public:
 	virtual void OnClear() = 0;
 	virtual void OnSolveState(const CalibrationCalc&) {}
 	virtual void OnGap() {}
+	virtual void OnReferenceFrame(int, int, uint32_t, uint32_t, uint32_t, uint32_t, bool, bool) {}
 	virtual void OnReferenceBasis(const spacecal::headlock::Pose&, bool, bool) {}
+	virtual void OnHeadLockStatus(double, uint8_t, uint8_t, uint8_t, uint32_t, float, float, float, float, float, float) {}
 	virtual void OnSample(const Sample& sample) = 0;
 	virtual void OnTimedSample(const Sample& sample, double, double) { OnSample(sample); }
 	virtual void OnPairPolicy(bool, bool, bool) {}
@@ -66,11 +68,29 @@ public:
 		double axisVariance = 0.0;
 	};
 
+	struct AutomaticProgress
+	{
+		RigidCalibrationFit previousFit;
+		size_t lastFitSamples = 0, pushedSamples = 0, lastFallbackSample = 0;
+		int oneShotProgressPct = 0;
+		double lastApply = -INFINITY, lastFallbackAttempt = -INFINITY;
+		bool lastApplyFromFilter = false;
+	};
+
+	const AutomaticProgress& Progress() const { return m_progress; }
+	bool RestoreProgress(const AutomaticProgress& progress);
+
 	struct RebaseProgress
 	{
 		std::optional<Eigen::AffineCompact3d> anchor, candidate;
 		bool jumpRestarted = false, mountReplaced = false;
 		int cleanApplies = 0, stableBatches = 0;
+	};
+
+	struct QuarantineProgress
+	{
+		size_t samples;
+		Sample anchor, previous;
 	};
 
 	struct FilterContinuity
@@ -84,6 +104,7 @@ public:
 		bool guardMountSet = false, waitForDriverBasis = false, fresh = false, recoveringRebase = false;
 		double driverBasisDeadline = 0.0, rebaseDeadline = 0.0;
 		RebaseProgress rebase;
+		std::optional<QuarantineProgress> quarantine;
 	};
 
 	bool enableStaticRecalibration;
@@ -103,7 +124,7 @@ public:
 		m_isValid = state.valid;
 		m_estimatedTransformation = state.transformation;
 		m_axisVariance = state.axisVariance;
-		m_lastApplyFromFilter = state.valid && FilterActive();
+		m_progress.lastApplyFromFilter = state.valid && FilterActive();
 		if (m_rebase.anchor) {
 			if (state.valid)
 				m_rebase.anchor = state.transformation;
@@ -132,7 +153,7 @@ public:
 	}
 
 	bool isValid() const { return m_isValid; }
-	bool LastApplyFromFilter() const { return m_lastApplyFromFilter; }
+	bool LastApplyFromFilter() const { return m_progress.lastApplyFromFilter; }
 
 	SolveRejection LastRejection() const { return m_lastRejection; }
 	bool RecoveringRebase() const { return m_recoveringRebase; }
@@ -174,14 +195,16 @@ public:
 	void RestoreRetainedSample(const Sample& sample)
 	{
 		m_samples.push_back(sample);
-		++m_pushedSamples;
+		++m_progress.pushedSamples;
 	}
 
 	bool FilterActive() const { return engine == ContinuousEngine::Filter && m_filter.Trusted() && m_filter.HasCalibration(); }
 
+	bool FilterMountVerified() const { return FilterActive() && (m_mountTrusted || m_filter.SessionConfirmed()); }
+
 	bool TrustedFilterMount(Eigen::AffineCompact3d& mount) const
 	{
-		if (!FilterActive()) return false;
+		if (!FilterMountVerified()) return false;
 		const jointcal::State& state = m_filter.Get();
 		mount = Eigen::AffineCompact3d::Identity();
 		mount.linear() = state.Rx;
@@ -212,7 +235,7 @@ public:
 
 	bool ComputeOneshot(const bool ignoreOutliers);
 	bool ComputeAutomaticOneshot();
-	int OneShotProgressPct() const { return m_oneShotProgressPct; }
+	int OneShotProgressPct() const { return m_progress.oneShotProgressPct; }
 	bool ApplyAutomaticFilter(bool* lerpOut = nullptr);
 	bool ComputeIncremental(bool& lerp, double threshold, double relPoseMaxError, const bool ignoreOutliers);
 
@@ -232,7 +255,7 @@ public:
 
 private:
 	bool m_isValid;
-	bool m_lastApplyFromFilter = false;
+	AutomaticProgress m_progress;
 	Eigen::AffineCompact3d m_estimatedTransformation = Eigen::AffineCompact3d::Identity();
 	bool m_relativePosCalibrated = false;
 	bool m_mountTrusted = false;
@@ -240,13 +263,6 @@ private:
 	Eigen::AffineCompact3d m_refToTargetPose = Eigen::AffineCompact3d::Identity();
 
 	std::deque<Sample> m_samples;
-	RigidCalibrationFit m_previousFit;
-	size_t m_lastFitSamples = 0;
-	size_t m_pushedSamples = 0;
-	size_t m_lastFallbackSample = 0;
-	int m_oneShotProgressPct = 0;
-	double m_lastAutomaticApply = -INFINITY;
-	double m_lastAutomaticFallbackAttempt = -INFINITY;
 	SolveRejection m_lastRejection = SolveRejection::None;
 	std::string m_rejectionDetail;
 
@@ -268,25 +284,19 @@ private:
 	int m_filterAge = 0;
 	int m_filterHeld = 0;
 	long long m_filterBatches = 0;
-	std::string m_lastFilterHoldReason;
-	double m_lastFilterHoldLogTime = -INFINITY;
 	double m_lastFilterDiagLogTime = -INFINITY;
+	double m_lastMountDiagLogTime = -INFINITY;
 	double m_lastLoggedJumpScale = 1.0;
 	bool m_lastLoggedSoftLock = false;
 	bool m_haveLoggedFilterDiag = false;
-	double m_lastLegacyFallbackLogTime = -INFINITY;
+	bool m_usingFallback = false;
 	static constexpr int kFilterConfirmBatches = 8;
 	static constexpr int kFilterHoldLimitBatches = 60;
 	static constexpr double kFilterHoldMetres = 0.020;
 	static constexpr double kFilterHoldRadians = 1.0 * EIGEN_PI / 180.0;
 	static constexpr double kQuarantineRecoverySeconds = 2.5;
 	static constexpr size_t kQuarantineMinSamples = 15;
-	bool m_quarantineTracking = false;
-	double m_quarantineSince = -INFINITY;
-	double m_quarantineLastTime = -INFINITY;
-	Sample m_quarantineAnchor;
-	Sample m_quarantinePrev;
-	size_t m_quarantineSamples = 0;
+	std::optional<QuarantineProgress> m_quarantine;
 
 	enum class FilterOutcome
 	{
@@ -296,7 +306,6 @@ private:
 	};
 
 	void SeedFilter();
-	void ResetQuarantineTracking();
 	bool ObserveQuarantineRecovery(const Sample& sample);
 	void BeginRebaseRecovery();
 	void ClearRebaseRecovery();
