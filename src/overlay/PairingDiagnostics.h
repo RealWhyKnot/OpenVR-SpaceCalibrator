@@ -85,10 +85,9 @@ namespace spacecal {
 		line += DescribePairSide("reference", referenceSerial, timing.now, timing.referenceTime, timing.referenceOffset);
 		line += "; ";
 		line += DescribePairSide("target", targetSerial, timing.now, timing.targetTime, timing.targetOffset);
-		char tail[96];
-		snprintf(tail, sizeof tail, "; delta %.1f ms (limits %.0f ms pair, %.0f ms age)",
-		         (timing.referenceTime - timing.targetTime) * 1000.0, headlock::kPairSkewSeconds * 1000.0,
-		         headlock::kPairAgeSeconds * 1000.0);
+		char tail[152];
+		snprintf(tail, sizeof tail, "; delta %.1f ms after lag %.1f ms (pair limit %.0f ms, callback limit %.0f ms)",
+		         timing.ResidualSeconds() * 1000.0, timing.lag * 1000.0, headlock::kPairSkewSeconds * 1000.0, kStalePoseSec * 1000.0);
 		line += tail;
 		return line;
 	}
@@ -108,7 +107,7 @@ namespace spacecal {
 			window_.Add(availability, timing.rejection);
 			if (availability != PairAvailability::Skewed) return false;
 			if (std::isfinite(timing.referenceTime) && std::isfinite(timing.targetTime))
-				worstSkewMs_ = (std::max)(worstSkewMs_, std::fabs(timing.referenceTime - timing.targetTime) * 1000.0);
+				worstSkewMs_ = (std::max)(worstSkewMs_, std::fabs(timing.ResidualSeconds()) * 1000.0);
 			if (loggedSkew_) return false;
 			loggedSkew_ = true;
 			return true;
@@ -162,7 +161,7 @@ namespace spacecal {
 			window_.Add(availability, timing.rejection);
 			attempt_.Add(availability, timing.rejection);
 			if (std::isfinite(timing.referenceTime) && std::isfinite(timing.targetTime))
-				deltasMs_.push_back((timing.referenceTime - timing.targetTime) * 1000.0);
+				deltasMs_.push_back(timing.ResidualSeconds() * 1000.0);
 			if (std::isfinite(timing.referenceOffset)) referenceOffset_ = timing.referenceOffset;
 			if (std::isfinite(timing.targetOffset)) targetOffset_ = timing.targetOffset;
 			if (availability != PairAvailability::Fresh && availability != PairAvailability::Skewed) return;

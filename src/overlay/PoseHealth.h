@@ -21,13 +21,6 @@ namespace spacecal {
 		return callbackTime + (std::isfinite(pose.poseTimeOffset) ? pose.poseTimeOffset : 0.0);
 	}
 
-	inline bool FreshPosePair(double now, double referenceTime, double targetTime)
-	{
-		return std::isfinite(referenceTime) && std::isfinite(targetTime) && std::fabs(now - referenceTime) <= headlock::kPairAgeSeconds &&
-		       std::fabs(now - targetTime) <= headlock::kPairAgeSeconds &&
-		       std::fabs(referenceTime - targetTime) <= headlock::kPairSkewSeconds;
-	}
-
 	enum class PairRejection
 	{
 		None,
@@ -38,14 +31,27 @@ namespace spacecal {
 		Count
 	};
 
-	inline PairRejection ClassifyPairTiming(double now, bool referenceCandidate, double referenceTime, double targetTime)
+	inline double PairAgeLimit(double offset, double otherOffset, double lag)
+	{
+		return kStalePoseSec - (std::min)({0.0, offset, otherOffset + lag});
+	}
+
+	inline PairRejection ClassifyPairTiming(double now, bool referenceCandidate, double referenceTime, double targetTime,
+	                                        double referenceOffset = 0, double targetOffset = 0, double lag = 0)
 	{
 		if (!referenceCandidate) return PairRejection::NoReference;
-		if (!std::isfinite(referenceTime) || std::fabs(now - referenceTime) > headlock::kPairAgeSeconds)
-			return PairRejection::ReferenceStale;
-		if (!std::isfinite(targetTime) || std::fabs(now - targetTime) > headlock::kPairAgeSeconds) return PairRejection::TargetStale;
-		if (std::fabs(referenceTime - targetTime) > headlock::kPairSkewSeconds) return PairRejection::PairDelta;
+		const auto stale = [now](double time, double ageLimit) {
+			return !std::isfinite(now) || !std::isfinite(time) || time > now + kStalePoseSec || time < now - ageLimit;
+		};
+		if (stale(referenceTime, PairAgeLimit(referenceOffset, targetOffset, lag))) return PairRejection::ReferenceStale;
+		if (stale(targetTime, PairAgeLimit(targetOffset, referenceOffset, -lag))) return PairRejection::TargetStale;
+		if (std::fabs(referenceTime - (targetTime + lag)) > headlock::kPairSkewSeconds) return PairRejection::PairDelta;
 		return PairRejection::None;
+	}
+
+	inline bool FreshPosePair(double now, double referenceTime, double targetTime)
+	{
+		return ClassifyPairTiming(now, true, referenceTime, targetTime) == PairRejection::None;
 	}
 
 	inline const char* PairRejectionName(PairRejection rejection)
@@ -66,6 +72,10 @@ namespace spacecal {
 		PairRejection rejection = PairRejection::None;
 		bool referenceCandidate = false;
 		double now = NAN, referenceTime = NAN, targetTime = NAN, referenceOffset = NAN, targetOffset = NAN;
+		double lag = 0.0;
+		bool lagLocked = false;
+
+		double ResidualSeconds() const { return referenceTime - (targetTime + lag); }
 	};
 
 	enum class SampleVerdict
@@ -212,101 +222,80 @@ namespace spacecal {
 		void Push(double callbackTime, const protocol::DriverPoseShmem::AugmentedPose& sample)
 		{
 			const double time = DevicePoseTime(callbackTime, sample.pose);
-			const bool usable = sample.admission == protocol::PoseAdmission::Ready && std::fabs(time - callbackTime) <= kStalePoseSec &&
-			                    sample.pose.deviceIsConnected && ClassifySamplePose(sample.pose) == SampleVerdict::Use;
+			const bool usable = sample.admission == protocol::PoseAdmission::Ready && std::isfinite(callbackTime) &&
+			                    headlock::ValidPoseOffset(sample.pose.poseTimeOffset) && sample.pose.deviceIsConnected &&
+			                    ClassifySamplePose(sample.pose) == SampleVerdict::Use;
 			if (!usable || (std::isfinite(latestTime_) && time - latestTime_ > kStalePoseSec) ||
 			    sample.referenceBasisGeneration != basisGeneration_ || sample.continuityEpoch != continuityEpoch_)
 				DiscardHistory();
 			basisGeneration_ = sample.referenceBasisGeneration;
 			continuityEpoch_ = sample.continuityEpoch;
 			admission_ = sample.admission;
-			driverOutOfRange_ = sample.admission == protocol::PoseAdmission::Unavailable && sample.pose.deviceIsConnected &&
-			                    !sample.pose.poseIsValid && sample.pose.result == vr::TrackingResult_Running_OutOfRange;
-			if (usable) {
+			const bool outOfRange = !usable && sample.pose.deviceIsConnected && sample.pose.result == vr::TrackingResult_Running_OutOfRange;
+			if (outOfRange) {
+				driverOutOfRange_ = true;
+				if (std::isfinite(callbackTime)) lastDriverOutOfRange_ = callbackTime;
+			}
+			else if (usable) {
+				driverOutOfRange_ = false;
+				if (std::isfinite(callbackTime)) {
+					lastDriverReady_ = callbackTime;
+					lastCallbackTime_ = callbackTime;
+				}
 				if (time > latestTime_) latestTime_ = time;
 				history_.Push(time, sample.pose);
+				double speed = 0.0;
+				if (speedRing_.CanPush(time - 0.015) && history_.CentralAngularSpeed(time - 0.015, 0.015, speed))
+					speedRing_.Push(time - 0.015, speed);
+			}
+			else {
+				driverOutOfRange_ = false;
 			}
 		}
 
-		void NoteRuntimeTracking(const vr::TrackedDevicePose_t& runtime)
+		void NoteRuntimeTracking(const vr::TrackedDevicePose_t& runtime, double now = NAN)
 		{
+			constexpr double kRuntimeOcclusionGraceSec = 0.50;
+			constexpr double kDriverOutOfRangeMemorySec = 0.25;
+			constexpr double kDriverQuietGraceSec = 0.025;
 			runtimeTracking_ =
 			    runtime.bDeviceIsConnected && runtime.bPoseIsValid && runtime.eTrackingResult == vr::TrackingResult_Running_OK;
 			if (!runtimeTracking_) {
-				const bool sameOcclusion = driverOutOfRange_ && runtime.bDeviceIsConnected && !runtime.bPoseIsValid &&
-				                           runtime.eTrackingResult == vr::TrackingResult_Running_OutOfRange;
+				const bool runtimeOutOfRange =
+				    runtime.bDeviceIsConnected && !runtime.bPoseIsValid && runtime.eTrackingResult == vr::TrackingResult_Running_OutOfRange;
+				bool sameOcclusion = driverOutOfRange_ && runtimeOutOfRange;
+				if (std::isfinite(now)) {
+					if (!std::isfinite(runtimeOutOfRangeSince_)) {
+						runtimeOutOfRangeSince_ = now;
+						occlusionMatchedDriver_ = false;
+					}
+					const double duration = now - runtimeOutOfRangeSince_;
+					const bool recentDriverOutOfRange =
+					    std::isfinite(lastDriverOutOfRange_) && now - lastDriverOutOfRange_ <= kDriverOutOfRangeMemorySec;
+					const bool driverQuiet = !std::isfinite(lastDriverReady_) || now - lastDriverReady_ > kDriverQuietGraceSec;
+					if (driverOutOfRange_ || recentDriverOutOfRange || driverQuiet) occlusionMatchedDriver_ = true;
+					sameOcclusion = runtimeOutOfRange && duration <= kRuntimeOcclusionGraceSec && occlusionMatchedDriver_;
+				}
 				runtimeBreak_ |= !sameOcclusion;
 				DiscardHistory();
 			}
-			else if (runtimeBreak_) {
-				++runtimeEpoch_;
-				runtimeBreak_ = false;
+			else {
+				runtimeOutOfRangeSince_ = INFINITY;
+				occlusionMatchedDriver_ = false;
+				if (runtimeBreak_) {
+					++runtimeEpoch_;
+					runtimeBreak_ = false;
+				}
 			}
 		}
 
 		bool RecoveringOrigin() const { return admission_ == protocol::PoseAdmission::RecoveringOrigin; }
+		double EstimatedLagSeconds() const { return lagEstimator_.Locked() ? lagEstimator_.Lag() : 0.0; }
 
 		bool MatchLatest(const PoseCallbacks& target, double now, MatchedPoses& pair) const
 		{
-			if (RecoveringOrigin() || target.RecoveringOrigin() || !target.runtimeTracking_) return false;
-			vr::DriverPose_t refPose{};
-			vr::DriverPose_t targetPose{};
-			double refTime = 0.0, targetTime = 0.0;
-			double refAngVel = 0.0, refLinVel = 0.0;
-			double targetAngVel = 0.0, targetLinVel = 0.0;
-			if (latestTime_ < target.latestTime_) {
-				std::size_t refAge = 0;
-				const Entry* reference = history_.Nearest(latestTime_, -INFINITY, headlock::kPairSkewSeconds, &refAge);
-				if (!reference) return false;
-				refPose = reference->pose;
-				refTime = reference->time;
-				history_.VelocityAtAge(refAge, refAngVel, refLinVel);
-				if (target.history_.InterpolateAt(refTime, targetPose, targetAngVel, targetLinVel)) {
-					targetTime = refTime;
-					if (!FreshPosePair(now, refTime, targetTime)) return false;
-				}
-				else {
-					std::size_t tgtAge = 0;
-					const Entry* tracking = target.history_.Nearest(refTime, -INFINITY, headlock::kPairSkewSeconds, &tgtAge);
-					if (!tracking || !FreshPosePair(now, refTime, tracking->time)) return false;
-					targetPose = tracking->pose;
-					targetTime = tracking->time;
-					target.history_.VelocityAtAge(tgtAge, targetAngVel, targetLinVel);
-				}
-			}
-			else {
-				std::size_t tgtAge = 0;
-				const Entry* tracking = target.history_.Nearest(target.latestTime_, -INFINITY, headlock::kPairSkewSeconds, &tgtAge);
-				if (!tracking) return false;
-				targetPose = tracking->pose;
-				targetTime = tracking->time;
-				target.history_.VelocityAtAge(tgtAge, targetAngVel, targetLinVel);
-				if (history_.InterpolateAt(targetTime, refPose, refAngVel, refLinVel)) {
-					refTime = targetTime;
-					if (!FreshPosePair(now, refTime, targetTime)) return false;
-				}
-				else {
-					std::size_t refAge = 0;
-					const Entry* reference = history_.Nearest(targetTime, -INFINITY, headlock::kPairSkewSeconds, &refAge);
-					if (!reference || !FreshPosePair(now, reference->time, targetTime)) return false;
-					refPose = reference->pose;
-					refTime = reference->time;
-					history_.VelocityAtAge(refAge, refAngVel, refLinVel);
-				}
-			}
-			pair = {refPose,
-			        targetPose,
-			        refTime,
-			        targetTime,
-			        basisGeneration_,
-			        continuityEpoch_,
-			        target.continuityEpoch_,
-			        target.runtimeEpoch_,
-			        refAngVel,
-			        targetAngVel,
-			        refLinVel,
-			        targetLinVel};
-			return true;
+			PairTiming timing;
+			return FindPair(target, now, pair, timing, false) == PairAvailability::Fresh;
 		}
 
 		const PairTiming& LastTiming() const { return timing_; }
@@ -318,86 +307,14 @@ namespace spacecal {
 				gap_ = target.gap_ = false;
 				return PairAvailability::Gap;
 			}
-			if (std::fabs(now - latestTime_) > kStalePoseSec || std::fabs(now - target.latestTime_) > kStalePoseSec)
-				return PairAvailability::Gap;
-			vr::DriverPose_t refPose{};
-			vr::DriverPose_t targetPose{};
-			double refTime = 0.0, targetTime = 0.0;
-			double refAngVel = 0.0, refLinVel = 0.0;
-			double targetAngVel = 0.0, targetLinVel = 0.0;
-			if (latestTime_ < target.latestTime_) {
-				std::size_t refAge = 0;
-				const Entry* reference =
-				    history_.Nearest(latestTime_, consumedTime_ + headlock::kMinStep, headlock::kPairSkewSeconds, &refAge);
-				if (!reference) return PairAvailability::Waiting;
-				refPose = reference->pose;
-				refTime = reference->time;
-				history_.VelocityAtAge(refAge, refAngVel, refLinVel);
-				const bool targetStepOk = refTime >= target.consumedTime_ + headlock::kMinStep;
-				if (targetStepOk && target.history_.InterpolateAt(refTime, targetPose, targetAngVel, targetLinVel) &&
-				    FreshPosePair(now, refTime, refTime)) {
-					targetTime = refTime;
-				}
-				else {
-					std::size_t tgtAge = 0;
-					const Entry* tracking =
-					    target.history_.Nearest(refTime, target.consumedTime_ + headlock::kMinStep, headlock::kPairSkewSeconds, &tgtAge);
-					if (!tracking || !FreshPosePair(now, refTime, tracking->time)) {
-						const auto* candidate =
-						    tracking ? tracking : target.history_.Nearest(refTime, target.consumedTime_ + headlock::kMinStep, INFINITY);
-						timing_ = Timing(now, true, reference, candidate);
-						return PairAvailability::Skewed;
-					}
-					targetPose = tracking->pose;
-					targetTime = tracking->time;
-					target.history_.VelocityAtAge(tgtAge, targetAngVel, targetLinVel);
-				}
+			if (!CallbacksFresh(target, now)) return PairAvailability::Gap;
+			UpdateLagEstimate(target, now);
+			const auto result = FindPair(target, now, pair, timing_, true);
+			if (result == PairAvailability::Fresh) {
+				consumedTime_ = timing_.referenceTime;
+				target.consumedTime_ = timing_.targetTime;
 			}
-			else {
-				std::size_t tgtAge = 0;
-				const Entry* tracking = target.history_.Nearest(target.latestTime_, target.consumedTime_ + headlock::kMinStep,
-				                                                headlock::kPairSkewSeconds, &tgtAge);
-				if (!tracking) return PairAvailability::Waiting;
-				targetPose = tracking->pose;
-				targetTime = tracking->time;
-				target.history_.VelocityAtAge(tgtAge, targetAngVel, targetLinVel);
-				const bool refStepOk = targetTime >= consumedTime_ + headlock::kMinStep;
-				if (refStepOk && history_.InterpolateAt(targetTime, refPose, refAngVel, refLinVel) &&
-				    FreshPosePair(now, targetTime, targetTime)) {
-					refTime = targetTime;
-				}
-				else {
-					std::size_t refAge = 0;
-					const Entry* reference =
-					    history_.Nearest(targetTime, consumedTime_ + headlock::kMinStep, headlock::kPairSkewSeconds, &refAge);
-					if (!reference || !FreshPosePair(now, reference->time, targetTime)) {
-						const auto* candidate =
-						    reference ? reference : history_.Nearest(targetTime, consumedTime_ + headlock::kMinStep, INFINITY);
-						const auto* shown = candidate ? candidate : history_.Nearest(targetTime, -INFINITY, INFINITY);
-						timing_ = Timing(now, candidate != nullptr, shown, tracking);
-						return PairAvailability::Skewed;
-					}
-					refPose = reference->pose;
-					refTime = reference->time;
-					history_.VelocityAtAge(refAge, refAngVel, refLinVel);
-				}
-			}
-			timing_ = TimingValues(now, true, refTime, refPose.poseTimeOffset, targetTime, targetPose.poseTimeOffset);
-			consumedTime_ = refTime;
-			target.consumedTime_ = targetTime;
-			pair = {refPose,
-			        targetPose,
-			        refTime,
-			        targetTime,
-			        basisGeneration_,
-			        continuityEpoch_,
-			        target.continuityEpoch_,
-			        target.runtimeEpoch_,
-			        refAngVel,
-			        targetAngVel,
-			        refLinVel,
-			        targetLinVel};
-			return PairAvailability::Fresh;
+			return result;
 		}
 
 	private:
@@ -502,48 +419,138 @@ namespace spacecal {
 				}
 			}
 
+			bool CentralAngularSpeed(double time, double halfWindow, double& speedRad) const
+			{
+				vr::DriverPose_t a{}, b{};
+				double dummyAng = 0.0, dummyLin = 0.0;
+				if (!InterpolateAt(time - halfWindow, a, dummyAng, dummyLin) || !InterpolateAt(time + halfWindow, b, dummyAng, dummyLin))
+					return false;
+				const headlock::Pose wa = DriverPoseWorld(a);
+				const headlock::Pose wb = DriverPoseWorld(b);
+				const double ang = headlock::Turn(wa, wb);
+				if (!std::isfinite(ang) || ang > 30.0 * headlock::kDeg) return false;
+				speedRad = ang / (2.0 * halfWindow);
+				return true;
+			}
+
 		private:
 			const Entry& At(std::size_t age) const { return entries_[(next_ + entries_.size() - 1 - age) % entries_.size()]; }
 
-			std::array<Entry, 128> entries_;
+			std::array<Entry, 256> entries_;
 			std::size_t next_ = 0, count_ = 0;
 		};
 
-		static PairTiming TimingValues(double now, bool referenceCandidate, double referenceTime, double referenceOffset, double targetTime,
-		                               double targetOffset)
+		bool CallbacksFresh(const PoseCallbacks& target, double now) const
 		{
-			PairTiming timing;
-			timing.referenceCandidate = referenceCandidate;
-			timing.now = now;
-			timing.referenceTime = referenceTime;
-			timing.referenceOffset = referenceOffset;
-			timing.targetTime = targetTime;
-			timing.targetOffset = targetOffset;
-			timing.rejection = ClassifyPairTiming(now, referenceCandidate, timing.referenceTime, timing.targetTime);
-			return timing;
+			return std::isfinite(lastCallbackTime_) && std::isfinite(target.lastCallbackTime_) &&
+			       std::fabs(now - lastCallbackTime_) <= kStalePoseSec && std::fabs(now - target.lastCallbackTime_) <= kStalePoseSec;
 		}
 
-		static PairTiming Timing(double now, bool referenceCandidate, const Entry* reference, const Entry* target)
+		PairAvailability FindPair(const PoseCallbacks& target, double now, MatchedPoses& pair, PairTiming& timing, bool consume) const
 		{
-			return TimingValues(now, referenceCandidate, reference ? reference->time : NAN,
-			                    reference ? reference->pose.poseTimeOffset : NAN, target ? target->time : NAN,
-			                    target ? target->pose.poseTimeOffset : NAN);
+			if (RecoveringOrigin() || target.RecoveringOrigin() || !target.runtimeTracking_ || !CallbacksFresh(target, now))
+				return PairAvailability::Gap;
+			timing.now = now;
+			timing.lagLocked = lagTarget_ == &target && lagEstimator_.Locked();
+			timing.lag = timing.lagLocked ? lagEstimator_.Lag() : 0.0;
+			const bool anchorReference = latestTime_ < target.latestTime_ + timing.lag;
+			const auto& anchor = anchorReference ? *this : target;
+			const auto& other = anchorReference ? target : *this;
+			const double anchorMin = consume ? anchor.consumedTime_ + headlock::kMinStep : -INFINITY;
+			const double otherMin = consume ? other.consumedTime_ + headlock::kMinStep : -INFINITY;
+			std::size_t anchorAge = 0;
+			const Entry* first = anchor.history_.Nearest(anchor.latestTime_, anchorMin, headlock::kPairSkewSeconds, &anchorAge);
+			if (!first) return PairAvailability::Waiting;
+
+			const double want = first->time + (anchorReference ? -timing.lag : timing.lag);
+			double firstAngular = 0.0, firstLinear = 0.0, otherAngular = 0.0, otherLinear = 0.0;
+			Entry interpolated;
+			const Entry* second = nullptr;
+			if (want >= otherMin && other.history_.InterpolateAt(want, interpolated.pose, otherAngular, otherLinear)) {
+				interpolated.time = want;
+				second = &interpolated;
+			}
+			else {
+				std::size_t otherAge = 0;
+				second = other.history_.Nearest(want, otherMin, INFINITY, &otherAge);
+				if (second) other.history_.VelocityAtAge(otherAge, otherAngular, otherLinear);
+			}
+
+			timing.referenceCandidate = anchorReference || second;
+			const Entry* reference = anchorReference ? first : second;
+			const Entry* tracking = anchorReference ? second : first;
+			if (!reference) reference = history_.Nearest(want, -INFINITY, INFINITY);
+			if (reference) {
+				timing.referenceTime = reference->time;
+				timing.referenceOffset = reference->pose.poseTimeOffset;
+			}
+			if (tracking) {
+				timing.targetTime = tracking->time;
+				timing.targetOffset = tracking->pose.poseTimeOffset;
+			}
+			timing.rejection = ClassifyPairTiming(now, timing.referenceCandidate, timing.referenceTime, timing.targetTime,
+			                                      timing.referenceOffset, timing.targetOffset, timing.lag);
+			if (!reference || !tracking || timing.rejection != PairRejection::None) return PairAvailability::Skewed;
+
+			anchor.history_.VelocityAtAge(anchorAge, firstAngular, firstLinear);
+			pair = {reference->pose,
+			        tracking->pose,
+			        reference->time,
+			        tracking->time + timing.lag,
+			        basisGeneration_,
+			        continuityEpoch_,
+			        target.continuityEpoch_,
+			        target.runtimeEpoch_,
+			        anchorReference ? firstAngular : otherAngular,
+			        anchorReference ? otherAngular : firstAngular,
+			        anchorReference ? firstLinear : otherLinear,
+			        anchorReference ? otherLinear : firstLinear};
+			return PairAvailability::Fresh;
+		}
+
+		void UpdateLagEstimate(const PoseCallbacks& target, double now)
+		{
+			if (lagTarget_ != &target) {
+				lagTarget_ = &target;
+				lagEstimator_.Reset();
+				lastRefSpeedTime_ = -INFINITY;
+				lastTargetSpeedTime_ = -INFINITY;
+			}
+			for (std::size_t i = speedRing_.FirstAfter(lastRefSpeedTime_); i < speedRing_.Count(); ++i) {
+				const auto& s = speedRing_.At(i);
+				lagEstimator_.PushReference(s.t, s.v);
+				lastRefSpeedTime_ = s.t;
+			}
+			for (std::size_t i = target.speedRing_.FirstAfter(lastTargetSpeedTime_); i < target.speedRing_.Count(); ++i) {
+				const auto& s = target.speedRing_.At(i);
+				lagEstimator_.PushTracker(s.t, s.v);
+				lastTargetSpeedTime_ = s.t;
+			}
+			lagEstimator_.Update(now, 0.004);
 		}
 
 		void DiscardHistory()
 		{
 			gap_ = true;
 			history_.Clear();
+			speedRing_.Clear();
+			lagEstimator_.ClearBuffers();
 			latestTime_ = -INFINITY;
+			lastCallbackTime_ = -INFINITY;
 		}
 
 		DriverPoseHistory history_;
+		latency::SignalRing<latency::ScalarTraits> speedRing_;
+		latency::Estimator<latency::ScalarTraits> lagEstimator_;
+		const PoseCallbacks* lagTarget_ = nullptr;
 		PairTiming timing_;
-		double latestTime_ = -INFINITY, consumedTime_ = -INFINITY;
+		double latestTime_ = -INFINITY, lastCallbackTime_ = -INFINITY, consumedTime_ = -INFINITY;
+		double lastRefSpeedTime_ = -INFINITY, lastTargetSpeedTime_ = -INFINITY;
+		double lastDriverOutOfRange_ = -INFINITY, lastDriverReady_ = -INFINITY, runtimeOutOfRangeSince_ = INFINITY;
 		uint32_t basisGeneration_ = 0, continuityEpoch_ = 0, runtimeEpoch_ = 0;
 		protocol::PoseAdmission admission_ = protocol::PoseAdmission::Unavailable;
 		bool gap_ = false, runtimeTracking_ = true;
-		bool driverOutOfRange_ = false, runtimeBreak_ = false;
+		bool driverOutOfRange_ = false, runtimeBreak_ = false, occlusionMatchedDriver_ = false;
 	};
 
 	inline const char* SampleVerdictName(SampleVerdict verdict)
