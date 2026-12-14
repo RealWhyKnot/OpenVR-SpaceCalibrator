@@ -34,6 +34,7 @@ namespace calrec {
 		void Flush(bool immediate = false);
 
 		void OnClear() override;
+		void OnSolveState(const CalibrationCalc& calc) override;
 		void OnGap() override;
 		void OnReferenceBasis(const spacecal::headlock::Pose& basis, bool confirmedRebase, bool discardSamples) override;
 		void OnSample(const Sample& sample) override;

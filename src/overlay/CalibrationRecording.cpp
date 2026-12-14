@@ -185,12 +185,7 @@ namespace calrec {
 			out_ << "retained";
 			WriteSample(sample);
 		}
-		const CalibrationCalc::SolveState state = calc.GetSolveState();
-		out_ << "state";
-		PutFlag(out_, state.valid);
-		PutNumber(out_, state.axisVariance);
-		PutTransform(out_, state.transformation);
-		out_ << '\n';
+		OnSolveState(calc);
 		if (spacecal::headlock::Distance(calc.ReferenceBasis(), {}) > 0.0 || spacecal::headlock::Turn(calc.ReferenceBasis(), {}) > 0.0)
 			OnReferenceBasis(calc.ReferenceBasis(), false, false);
 		OnPairPolicy(calc.guardPairMotion, calc.guardOrigin, calc.useDriverBasis);
@@ -202,6 +197,17 @@ namespace calrec {
 	void Recorder::OnClear()
 	{
 		out_ << "clear\n";
+		Flush(true);
+	}
+
+	void Recorder::OnSolveState(const CalibrationCalc& calc)
+	{
+		const CalibrationCalc::SolveState state = calc.GetSolveState();
+		out_ << "state";
+		PutFlag(out_, state.valid);
+		PutNumber(out_, state.axisVariance);
+		PutTransform(out_, state.transformation);
+		out_ << '\n';
 		Flush(true);
 	}
 
