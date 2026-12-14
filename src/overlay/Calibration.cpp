@@ -629,6 +629,22 @@ static void PollHeadLockStatus(double time)
 	}
 }
 
+static bool MatchingHeadLockMount(const CalibrationContext& ctx)
+{
+	return ctx.filterMountTrusted && ctx.mountHeadset.MatchesIdentity(ctx.referenceStandby) &&
+	       ctx.mountTracker.MatchesIdentity(ctx.targetStandby);
+}
+
+static void RestartHeadLockFit(CalibrationContext& ctx, bool keepMount)
+{
+	spacecal::ResetHeadLockFit(calibration, ctx.filterMount, keepMount);
+	suspectMountPairs.clear();
+	ctx.hasAppliedCalibrationResult = false;
+	steadyPairing = {};
+	pairing.Begin();
+	SetBlocker({});
+}
+
 static void HeadLockHandOff(CalibrationContext& ctx, const spacecal::HeadLockRelease& release)
 {
 	if (!release.released) return;
@@ -639,16 +655,29 @@ static void HeadLockHandOff(CalibrationContext& ctx, const spacecal::HeadLockRel
 		if (!ctx.hasSelectionBeforeCommit) SaveProfile(ctx);
 		suspectMountPairs.clear();
 	}
-	if (release.handedBack) {
+	else if (release.handedBack) {
 		++appliedCalibrationGeneration;
 		ctx.calibratedRotation = calibration.EulerRotation();
 		ctx.calibratedTranslation = calibration.Transformation().translation() * 100.0;
 	}
-	std::string line = std::string("head-lock released: ") + spacecal::HeadLockFallbackName(headLock.LastFallback());
+	else if (fallback == spacecal::HeadLockFallback::OriginUnverified || fallback == spacecal::HeadLockFallback::OutputLimit ||
+	         fallback == spacecal::HeadLockFallback::ModeChanged) {
+		RestartHeadLockFit(ctx, MatchingHeadLockMount(ctx));
+	}
+	std::string line = std::string("head-lock released: ") + spacecal::HeadLockFallbackName(fallback);
 	Metrics::AppendHeadLockTelemetry(line);
 	Metrics::WriteLogAnnotation(line.c_str());
 	Metrics::WriteDiagnosticEvent(DiagnosticKind::Lifecycle, line);
 	ScanAndApplyProfile(ctx);
+}
+
+static void ApplyHeadLockChange(CalibrationContext& ctx)
+{
+	const auto release = spacecal::TakeHeadLockRelease(calibration, headLock);
+	if (release.released)
+		HeadLockHandOff(ctx, release);
+	else
+		ScanAndApplyProfile(ctx);
 }
 
 static void HeadLockStep(CalibrationContext& ctx, double time, bool havePair)
@@ -732,9 +761,7 @@ void StartContinuousCalibration()
 	calibration.enableStaticRecalibration = false;
 	calibration.lockRelativePosition = false;
 	calibration.asyncMountCheck = true;
-	const bool serialMatch =
-	    CalCtx.mountHeadset.MatchesIdentity(CalCtx.referenceStandby) && CalCtx.mountTracker.MatchesIdentity(CalCtx.targetStandby);
-	if (CalCtx.filterMountTrusted && serialMatch) {
+	if (MatchingHeadLockMount(CalCtx)) {
 		calibration.setRelativeTransformation(CalCtx.filterMount, true, true);
 	}
 	Metrics::WriteLogAnnotation("StartContinuousCalibration");
@@ -746,9 +773,7 @@ void EndContinuousCalibration()
 	SetBlocker({});
 	CalCtx.state = CalibrationState::None;
 	CalCtx.RestoreSelectionBeforeCommit();
-	const auto release = spacecal::TakeHeadLockRelease(calibration, headLock);
-	HeadLockHandOff(CalCtx, release);
-	if (!release.released) ScanAndApplyProfile(CalCtx);
+	ApplyHeadLockChange(CalCtx);
 	SaveProfile(CalCtx);
 	Metrics::WriteLogAnnotation("EndContinuousCalibration");
 }
@@ -766,7 +791,7 @@ void SetCalibrationMode(spacecal::CalibrationMode mode)
 	}
 	else {
 		headLock.SetMode(mode, glfwGetTime());
-		HeadLockHandOff(CalCtx, spacecal::TakeHeadLockRelease(calibration, headLock));
+		ApplyHeadLockChange(CalCtx);
 	}
 	if (!CalCtx.hasSelectionBeforeCommit) SaveProfile(CalCtx);
 }
@@ -790,13 +815,12 @@ void StopHeadLock()
 
 void RelockHeadset(bool relearn)
 {
-	const double now = glfwGetTime();
-	const bool keepMount = !relearn && headLock.LastFallback() != spacecal::HeadLockFallback::MountUnverified &&
-	                       CalCtx.filterMountTrusted && CalCtx.mountHeadset.MatchesIdentity(CalCtx.referenceStandby) &&
-	                       CalCtx.mountTracker.MatchesIdentity(CalCtx.targetStandby);
-	headLock.RequestRelock(now);
-	HeadLockHandOff(CalCtx, spacecal::TakeHeadLockRelease(calibration, headLock));
-	calibration.setRelativeTransformation(CalCtx.filterMount, keepMount, keepMount);
+	Metrics::WriteDiagnosticEvent(DiagnosticKind::Lifecycle, relearn ? "Relearn mount requested." : "Re-lock requested.");
+	const bool keepMount =
+	    !relearn && headLock.LastFallback() != spacecal::HeadLockFallback::MountUnverified && MatchingHeadLockMount(CalCtx);
+	headLock.RequestRelock(glfwGetTime());
+	ApplyHeadLockChange(CalCtx);
+	RestartHeadLockFit(CalCtx, keepMount);
 	if (relearn) {
 		CalCtx.filterMountTrusted = false;
 		if (!CalCtx.hasSelectionBeforeCommit) SaveProfile(CalCtx);
@@ -869,7 +893,7 @@ void CalibrationTick(double time)
 		if ((reference >= 0 && reference != ctx.referenceID) || (target >= 0 && target != ctx.targetID) ||
 		    replaced(ctx.referenceID, reference) || replaced(ctx.targetID, target)) {
 			headLock.Stop(time);
-			HeadLockHandOff(ctx, spacecal::TakeHeadLockRelease(calibration, headLock));
+			ApplyHeadLockChange(ctx);
 			ctx.referenceID = reference;
 			ctx.targetID = target;
 			ctx.state = CalibrationState::ContinuousStandby;

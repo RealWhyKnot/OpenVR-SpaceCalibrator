@@ -231,6 +231,7 @@ namespace {
 			case protocol::HeadLockReasonOutputLimit: return "output_limit";
 			case protocol::HeadLockReasonVerifyingReturn: return "verifying_return";
 			case protocol::HeadLockReasonMountUnverified: return "mount_unverified";
+			case protocol::HeadLockReasonOriginUnverified: return "origin_unverified";
 			default: return "unknown";
 		}
 	}
@@ -239,8 +240,8 @@ namespace {
 	{
 		return rebaseChanged || state == protocol::HeadLockExiting || state == protocol::HeadLockOff ||
 		       reason == protocol::HeadLockReasonOutputLimit || reason == protocol::HeadLockReasonMountUnverified ||
-		       reason == protocol::HeadLockReasonOriginPending || reason == protocol::HeadLockReasonOriginRecovery ||
-		       reason == protocol::HeadLockReasonTrackerQuarantine;
+		       reason == protocol::HeadLockReasonOriginUnverified || reason == protocol::HeadLockReasonOriginPending ||
+		       reason == protocol::HeadLockReasonOriginRecovery || reason == protocol::HeadLockReasonTrackerQuarantine;
 	}
 
 	struct HeadLockLogThrottle
@@ -677,7 +678,14 @@ void ServerTrackedDeviceProvider::ApplyHeadLockConfig(const HeadLockDesired& des
 	rt.appliedGeneration = desired.generation;
 
 	if (!c.enable) {
-		if (rt.phase == HeadLockPhase::Off) {
+		if (c.restoreNative && (rt.filter.HasBasis() || rt.filter.Pending() || rt.filter.Bridging() || rt.filter.ReleaseCarrying())) {
+			rt.filter.BeginNativeExit(rt.safeCorrection, desired.requestedAt);
+			rt.phase = HeadLockPhase::Exiting;
+			rt.locked = false;
+			rt.outputLimited = false;
+			rt.exitReason = protocol::HeadLockReasonNone;
+		}
+		else if (rt.phase == HeadLockPhase::Off) {
 			rt.outputLimited = false;
 			rt.exitReason = protocol::HeadLockReasonNone;
 		}
@@ -951,8 +959,9 @@ protocol::PoseAdmission ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose
 			in.trackerOffset = configuredOffset;
 		}
 		step = rt.filter.Step(in);
-		if (step.hold == hl::Hold::MountUnverified && rt.phase == HeadLockPhase::On) {
-			rt.exitReason = protocol::HeadLockReasonMountUnverified;
+		if (rt.phase == HeadLockPhase::On && (step.hold == hl::Hold::MountUnverified || step.hold == hl::Hold::OriginUnverified)) {
+			rt.exitReason =
+			    step.hold == hl::Hold::MountUnverified ? protocol::HeadLockReasonMountUnverified : protocol::HeadLockReasonOriginUnverified;
 			rt.filter.BeginExit(seconds);
 			rt.phase = rt.filter.ExitDone() ? HeadLockPhase::Off : HeadLockPhase::Exiting;
 			rt.locked = false;
@@ -998,6 +1007,7 @@ protocol::PoseAdmission ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose
 		}
 	}
 
+	const bool checkingOrigin = (rt.filter.VerifyingWake() && trackerOk) || rt.filter.Pending() || step.hold == hl::Hold::OriginPending;
 	uint8_t reason = protocol::HeadLockReasonNone;
 	uint8_t state;
 	if (rt.phase == HeadLockPhase::Off) {
@@ -1012,10 +1022,9 @@ protocol::PoseAdmission ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose
 		state = protocol::HeadLockHolding;
 		reason = protocol::HeadLockReasonHmdInvalid;
 	}
-	else if (rt.filter.Pending() || rt.filter.Quarantined() || rt.filter.Bridging() || step.hold == hl::Hold::OriginRecovery ||
-	         step.hold == hl::Hold::OriginPending) {
+	else if (checkingOrigin || rt.filter.Quarantined() || rt.filter.Bridging() || step.hold == hl::Hold::OriginRecovery) {
 		state = protocol::HeadLockHolding;
-		if (rt.filter.Pending() || step.hold == hl::Hold::OriginPending)
+		if (checkingOrigin)
 			reason = protocol::HeadLockReasonOriginPending;
 		else if (rt.filter.Bridging() || step.hold == hl::Hold::OriginRecovery)
 			reason = protocol::HeadLockReasonOriginRecovery;
@@ -1087,7 +1096,9 @@ protocol::PoseAdmission ServerTrackedDeviceProvider::StepHeadLock(vr::DriverPose
 		if (state == protocol::HeadLockOff) g_headLockLogThrottle.Reset();
 	}
 	if (!hmdOk || step.hold == hl::Hold::BadClock || step.hold == hl::Hold::BadHmd) return protocol::PoseAdmission::Unavailable;
-	if (rt.filter.Pending() || rt.filter.Bridging() || step.hold == hl::Hold::OriginPending || step.hold == hl::Hold::OriginRecovery)
+	if (rt.filter.VerifyingWake() || rt.filter.Pending() || rt.filter.Bridging() ||
+	    (rt.filter.SafetyExiting() && rt.filter.ReleaseCarrying()) || step.hold == hl::Hold::OriginPending ||
+	    step.hold == hl::Hold::OriginUnverified || step.hold == hl::Hold::OriginRecovery)
 		return protocol::PoseAdmission::RecoveringOrigin;
 	return protocol::PoseAdmission::Ready;
 }
@@ -1347,7 +1358,7 @@ bool ServerTrackedDeviceProvider::HandleDevicePoseUpdated(uint32_t openVRID, vr:
 			admission = protocol::PoseAdmission::Unavailable;
 		NotePoseContinuity(tf, rawHead, true, now, admission);
 		const uint32_t generation = headLock.filter.Rebases();
-		if (generation != 0 && rawHead.poseIsValid && PoseFinite(rawHead, false))
+		if (headLock.filter.HasBasis() && rawHead.poseIsValid && PoseFinite(rawHead, false))
 			ApplyHeadLockWorld(rawHead, AsIso(headLock.filter.Basis()) * toIsoWorldTransform(rawHead));
 		shmem.SetPose(openVRID, rawHead, generation, now, admission, tf.continuityEpoch);
 	}

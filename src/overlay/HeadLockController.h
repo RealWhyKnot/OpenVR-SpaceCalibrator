@@ -62,7 +62,8 @@ namespace spacecal {
 		MountReplaced,
 		MountSlipped,
 		OutputLimit,
-		MountUnverified
+		MountUnverified,
+		OriginUnverified
 	};
 
 	inline const char* HeadLockFallbackName(HeadLockFallback why)
@@ -73,6 +74,7 @@ namespace spacecal {
 			case HeadLockFallback::MountReplaced: return "mount estimate replaced";
 			case HeadLockFallback::MountSlipped: return "mount slipped";
 			case HeadLockFallback::MountUnverified: return "mount could not be verified";
+			case HeadLockFallback::OriginUnverified: return "headset origin could not be verified after standby";
 			case HeadLockFallback::OutputLimit: return "headset correction reached its safety limit";
 			default: return "none";
 		}
@@ -111,6 +113,7 @@ namespace spacecal {
 			case protocol::HeadLockReasonOriginRecovery: return "origin recovery";
 			case protocol::HeadLockReasonVerifyingReturn: return "verifying mount on return";
 			case protocol::HeadLockReasonMountUnverified: return "mount unverified";
+			case protocol::HeadLockReasonOriginUnverified: return "headset origin unverified";
 			case protocol::HeadLockReasonPairSkew: return "pose timestamps skewed";
 			case protocol::HeadLockReasonOutputLimit: return "headset correction reached its safety limit";
 			default: return "none";
@@ -198,9 +201,9 @@ namespace spacecal {
 		{
 			if (mode == mode_) return;
 			mode_ = mode;
+			if (mode == CalibrationMode::Continuous) restoreNative_ = true;
 			if (mode == CalibrationMode::Continuous && phase_ == HeadLockPhase::Locked) {
-				BeginHandback(HeadLockFallback::ModeChanged, now);
-				CaptureHandback();
+				BeginNativeHandback(HeadLockFallback::ModeChanged, now, status_);
 				pendingUnlock_ = true;
 			}
 			else if (mode == CalibrationMode::Continuous && phase_ == HeadLockPhase::Engaging) {
@@ -224,10 +227,10 @@ namespace spacecal {
 
 		bool Stop(double now)
 		{
+			restoreNative_ = true;
 			const bool wasLocked = phase_ == HeadLockPhase::Locked;
 			if (wasLocked) {
-				BeginHandback(HeadLockFallback::UserStopped, now);
-				CaptureHandback();
+				BeginNativeHandback(HeadLockFallback::UserStopped, now, status_);
 				pendingUnlock_ = true;
 			}
 			else {
@@ -314,12 +317,17 @@ namespace spacecal {
 			}
 			const bool staleExit = awaitingFreshConfigGen_ && status.configGeneration == lockGenerationFloor_ &&
 			                       (status.state == protocol::HeadLockOff || status.state == protocol::HeadLockExiting);
-			if (phase_ == HeadLockPhase::Locked && !staleExit &&
-			    (status.reason == protocol::HeadLockReasonOutputLimit || status.reason == protocol::HeadLockReasonMountUnverified)) {
-				const bool unverified = status.reason == protocol::HeadLockReasonMountUnverified;
-				BeginHandback(unverified ? HeadLockFallback::MountUnverified : HeadLockFallback::OutputLimit, now);
-				if (!unverified) CaptureHandback();
-				pendingUnlock_ = true;
+			if (phase_ == HeadLockPhase::Locked && !staleExit) {
+				if (status.reason == protocol::HeadLockReasonOutputLimit) {
+					BeginNativeHandback(HeadLockFallback::OutputLimit, now, status);
+				}
+				else if (status.reason == protocol::HeadLockReasonMountUnverified) {
+					BeginHandback(HeadLockFallback::MountUnverified, now);
+				}
+				else if (status.reason == protocol::HeadLockReasonOriginUnverified) {
+					BeginHandback(HeadLockFallback::OriginUnverified, now);
+				}
+				if (phase_ == HeadLockPhase::Handback) pendingUnlock_ = true;
 			}
 			if (status.state != protocol::HeadLockExiting || status_.state != status.state || status_.exitSample != status.exitSample)
 				statusTime_ = now;
@@ -341,6 +349,8 @@ namespace spacecal {
 		void RequestRelock(double now)
 		{
 			exitCount_ = 0;
+			restoreNative_ = true;
+			ClearSettle();
 			if (phase_ != HeadLockPhase::Locked) return;
 			BeginHandback(HeadLockFallback::UserStopped, now);
 			pendingUnlock_ = true;
@@ -369,7 +379,10 @@ namespace spacecal {
 		protocol::HeadLockConfig Config(uint32_t trackerId, const Eigen::Vector3d& targetOffset = Eigen::Vector3d::Zero()) const
 		{
 			protocol::HeadLockConfig c = protocol::DefaultHeadLockConfig();
-			if (phase_ != HeadLockPhase::Locked) return c;
+			if (phase_ != HeadLockPhase::Locked) {
+				c.restoreNative = restoreNative_;
+				return c;
+			}
 			const Eigen::Quaternionf q = Eigen::Quaterniond(lockedMount_.linear()).normalized().cast<float>();
 			c.trackerId = trackerId;
 			c.enable = 1;
@@ -478,6 +491,7 @@ namespace spacecal {
 			settledNow_ = settleRun_ >= kSettleBatches;
 			if (!settledNow_) return Action::None;
 			if (RelockWait(o.time) > 0.0) return Action::None;
+			restoreNative_ = false;
 			lockedMount_ = o.mount;
 			phase_ = HeadLockPhase::Locked;
 			lockGenerationFloor_ = lastConfigGen_;
@@ -511,8 +525,18 @@ namespace spacecal {
 			return Action::None;
 		}
 
+		void BeginNativeHandback(HeadLockFallback why, double now, const protocol::HeadLockStatus& status)
+		{
+			const bool nativeFrame = status.rebaseMm == 0.0f && status.rebaseDeg == 0.0f &&
+			                         status.reason != protocol::HeadLockReasonOriginPending &&
+			                         status.reason != protocol::HeadLockReasonOriginRecovery;
+			BeginHandback(why, now);
+			if (nativeFrame) CaptureHandback();
+		}
+
 		void BeginHandback(HeadLockFallback why, double now)
 		{
+			if (why == HeadLockFallback::OutputLimit || why == HeadLockFallback::OriginUnverified) restoreNative_ = true;
 			lastFallback_ = why;
 			lastExit_ = now;
 			handbackStart_ = now;
@@ -522,7 +546,7 @@ namespace spacecal {
 			status_ = {};
 			statusTime_ = -INFINITY;
 			if (why == HeadLockFallback::MountReplaced || why == HeadLockFallback::MountSlipped || why == HeadLockFallback::OutputLimit ||
-			    why == HeadLockFallback::MountUnverified) {
+			    why == HeadLockFallback::MountUnverified || why == HeadLockFallback::OriginUnverified) {
 				if (exitCount_ == kMaxExits) {
 					std::copy(exits_ + 1, exits_ + kMaxExits, exits_);
 					--exitCount_;
@@ -605,6 +629,7 @@ namespace spacecal {
 		double handbackStart_ = 0.0;
 		double exits_[kMaxExits] = {};
 		int exitCount_ = 0;
+		bool restoreNative_ = false;
 		bool pendingUnlock_ = false;
 		bool hasHandback_ = false;
 		Eigen::AffineCompact3d handback_ = Eigen::AffineCompact3d::Identity();

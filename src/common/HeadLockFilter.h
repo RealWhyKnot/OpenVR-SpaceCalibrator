@@ -338,7 +338,8 @@ namespace spacecal::headlock {
 		OriginRecovery,
 		PairSkew,
 		VerifyingReturn,
-		MountUnverified
+		MountUnverified,
+		OriginUnverified
 	};
 
 	struct Input
@@ -773,6 +774,12 @@ namespace spacecal::headlock {
 			}
 		}
 
+		void BeginNativeExit(const Pose& correction, double now)
+		{
+			BeginSafetyExit(correction, now, true);
+			releaseCarry_ = true;
+		}
+
 		void BeginExit(double now = NAN)
 		{
 			const double start = std::isfinite(now) ? now : clockTime_;
@@ -791,6 +798,7 @@ namespace spacecal::headlock {
 		void RestartTracking()
 		{
 			haveOriginAnchor_ = false;
+			wakeDeadline_ = INFINITY;
 			originDeadline_ = INFINITY;
 			ResetPairHistory();
 		}
@@ -798,8 +806,14 @@ namespace spacecal::headlock {
 		bool Exiting() const { return exiting_; }
 		bool SafetyExiting() const { return exiting_ && safetyExit_; }
 		bool ReleaseCarrying() const { return releaseCarry_; }
+		bool VerifyingWake() const { return std::isfinite(wakeDeadline_); }
 		bool ExitDone() const { return exitDone_; }
-		bool Identity() const { return identity_ && guard_.Rebases() == 0; }
+		bool HasBasis() const
+		{
+			const Pose& b = guard_.Basis();
+			return b.p.x != 0.0 || b.p.y != 0.0 || b.p.z != 0.0 || b.q.x != 0.0 || b.q.y != 0.0 || b.q.z != 0.0;
+		}
+		bool Identity() const { return identity_ && !HasBasis(); }
 		bool Pending() const { return std::isfinite(pendingDeadline_); }
 		bool Quarantined() const { return guard_.Quarantined(); }
 		bool Bridging() const { return bridging_; }
@@ -853,6 +867,7 @@ namespace spacecal::headlock {
 				if (haveOutput_ && (Pending() || bridging_)) r.out = lastOutput_;
 				return r;
 			}
+			if (!haveOutput_ && haveOriginAnchor_ && prm_.verifyReturns) wakeDeadline_ = clockTime_ + kOriginPendingSeconds;
 			const double renderDt = clockTime_ - lastHmdTime_;
 			const double rawDt = std::isfinite(lastHmdTime_) ? in.ta - lastCaptureTime_ : 0.0;
 			lastCaptureTime_ = in.ta;
@@ -901,6 +916,7 @@ namespace spacecal::headlock {
 			if (std::isfinite(originDeadline_)) {
 				const PairState evidence = ObserveRawOrigin(in, trackerOk, trackerStreamAdvanced);
 				if (changedOrigin && headJump && !bridging_ && evidence != PairState::Accept) StartBridge(clockTime_, in.ta);
+				if (evidence == PairState::Accept || evidence == PairState::OriginConfirmed) wakeDeadline_ = INFINITY;
 				if (evidence == PairState::OriginConfirmed) {
 					in.hmd = Product(guard_.Basis(), lastRaw_);
 					r.out = Product({rot_, trans_}, in.hmd);
@@ -938,7 +954,7 @@ namespace spacecal::headlock {
 					r.out = carry();
 					return SaveOutput(r, in.hmd);
 				}
-				if (headJump) {
+				if (headJump && !VerifyingWake()) {
 					StartBridge(clockTime_, in.ta);
 					r.hold = Hold::OriginRecovery;
 					r.out = carry();
@@ -1088,7 +1104,7 @@ namespace spacecal::headlock {
 				if (!duplicateTracker) lastPairSkewMs_ = (in.ta - in.tb) * 1000.0;
 				r.hold = returnVerification_.Active() ? Hold::VerifyingReturn : (!duplicateTracker ? Hold::PairSkew : Hold::TrackerNotNew);
 				if (bridging_) return StepBridge(in, r, false, carry(), motionDesired);
-				if (wasPending || headJump) {
+				if (wasPending || (headJump && !VerifyingWake())) {
 					StartPending();
 					r.hold = Hold::OriginPending;
 					r.out = carry();
@@ -1099,6 +1115,15 @@ namespace spacecal::headlock {
 			}
 			lastPairSkewMs_ = (rawPair.ta - rawPair.tb) * 1000.0;
 			const Pose pairedHead = rawPair.ta == in.ta ? in.hmd : Product(guard_.Basis(), rawPair.hmd);
+			if (VerifyingWake()) {
+				const Pose tracker{rawPair.tracker.q, detail::Add(rawPair.tracker.p, rawPair.trackerOffset)};
+				if (OriginDiscontinuous(pairedHead, Product(trustedRelation_, tracker))) {
+					r.hold = Hold::OriginPending;
+					if (clockTime_ >= wakeDeadline_) r.hold = guard_.Quarantined() ? Hold::MountUnverified : Hold::OriginUnverified;
+					return SaveOutput(r, in.hmd);
+				}
+				wakeDeadline_ = INFINITY;
+			}
 			const double gap = clockTime_ - lastTrustedPair_;
 			if (haveOutput_) {
 				const Pose pairedOutput = Product({rot_, trans_}, pairedHead);
@@ -1771,6 +1796,7 @@ namespace spacecal::headlock {
 		bool releaseCarry_ = false, safetyExit_ = false;
 		Pose lastOrigin_, trustedOrigin_, trustedRelation_, proposedBasis_;
 		bool haveRawOrigin_ = false, haveOriginAnchor_ = false;
+		double wakeDeadline_ = INFINITY;
 		double originDeadline_ = INFINITY, originMatchSince_ = INFINITY, originTrackerTime_ = -INFINITY, originTrackerUpper_ = -INFINITY,
 		       originLastPair_ = -INFINITY;
 		double lastBridgeTime_ = 0.0, bridgeTrackerTime_ = -1.0e9;
