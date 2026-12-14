@@ -41,6 +41,7 @@ class CalibrationObserver
 public:
 	virtual ~CalibrationObserver() = default;
 	virtual void OnClear() = 0;
+	virtual void OnSolveState(const CalibrationCalc&) {}
 	virtual void OnGap() {}
 	virtual void OnReferenceBasis(const spacecal::headlock::Pose&, bool, bool) {}
 	virtual void OnSample(const Sample& sample) = 0;
@@ -109,6 +110,7 @@ public:
 			else
 				m_rebase.anchor.reset();
 		}
+		if (observer) observer->OnSolveState(*this);
 	}
 
 	const std::deque<Sample>& Samples() const { return m_samples; }
