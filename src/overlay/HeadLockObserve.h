@@ -21,7 +21,7 @@ namespace spacecal {
 		const int event = filter.LastEvent().kind;
 		o.restarted = event == jointcal::FilterEvent::Start || event == jointcal::FilterEvent::Jump;
 		o.mountReplaced = event == jointcal::FilterEvent::MountReplace;
-		o.mountVerified = filter.Trusted() && o.batchOk && calc.LastApplyFromFilter();
+		o.mountVerified = calc.FilterMountVerified() && o.batchOk && calc.LastApplyFromFilter();
 		if (o.filterActive) {
 			const jointcal::State& state = filter.Get();
 			o.calibration.linear() = state.Rc;

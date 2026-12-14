@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "TrackingLog.h"
 #include "CalibrationMetrics.h"
 #include "HeadLockController.h"
 #include "Version.h"
@@ -8,6 +9,8 @@
 #include <cstring>
 #include <cwchar>
 #include <fstream>
+#include <atomic>
+#include <filesystem>
 #include <vector>
 
 namespace Metrics {
@@ -57,8 +60,15 @@ namespace Metrics {
 	bool enableLogs = LogsForcedOn();
 
 	static std::ofstream logFile;
-	static bool logFileIsOpen = false;
-	static bool failedToOpenLogFile = false;
+	struct Pending
+	{
+		double lastWritten = -INFINITY, lastEvent = -INFINITY;
+		uint64_t count = 0;
+		std::string latest;
+	};
+
+	static std::array<Pending, static_cast<size_t>(Recurring::Count)> pending;
+	static double retryAt = 0, sizeCheckAt = 0;
 	static double lastFlush = 0.0;
 	static HeadLockLog headLockLog;
 	static bool haveHeadLockStatus = false;
@@ -73,18 +83,27 @@ namespace Metrics {
 		void (*writer)(std::ofstream& s);
 	};
 
-#define TS_FIELD(n) {#n, [](auto& s) { s << n.last(); }}
+#define TS_FIELD(n)                                                                                                                        \
+	{#n, [](auto& s) {                                                                                                                     \
+		 if (n.size()) s << n.last();                                                                                                      \
+	 }}
 
 #define TS_CURRENT_FIELD(n)                                                                                                                \
 	{#n, [](auto& s) {                                                                                                                     \
-		 if (n.lastTs() == CurrentTime) s << n.last();                                                                                     \
+		 if (n.size() && n.lastTs() == CurrentTime) s << n.last();                                                                         \
 	 }}
 
 #define TS_VECTOR_FIELD(n)                                                                                                                 \
-	{#n ".x", [](auto& s) { s << n.last()(0); }}, {#n ".y", [](auto& s) { s << n.last()(1); }},                                            \
+	{#n ".x",                                                                                                                              \
+	 [](auto& s) {                                                                                                                         \
+		 if (n.size()) s << n.last()(0);                                                                                                   \
+	 }},                                                                                                                                   \
+	    {#n ".y", [](auto& s) {                                                                                                            \
+		     if (n.size()) s << n.last()(1);                                                                                               \
+	     }},                                                                                                                               \
 	{                                                                                                                                      \
 		#n ".z", [](auto& s) {                                                                                                             \
-			s << n.last()(2);                                                                                                              \
+			if (n.size()) s << n.last()(2);                                                                                                \
 		}                                                                                                                                  \
 	}
 
@@ -110,7 +129,7 @@ namespace Metrics {
 	                                  TS_FIELD(jitterTarget),
 
 	                                  {"calibrationApplied", [](auto& s) {
-		                                   if (calibrationApplied.lastTs() == CurrentTime) {
+		                                   if (calibrationApplied.size() && calibrationApplied.lastTs() == CurrentTime) {
 			                                   switch (calibrationApplied.last()) {
 				                                   case AppliedSolve::Full: s << "FULL"; break;
 				                                   case AppliedSolve::Static: s << "STATIC"; break;
@@ -121,7 +140,7 @@ namespace Metrics {
 	                                   }}};
 
 
-	void PruneLogs(const std::wstring& folder, const wchar_t* prefix, uint64_t maxAgeSeconds, uint64_t maxBytes)
+	void PruneLogs(const std::wstring& folder, const wchar_t* prefix, uint64_t maxAgeSeconds, uint64_t maxBytes, const wchar_t* extension)
 	{
 		struct Entry
 		{
@@ -131,11 +150,12 @@ namespace Metrics {
 		};
 		std::vector<Entry> entries;
 
-		const std::wstring searchPath = folder + L"\\" + prefix + L".*.txt";
+		const std::wstring searchPath = folder + L"\\" + prefix + L".*." + extension;
 		WIN32_FIND_DATAW found;
 		HANDLE handle = FindFirstFileW(searchPath.c_str(), &found);
 		if (handle == INVALID_HANDLE_VALUE) return;
 		do {
+			if (found.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
 			ULARGE_INTEGER written, bytes;
 			written.HighPart = found.ftLastWriteTime.dwHighDateTime;
 			written.LowPart = found.ftLastWriteTime.dwLowDateTime;
@@ -168,6 +188,16 @@ namespace Metrics {
 
 	static std::wstring LogFolder()
 	{
+		const auto required = GetEnvironmentVariableW(L"SPACECAL_LOG_DIR", nullptr, 0);
+		if (required) {
+			std::wstring folder(required, L'\0');
+			const auto n = GetEnvironmentVariableW(L"SPACECAL_LOG_DIR", folder.data(), required);
+			if (!n || n >= required) return {};
+			folder.resize(n);
+			std::error_code ec;
+			std::filesystem::create_directories(folder, ec);
+			return ec ? std::wstring{} : folder;
+		}
 		PWSTR RootPath = nullptr;
 		if (S_OK != SHGetKnownFolderPath(FOLDERID_LocalAppDataLow, 0, nullptr, &RootPath)) {
 			CoTaskMemFree(RootPath);
@@ -226,16 +256,21 @@ namespace Metrics {
 			return false;
 		}
 		const ULONGLONG now = GetTickCount64();
-		if (kind != DiagnosticKind::Lifecycle && (message == channel.last || now < channel.nextWrite)) return false;
-		channel.nextWrite = now + 1000;
-		static const std::wstring folder = LogFolder();
+		if (now < channel.nextWrite && (kind != DiagnosticKind::Lifecycle || channel.last.empty())) return false;
+		if (kind != DiagnosticKind::Lifecycle && message == channel.last) return false;
+		channel.nextWrite = now + (kind == DiagnosticKind::Blocker ? 10000 : 1000);
+		const auto folder = LogFolder();
 		if (folder.empty()) return false;
 		SYSTEMTIME utc{};
 		GetSystemTime(&utc);
 		char time[32];
 		snprintf(time, sizeof time, "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ", utc.wYear, utc.wMonth, utc.wDay, utc.wHour, utc.wMinute,
 		         utc.wSecond, utc.wMilliseconds);
-		if (!AppendDiagnosticEvent(folder, time, message)) return false;
+		if (!AppendDiagnosticEvent(folder, time, message)) {
+			channel.last.clear();
+			channel.nextWrite = now + 30000;
+			return false;
+		}
 		channel.last.assign(message);
 		return true;
 	}
@@ -244,17 +279,21 @@ namespace Metrics {
 	{
 		std::wstring path = LogFolder();
 		if (path.empty()) return false;
-		const uint64_t segment = std::wcscmp(prefix, L"spacecal_replay") == 0 ? kReplaySegmentBytes : kCsvSegmentBytes;
-		PruneLogs(path, prefix, kLogKeepSeconds, kLogKeepBytes - segment);
+		const bool tracking = std::wcscmp(prefix, L"spacecal_tracking") == 0;
+		const auto* extension = tracking ? L"jsonl" : L"txt";
+		const uint64_t segment = tracking                                       ? kTrackingSegmentBytes
+		                         : std::wcscmp(prefix, L"spacecal_replay") == 0 ? kReplaySegmentBytes
+		                                                                        : kCsvSegmentBytes;
+		PruneLogs(path, prefix, kLogKeepSeconds, (tracking ? kTrackingKeepBytes : kLogKeepBytes) - segment, extension);
 
 		SYSTEMTIME now{};
 		GetSystemTime(&now);
 
-		static uint32_t segmentId = 0;
+		static std::atomic<uint32_t> segmentId{0};
 		wchar_t stamp[96];
-		swprintf_s(stamp, L"%04u-%02u-%02uT%02u-%02u-%02u.%03u-%lu-%u.txt", (unsigned)now.wYear, (unsigned)now.wMonth, (unsigned)now.wDay,
+		swprintf_s(stamp, L"%04u-%02u-%02uT%02u-%02u-%02u.%03u-%lu-%u.%ls", (unsigned)now.wYear, (unsigned)now.wMonth, (unsigned)now.wDay,
 		           (unsigned)now.wHour, (unsigned)now.wMinute, (unsigned)now.wSecond, (unsigned)now.wMilliseconds, GetCurrentProcessId(),
-		           ++segmentId);
+		           ++segmentId, extension);
 
 		path += L'\\';
 		path += prefix;
@@ -278,40 +317,87 @@ namespace Metrics {
 		}
 		logFile << ',' << headLockCsvHeader << '\n';
 
-		logFileIsOpen = true;
+		logFile.precision(12);
+		return logFile.good();
+	}
 
-		return true;
+	static void WritePending(Pending& group)
+	{
+		if (!group.count || !logFile.is_open()) return;
+		logFile << "# [" << group.lastEvent << "] " << group.latest;
+		if (group.count > 1) logFile << " (" << group.count << " events since previous entry)";
+		logFile << '\n';
+		group.count = 0;
+	}
+
+	void CloseLog()
+	{
+		if (logFile.is_open()) {
+			for (auto& group : pending)
+				WritePending(group);
+			logFile.close();
+		}
+		pending = {};
+		retryAt = sizeCheckAt = lastFlush = 0;
 	}
 
 	static bool CheckLogOpen()
 	{
 		if (!enableLogs) {
-			if (logFileIsOpen) {
+			if (logFile.is_open() || retryAt) CloseLog();
+			return false;
+		}
+		const auto now = timestamp();
+		if (now < retryAt) return false;
+		if (logFile.is_open()) {
+			if (!logFile.good()) {
 				logFile.close();
+				retryAt = now + 30;
+				return false;
 			}
-			logFileIsOpen = false;
-			failedToOpenLogFile = false;
-
-			return false;
-		}
-
-		if (failedToOpenLogFile) return false;
-		if (logFileIsOpen && logFile.tellp() >= static_cast<std::streamoff>(kCsvSegmentBytes)) {
+			if (now < sizeCheckAt) return true;
+			sizeCheckAt = now + 1;
+			if (logFile.tellp() < static_cast<std::streamoff>(kCsvSegmentBytes)) return true;
 			logFile.close();
-			logFileIsOpen = false;
 		}
-		if (!logFileIsOpen && !OpenLogFile()) {
-			failedToOpenLogFile = true;
+		if (!OpenLogFile()) {
+			if (logFile.is_open()) logFile.close();
+			retryAt = now + 30;
 			return false;
 		}
+		sizeCheckAt = now + 1;
 		return true;
+	}
+
+	static std::string SingleLine(std::string_view text)
+	{
+		std::string line(text.substr(0, 512));
+		for (auto& c : line)
+			if (c == '\r' || c == '\n') c = ' ';
+		return line;
+	}
+
+	void WriteRecurring(Recurring kind, const char* text, double now)
+	{
+		if (!text || !*text || !CheckLogOpen()) return;
+		auto& group = pending[static_cast<size_t>(kind)];
+		++group.count;
+		group.lastEvent = now;
+		group.latest = SingleLine(text);
+		const bool health = kind == Recurring::TargetHealth || kind == Recurring::ReferenceHealth;
+		const double interval = health || kind == Recurring::FrameReset ? 10.0 : 60.0;
+		if (now - group.lastWritten < interval) return;
+		group.lastWritten = now;
+		WritePending(group);
+		logFile.flush();
 	}
 
 	void WriteLogAnnotation(const char* s)
 	{
+		if (!s || !*s) return;
+		if (enableLogs && std::strcmp(s, "MARK LOGS") == 0) spacecal::tracking::Current().Mark(spacecal::tracking::ClockSeconds());
 		if (!CheckLogOpen()) return;
-
-		logFile << "# [" << timestamp() << "] " << s << "\n";
+		logFile << "# [" << timestamp() << "] " << SingleLine(s) << '\n';
 		logFile.flush();
 	}
 

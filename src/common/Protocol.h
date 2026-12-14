@@ -515,7 +515,7 @@ namespace protocol {
 			OutputDebugStringA(tmp);
 		}
 
-		void ReadNewPoses(std::function<void(AugmentedPose const&)> cb)
+		template <typename Callback> uint64_t ReadNewPoses(Callback&& cb)
 		{
 			if (!pData) throw std::runtime_error("Not open");
 
@@ -526,7 +526,11 @@ namespace protocol {
 				lastSessionStart = start;
 			}
 			if (cursor < start) cursor = start;
-			if (end > cursor && end - cursor > BUFFERED_SAMPLES / 2) cursor = end - BUFFERED_SAMPLES / 2;
+			uint64_t missed = 0;
+			if (end > cursor && end - cursor > BUFFERED_SAMPLES / 2) {
+				missed = end - cursor - BUFFERED_SAMPLES / 2;
+				cursor += missed;
+			}
 
 			for (; cursor < end; ++cursor) {
 				AugmentedPose snapshot;
@@ -534,7 +538,10 @@ namespace protocol {
 				    cursor >= SharedWord(pData->sessionStart).load(std::memory_order_acquire)) {
 					cb(snapshot);
 				}
+				else if (cursor >= SharedWord(pData->sessionStart).load(std::memory_order_acquire))
+					++missed;
 			}
+			return missed;
 		}
 
 		bool GetPose(int index, vr::DriverPose_t& pose, LARGE_INTEGER* pSampleTime = NULL)

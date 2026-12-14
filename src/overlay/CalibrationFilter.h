@@ -38,6 +38,7 @@ namespace jointcal {
 		int checkUse = 480;
 		double waldThr = 22.458;
 		double settleEig = 4.0;
+		double untrustedEig = 3.6;
 		bool lockRelative = false;
 		bool asyncCheck = false;
 		bool guardedPairs = false;
@@ -46,6 +47,7 @@ namespace jointcal {
 	struct MountCandidate
 	{
 		bool ok = false;
+		bool clean = false;
 		bool verified = false;
 		int m = 0;
 		SolveResult r;
@@ -129,6 +131,50 @@ namespace jointcal {
 		bool ok = false;
 	};
 
+	enum class MountReject : uint8_t
+	{
+		None = 0,
+		SolveFailed,
+		TripsLatest,
+		BadMatrix,
+		NotInformative,
+		NotPhysical,
+		NotCorroborated,
+		WorseResidual
+	};
+
+	inline const char* MountRejectName(MountReject reject)
+	{
+		switch (reject) {
+			case MountReject::None: return "none";
+			case MountReject::SolveFailed: return "solve_failed";
+			case MountReject::TripsLatest: return "trips_latest";
+			case MountReject::BadMatrix: return "bad_matrix";
+			case MountReject::NotInformative: return "not_informative";
+			case MountReject::NotPhysical: return "not_physical";
+			case MountReject::NotCorroborated: return "not_corroborated";
+			case MountReject::WorseResidual: return "worse_residual";
+		}
+		return "unknown";
+	}
+
+	struct MountCheckDiag
+	{
+		long long batch = 0;
+		int window = 0;
+		bool evaluated = false;
+		bool accepted = false;
+		bool trusted = false;
+		bool physical = false;
+		bool verified = false;
+		MountReject reject = MountReject::None;
+		double wald = 0.0;
+		double maxEig = INFINITY;
+		double settledEig = INFINITY;
+		double sigRDeg = 0.0;
+		double sigTMm = 0.0;
+	};
+
 	struct FilterProgress
 	{
 		long long lastMountCheckBatch = 0;
@@ -192,6 +238,7 @@ namespace jointcal {
 			mountWorker_.Cancel();
 			mountConsumption_ = {};
 			replayMountConsumption_ = {};
+			lastMountDiag_ = {};
 			st_ = State();
 			verifiedMount_ = State();
 			P_.setZero();
@@ -224,6 +271,7 @@ namespace jointcal {
 		const Mat12& Covariance() const { return P_; }
 		FilterEvent LastEvent() const { return ev_; }
 		MountConsumption LastMountConsumption() const { return mountConsumption_; }
+		const MountCheckDiag& LastMountDiag() const { return lastMountDiag_; }
 		bool MountCheckPending() const
 		{
 			return mountWorker_.job && !replayMountTiming_ && !mountWorker_.job->done.load(std::memory_order_acquire);
@@ -678,16 +726,19 @@ namespace jointcal {
 			return false;
 		}
 
-		static bool MountObservable(const FilterConfig& cfg, const Mat12& P, double limit = 1.0)
+		static double MountMaxEig(const FilterConfig& cfg, const Mat12& P)
 		{
 			Vec6 s0;
 			s0 << cfg.px0Rot, cfg.px0Tr;
 			const Mat6 N = s0.cwiseInverse().asDiagonal() * P.block<6, 6>(6, 6) * s0.cwiseInverse().asDiagonal();
 			Eigen::SelfAdjointEigenSolver<Mat6> es(N, Eigen::EigenvaluesOnly);
-			return es.info() == Eigen::Success && es.eigenvalues().maxCoeff() <= limit;
+			if (es.info() != Eigen::Success) return INFINITY;
+			return es.eigenvalues().maxCoeff();
 		}
 
-		void AdoptMount(const MountCandidate& cand, double wald, bool physical)
+		static bool MountObservable(const FilterConfig& cfg, const Mat12& P, double limit = 1.0) { return MountMaxEig(cfg, P) <= limit; }
+
+		void AdoptMount(const MountCandidate& cand, double wald, bool physical, bool confirmSession = true)
 		{
 			bool refreshed = false;
 			const Off recent = std::min<Off>(4 * kBatchOff, static_cast<Off>(ring_.size()));
@@ -733,10 +784,10 @@ namespace jointcal {
 				P_ = cand.P;
 			}
 			if (physical) verifiedMount_ = st_;
-			armed_ = false;
+			armed_ = !confirmSession;
 			checkingSlip_ = false;
 			trusted_ = true;
-			sessionConfirmed_ = true;
+			sessionConfirmed_ = confirmSession;
 			hist_.clear();
 			jumpEvidence_ = 0;
 			mountWorker_.Cancel();
@@ -839,9 +890,16 @@ namespace jointcal {
 		{
 			if (cancel && cancel->load(std::memory_order_acquire)) return MountCandidate();
 			MountCandidate cand = Evaluate(cfg, a, b, stride, m);
-			if (!cand.ok || !verify || !PhysicalChange(prior, cand.r.state)) return cand;
+			if (!cand.ok) return cand;
+			if (!verify) {
+				if (cancel && cancel->load(std::memory_order_acquire)) return MountCandidate();
+				cand.clean = FitResidualsClean(a, b, stride, cand.r);
+				return cand;
+			}
+			if (!PhysicalChange(prior, cand.r.state)) return cand;
 			if (cancel && cancel->load(std::memory_order_acquire)) return MountCandidate();
-			if (!FitResidualsClean(a, b, stride, cand.r)) return cand;
+			cand.clean = FitResidualsClean(a, b, stride, cand.r);
+			if (!cand.clean) return cand;
 			const Iter middle = a + m / 2;
 			if (cancel && cancel->load(std::memory_order_acquire)) return MountCandidate();
 			const MountCandidate first = Evaluate(cfg, a, middle, stride, m / 2);
@@ -865,32 +923,56 @@ namespace jointcal {
 
 		bool JudgeMount(const MountCandidate& cand)
 		{
-			if (!cand.ok || TripsOnLatest(cand.r.state, cand.P)) return false;
+			MountCheckDiag diag{};
+			diag.batch = batches_;
+			diag.window = cand.m;
+			diag.evaluated = true;
+			diag.trusted = trusted_;
+			diag.verified = cand.verified;
+			if (cand.ok) {
+				diag.sigRDeg = cand.r.sigR / kDeg;
+				diag.sigTMm = cand.r.sigT * 1000.0;
+				diag.maxEig = MountMaxEig(cfg, cand.P);
+			}
+			diag.settledEig = MountMaxEig(cfg, P_);
+			const auto reject = [&](MountReject reason) {
+				diag.reject = reason;
+				lastMountDiag_ = diag;
+				return false;
+			};
+			if (!cand.ok) return reject(MountReject::SolveFailed);
+			if (TripsOnLatest(cand.r.state, cand.P)) return reject(MountReject::TripsLatest);
 			const State& state = cand.r.state;
 			Vec6 d;
 			d.head<3>() = Log(st_.Rx.transpose() * state.Rx);
 			d.tail<3>() = state.x - st_.x;
 			const Mat6 S = P_.block<6, 6>(6, 6) + cand.P.block<6, 6>(6, 6);
 			Eigen::LDLT<Mat6> ldlt(S);
-			if (ldlt.info() != Eigen::Success || !ldlt.isPositive()) return false;
+			if (ldlt.info() != Eigen::Success || !ldlt.isPositive()) return reject(MountReject::BadMatrix);
 			const double wald = d.dot(ldlt.solve(d));
-			if (!std::isfinite(wald)) return false;
-			const bool informative = MountObservable(cfg, cand.P);
-			const bool settled = MountObservable(cfg, P_, cfg.settleEig);
-			if (!informative && (trusted_ || wald > cfg.waldThr || !settled)) return false;
+			if (!std::isfinite(wald)) return reject(MountReject::BadMatrix);
+			diag.wald = wald;
+			const bool informative = diag.maxEig <= 1.0;
+			const bool settled = diag.settledEig <= cfg.settleEig;
+			const bool provisional = !trusted_ && cand.clean && diag.maxEig <= cfg.untrustedEig;
+			if (!informative && !provisional && (trusted_ || wald > cfg.waldThr || !settled)) return reject(MountReject::NotInformative);
 			const bool physical = PhysicalChange(verifiedMount_, state);
-			if (checkingSlip_ && !physical) return false;
+			diag.physical = physical;
+			if (checkingSlip_ && !physical) return reject(MountReject::NotPhysical);
 			const bool significant = wald > cfg.waldThr;
 			const bool corroborated = physical && cand.verified && (!cfg.lockRelative || significant);
-			if (trusted_ && physical && !corroborated) return false;
+			if (trusted_ && physical && !corroborated) return reject(MountReject::NotCorroborated);
 			if (trusted_ && !physical && significant && cfg.lockRelative) {
 				const It b = ring_.end();
 				const It a = b - std::min<Off>(4 * kBatchOff, static_cast<Off>(ring_.size()));
 				const Weights w = W();
-				if (ResidualCost(a, b, 1, state, w) >= ResidualCost(a, b, 1, st_, w)) return false;
+				if (ResidualCost(a, b, 1, state, w) >= ResidualCost(a, b, 1, st_, w)) return reject(MountReject::WorseResidual);
 			}
+			diag.accepted = true;
+			lastMountDiag_ = diag;
+			const bool confirmSession = informative || (!trusted_ && settled && wald <= cfg.waldThr);
 			if (!trusted_ || significant || corroborated) {
-				AdoptMount(cand, wald, physical || !trusted_);
+				AdoptMount(cand, wald, physical || !trusted_, confirmSession);
 				return true;
 			}
 			armed_ = false;
@@ -1029,6 +1111,7 @@ namespace jointcal {
 		{
 			ev_ = FilterEvent();
 			mountConsumption_ = {};
+			lastMountDiag_ = {};
 			ok_ = true;
 			const It b = ring_.end();
 			const It a = b - kBatchOff;
@@ -1134,6 +1217,7 @@ namespace jointcal {
 		long long batches_ = 0;
 		long long lastMountCheckBatch_ = 0;
 		MountConsumption mountConsumption_, replayMountConsumption_;
+		MountCheckDiag lastMountDiag_;
 		bool replayMountTiming_ = false;
 		double tPrev_ = 0;
 		double estSigR_ = kNoiseFloorR;

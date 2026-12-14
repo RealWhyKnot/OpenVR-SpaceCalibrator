@@ -1,4 +1,5 @@
 #include "CalibrationCalc.h"
+#include "TrackingLog.h"
 #include "CalibrationJoint.h"
 #include "CalibrationMath.h"
 #include "CalibrationMetrics.h"
@@ -101,7 +102,7 @@ bool CalibrationCalc::AdmitSample(Sample sample, double referenceTime, double tr
 				state = hl::PairState::Accept;
 			}
 			if (state == hl::PairState::OriginConfirmed && useDriverBasis) {
-				ResetQuarantineTracking();
+				m_quarantine.reset();
 				m_waitForDriverBasis = true;
 				m_driverBasisDeadline = sample.timestamp + hl::kOriginPendingSeconds + hl::kOriginBridgeSeconds;
 				m_pairStatus = hl::PairState::OriginPending;
@@ -110,7 +111,7 @@ bool CalibrationCalc::AdmitSample(Sample sample, double referenceTime, double tr
 			}
 			if (state == hl::PairState::TrackerQuarantine && m_pairGuard.Quarantined()) {
 				if (ObserveQuarantineRecovery(sample)) {
-					ResetQuarantineTracking();
+					m_quarantine.reset();
 					const jointcal::State oldMount = m_filter.Get();
 					m_filter.Reset();
 					m_filter.SetMountPrior(oldMount.Rx, oldMount.x, false);
@@ -125,7 +126,7 @@ bool CalibrationCalc::AdmitSample(Sample sample, double referenceTime, double tr
 				}
 			}
 			else {
-				ResetQuarantineTracking();
+				m_quarantine.reset();
 			}
 			m_pairStatus = state;
 			const bool origin = state == hl::PairState::OriginConfirmed;
@@ -153,7 +154,7 @@ bool CalibrationCalc::AdmitSample(Sample sample, double referenceTime, double tr
 			}
 		}
 		else {
-			ResetQuarantineTracking();
+			m_quarantine.reset();
 			m_pairStatus = hl::PairState::Accept;
 		}
 	}
@@ -164,7 +165,7 @@ bool CalibrationCalc::AdmitSample(Sample sample, double referenceTime, double tr
 		sample.ref.rot = basis.rot * sample.ref.rot;
 	}
 	m_samples.push_back(sample);
-	++m_pushedSamples;
+	++m_progress.pushedSamples;
 	if (engine == ContinuousEngine::Filter && sample.valid) FeedFilter(sample);
 	return true;
 }
@@ -172,7 +173,7 @@ bool CalibrationCalc::AdmitSample(Sample sample, double referenceTime, double tr
 void CalibrationCalc::InterruptSamples(bool boundary)
 {
 	if (engine != ContinuousEngine::Filter) return;
-	if (boundary) ResetQuarantineTracking();
+	if (boundary) m_quarantine.reset();
 	m_pairGuard.Interrupt();
 	m_filter.Interrupt(boundary);
 	m_filterFresh = false;
@@ -239,10 +240,24 @@ void CalibrationCalc::SetReferenceFrame(const ReferenceFrame& frame)
 	const bool trustedTargetJump = engine == ContinuousEngine::Filter && m_filter.Trusted() && targetChanged;
 	if (sameDevices && !basisChanged &&
 	    ((oneShotCollecting && (refChanged || targetChanged)) || (!refChanged && targetChanged && !trustedTargetJump))) {
+		if (observer)
+			observer->OnReferenceFrame(frame.referenceID, frame.targetID, frame.referenceEpoch, frame.targetEpoch, frame.basisGeneration,
+			                           frame.targetRuntimeEpoch, false, false);
 		InterruptSamples(false);
 		return;
 	}
-	SetReferenceBasis(basis, sameDevices && (basisChanged || refChanged || trustedTargetJump), true);
+	const bool confirmedRebase = sameDevices && (basisChanged || refChanged || trustedTargetJump);
+	if (Metrics::enableLogs && sameDevices) {
+		char line[220];
+		snprintf(line, sizeof line, "reference frame reset: refEp=%u tgtEp=%u basisGen=%u tgtRtEp=%u cause=%s%s%s rebase=%d trusted=%d",
+		         frame.referenceEpoch, frame.targetEpoch, frame.basisGeneration, frame.targetRuntimeEpoch, basisChanged ? "basis," : "",
+		         refChanged ? "ref," : "", targetChanged ? "tgt" : "", confirmedRebase ? 1 : 0, m_filter.Trusted() ? 1 : 0);
+		Metrics::WriteRecurring(Metrics::Recurring::FrameReset, line);
+	}
+	if (observer)
+		observer->OnReferenceFrame(frame.referenceID, frame.targetID, frame.referenceEpoch, frame.targetEpoch, frame.basisGeneration,
+		                           frame.targetRuntimeEpoch, true, confirmedRebase);
+	SetReferenceBasis(basis, confirmedRebase, true);
 }
 
 void CalibrationCalc::ResetReferenceFrame()
@@ -259,14 +274,14 @@ void CalibrationCalc::SetReferenceBasis(const hl::Pose& basis, bool confirmedReb
 	m_waitForDriverBasis = false;
 	m_driverBasisDeadline = 0.0;
 	m_pairStatus = hl::PairState::Accept;
-	ResetQuarantineTracking();
+	m_quarantine.reset();
 	if (discardSamples) {
 		m_samples.clear();
-		m_previousFit = {};
-		m_lastFitSamples = 0;
-		m_pushedSamples = 0;
-		m_lastFallbackSample = 0;
-		m_oneShotProgressPct = 0;
+		m_progress.previousFit = {};
+		m_progress.lastFitSamples = 0;
+		m_progress.pushedSamples = 0;
+		m_progress.lastFallbackSample = 0;
+		m_progress.oneShotProgressPct = 0;
 		if (!confirmedRebase) ClearRebaseRecovery();
 	}
 	InterruptSamples(true);
@@ -296,15 +311,8 @@ void CalibrationCalc::Clear()
 {
 	m_estimatedTransformation.setIdentity();
 	m_isValid = false;
-	m_lastApplyFromFilter = false;
+	m_progress = {};
 	m_samples.clear();
-	m_previousFit = {};
-	m_lastFitSamples = 0;
-	m_pushedSamples = 0;
-	m_lastFallbackSample = 0;
-	m_oneShotProgressPct = 0;
-	m_lastAutomaticApply = -INFINITY;
-	m_lastAutomaticFallbackAttempt = -INFINITY;
 	m_axisVariance = 0.0;
 	m_refToTargetPose = Eigen::AffineCompact3d::Identity();
 	m_relativePosCalibrated = false;
@@ -315,13 +323,28 @@ void CalibrationCalc::Clear()
 	if (observer) observer->OnClear();
 }
 
+bool CalibrationCalc::RestoreProgress(const AutomaticProgress& progress)
+{
+	const auto validTime = [](double time) {
+		return std::isfinite(time) || time == -INFINITY;
+	};
+	if (progress.lastFitSamples > progress.pushedSamples || progress.lastFallbackSample > progress.pushedSamples ||
+	    progress.pushedSamples < m_samples.size() || progress.pushedSamples > 1000000000000ULL || progress.oneShotProgressPct < 0 ||
+	    progress.oneShotProgressPct > 100 || !validTime(progress.lastApply) || !validTime(progress.lastFallbackAttempt) ||
+	    !(progress.previousFit.score >= 0) || !progress.previousFit.calibration.matrix().allFinite() ||
+	    !progress.previousFit.mount.matrix().allFinite())
+		return false;
+	m_progress = progress;
+	return true;
+}
+
 bool CalibrationCalc::RestoreFilter(const jointcal::FilterCheckpoint& snapshot)
 {
 	if (!m_filter.Restore(snapshot)) return false;
 	m_filterBatches = snapshot.batches;
 	m_filterAge = kFilterConfirmBatches;
 	m_filterFresh = false;
-	m_lastApplyFromFilter = m_isValid && FilterActive();
+	m_progress.lastApplyFromFilter = m_isValid && FilterActive();
 	return true;
 }
 
@@ -330,7 +353,7 @@ CalibrationCalc::FilterContinuity CalibrationCalc::GetFilterContinuity() const
 	return {m_pairGuard.Checkpoint(), m_guardMount,         m_driverBasis, m_pairStatus,
 	        m_lastPairTime,           m_filterBatches,      m_filterAge,   m_filterHeld,
 	        m_guardMountSet,          m_waitForDriverBasis, m_filterFresh, m_recoveringRebase,
-	        m_driverBasisDeadline,    m_rebaseDeadline,     m_rebase};
+	        m_driverBasisDeadline,    m_rebaseDeadline,     m_rebase,      m_quarantine};
 }
 
 void CalibrationCalc::RestoreFilterContinuity(const FilterContinuity& continuity)
@@ -352,42 +375,29 @@ void CalibrationCalc::RestoreFilterContinuity(const FilterContinuity& continuity
 	m_rebaseDeadline = continuity.rebaseDeadline;
 	m_rebase = continuity.rebase;
 	if (m_recoveringRebase && m_isValid && !m_rebase.anchor) m_rebase.anchor = m_estimatedTransformation;
-	ResetQuarantineTracking();
-}
-
-void CalibrationCalc::ResetQuarantineTracking()
-{
-	m_quarantineTracking = false;
-	m_quarantineSince = -INFINITY;
-	m_quarantineLastTime = -INFINITY;
-	m_quarantineSamples = 0;
+	m_quarantine = continuity.quarantine;
 }
 
 bool CalibrationCalc::ObserveQuarantineRecovery(const Sample& sample)
 {
-	if (!m_quarantineTracking || sample.timestamp - m_quarantineLastTime > hl::kGapSeconds ||
-	    !QuarantinePairConsistent(m_quarantinePrev, sample, 3.0 * jointcal::kDeg, 0.40, 0.03) ||
-	    !QuarantinePairConsistent(m_quarantineAnchor, sample, 4.0 * jointcal::kDeg, 0.50, 0.05)) {
-		m_quarantineTracking = true;
-		m_quarantineSince = sample.timestamp;
-		m_quarantineLastTime = sample.timestamp;
-		m_quarantineAnchor = sample;
-		m_quarantinePrev = sample;
-		m_quarantineSamples = 1;
+	if (!m_quarantine || sample.timestamp - m_quarantine->previous.timestamp > hl::kGapSeconds ||
+	    !QuarantinePairConsistent(m_quarantine->previous, sample, 3.0 * jointcal::kDeg, 0.40, 0.03) ||
+	    !QuarantinePairConsistent(m_quarantine->anchor, sample, 4.0 * jointcal::kDeg, 0.50, 0.05)) {
+		m_quarantine = QuarantineProgress{1, sample, sample};
 		return false;
 	}
-	m_quarantinePrev = sample;
-	m_quarantineLastTime = sample.timestamp;
-	++m_quarantineSamples;
-	return m_quarantineSamples >= kQuarantineMinSamples && sample.timestamp - m_quarantineSince >= kQuarantineRecoverySeconds;
+	m_quarantine->previous = sample;
+	++m_quarantine->samples;
+	return m_quarantine->samples >= kQuarantineMinSamples &&
+	       sample.timestamp - m_quarantine->anchor.timestamp >= kQuarantineRecoverySeconds;
 }
 
 void CalibrationCalc::SeedFilter()
 {
-	m_lastApplyFromFilter = false;
+	m_progress.lastApplyFromFilter = false;
 	m_filter.Reset();
 	m_pairGuard.Reseed();
-	ResetQuarantineTracking();
+	m_quarantine.reset();
 	m_guardMountSet = false;
 	m_waitForDriverBasis = false;
 	m_driverBasisDeadline = 0.0;
@@ -397,13 +407,12 @@ void CalibrationCalc::SeedFilter()
 	ClearRebaseRecovery();
 	m_filterAge = 0;
 	m_filterHeld = 0;
-	m_lastFilterHoldReason.clear();
-	m_lastFilterHoldLogTime = -INFINITY;
 	m_lastFilterDiagLogTime = -INFINITY;
+	m_lastMountDiagLogTime = -INFINITY;
 	m_lastLoggedJumpScale = 1.0;
 	m_lastLoggedSoftLock = false;
 	m_haveLoggedFilterDiag = false;
-	m_lastLegacyFallbackLogTime = -INFINITY;
+	m_usingFallback = false;
 	m_filter.cfg.lockRelative = lockRelativePosition;
 	if (m_relativePosCalibrated) {
 		m_filter.SetMountPrior(m_refToTargetPose.linear(), m_refToTargetPose.translation(), m_mountTrusted);
@@ -486,13 +495,14 @@ void CalibrationCalc::FeedFilter(const Sample& sample)
 	}
 	AnnotateFilterEvent(event);
 	if (Metrics::enableLogs) {
+		spacecal::tracking::Current().FilterBatch(*this);
 		const double now = Metrics::timestamp();
 		const double jumpScale = m_filter.CurrentJumpThresholdScale();
 		const bool softLocked = m_filter.SoftLocked();
 		const bool softChanged = m_haveLoggedFilterDiag && softLocked != m_lastLoggedSoftLock;
 		const bool scaleChanged = m_haveLoggedFilterDiag && std::fabs(jumpScale - m_lastLoggedJumpScale) >= 0.15;
-		const bool periodic = !m_haveLoggedFilterDiag || now - m_lastFilterDiagLogTime >= 30.0;
-		if (periodic || ((softChanged || scaleChanged) && now - m_lastFilterDiagLogTime >= 2.0)) {
+		const bool periodic = !m_haveLoggedFilterDiag || now - m_lastFilterDiagLogTime >= 120.0;
+		if (periodic || ((softChanged || scaleChanged) && now - m_lastFilterDiagLogTime >= 30.0)) {
 			m_lastFilterDiagLogTime = now;
 			m_lastLoggedJumpScale = jumpScale;
 			m_lastLoggedSoftLock = softLocked;
@@ -500,6 +510,16 @@ void CalibrationCalc::FeedFilter(const Sample& sample)
 			char line[180];
 			snprintf(line, sizeof line, "filter diag: estSigR=%.3f deg estSigT=%.2f mm jumpScale=%.2f softLock=%d",
 			         m_filter.NoiseFloorDeg(), m_filter.NoiseFloorMm(), jumpScale, softLocked ? 1 : 0);
+			Metrics::WriteLogAnnotation(line);
+		}
+		const auto& diag = m_filter.LastMountDiag();
+		if (diag.evaluated && !diag.accepted && (!m_filter.Trusted() || diag.reject != jointcal::MountReject::NotPhysical) &&
+		    now - m_lastMountDiagLogTime >= 60.0) {
+			m_lastMountDiagLogTime = now;
+			char line[220];
+			snprintf(line, sizeof line, "mount check rejected (%s): m=%d maxEig=%.2f settledEig=%.2f wald=%.1f sigR=%.3fdeg sigT=%.2fmm",
+			         jointcal::MountRejectName(diag.reject), diag.window, diag.maxEig, diag.settledEig, diag.wald, diag.sigRDeg,
+			         diag.sigTMm);
 			Metrics::WriteLogAnnotation(line);
 		}
 	}
@@ -517,7 +537,8 @@ void CalibrationCalc::AnnotateFilterEvent(const jointcal::FilterEvent& event) co
 			         event.stat);
 			break;
 		case jointcal::FilterEvent::MountReplace:
-			snprintf(line, sizeof line, "Filter replaced the mount estimate (Wald %.0f over %d samples)", event.stat, event.window);
+			snprintf(line, sizeof line, "Filter %s the mount estimate (Wald %.0f over %d samples)",
+			         FilterMountVerified() ? "replaced" : "provisionally adopted", event.stat, event.window);
 			break;
 		case jointcal::FilterEvent::MountConfirm:
 			snprintf(line, sizeof line, "Filter confirmed the mount estimate (Wald %.1f over %d samples)", event.stat, event.window);
@@ -530,11 +551,6 @@ void CalibrationCalc::AnnotateFilterEvent(const jointcal::FilterEvent& event) co
 void CalibrationCalc::NoteFilterHold(const char* reason, double movedMm, double turnedDeg, double rmsMm)
 {
 	if (!Metrics::enableLogs) return;
-	const double now = Metrics::timestamp();
-	const bool changed = m_lastFilterHoldReason != reason;
-	if (!changed && now - m_lastFilterHoldLogTime < 1.0) return;
-	m_lastFilterHoldReason = reason;
-	m_lastFilterHoldLogTime = now;
 	char line[200];
 	if (std::isfinite(rmsMm)) {
 		snprintf(line, sizeof line, "ApplyFilter held (%s): delta %.1f mm / %.2f deg, rms %.2f mm", reason, movedMm, turnedDeg, rmsMm);
@@ -542,19 +558,19 @@ void CalibrationCalc::NoteFilterHold(const char* reason, double movedMm, double 
 	else {
 		snprintf(line, sizeof line, "ApplyFilter held (%s): delta %.1f mm / %.2f deg", reason, movedMm, turnedDeg);
 	}
-	Metrics::WriteLogAnnotation(line);
+	spacecal::tracking::Current().FilterHold();
+	Metrics::WriteRecurring(Metrics::Recurring::FilterHeld, line);
 }
 
 void CalibrationCalc::NoteLegacyFallback()
 {
 	if (!Metrics::enableLogs) return;
-	const double now = Metrics::timestamp();
-	if (now - m_lastLegacyFallbackLogTime < 5.0) return;
-	m_lastLegacyFallbackLogTime = now;
+	spacecal::tracking::Current().Fallback();
+	m_usingFallback = true;
 	char line[160];
 	snprintf(line, sizeof line, "Filter fallback to legacy solver (filterActive=%d, trusted=%d, lastBatchOk=%d)", FilterActive() ? 1 : 0,
 	         m_filter.Trusted() ? 1 : 0, m_filter.LastBatchOk() ? 1 : 0);
-	Metrics::WriteLogAnnotation(line);
+	Metrics::WriteRecurring(Metrics::Recurring::Fallback, line);
 }
 
 bool CalibrationCalc::RebaseCorrectionIsSafe(const Eigen::AffineCompact3d& calibration, double* movedOut, double* turnedOut) const
@@ -638,8 +654,10 @@ CalibrationCalc::FilterOutcome CalibrationCalc::ApplyFilter(bool& lerp)
 		if (std::isfinite(axisVar)) Metrics::axisIndependence.Push(axisVar);
 	}
 
-	m_lastFilterHoldReason.clear();
-	m_lastLegacyFallbackLogTime = -INFINITY;
+	if (m_usingFallback) {
+		Metrics::WriteRecurring(Metrics::Recurring::Resumed, "Filter resumed after legacy fallback");
+		m_usingFallback = false;
+	}
 	m_filterHeld = 0;
 	if (m_recoveringRebase) {
 		if (m_rebase.cleanApplies < kFilterConfirmBatches) ++m_rebase.cleanApplies;
@@ -647,7 +665,7 @@ CalibrationCalc::FilterOutcome CalibrationCalc::ApplyFilter(bool& lerp)
 	}
 	lerp = m_isValid;
 	m_isValid = true;
-	m_lastApplyFromFilter = true;
+	m_progress.lastApplyFromFilter = true;
 	m_estimatedTransformation = calibration;
 	m_refToTargetPose = relative;
 	m_relativePosCalibrated = true;
@@ -697,7 +715,7 @@ void CalibrationCalc::NoteRejection(SolveRejection reason, double value, double 
 		default: m_rejectionDetail.clear(); return;
 	}
 	m_rejectionDetail = line;
-	if (changed) Metrics::WriteLogAnnotation(line);
+	if (changed) Metrics::WriteRecurring(Metrics::Recurring::Rejected, line);
 }
 
 namespace {
@@ -1096,39 +1114,41 @@ bool CalibrationCalc::ComputeAutomaticOneshot()
 	constexpr size_t kCapSamples = 500;
 
 	if (m_samples.size() < kMinFitSamples) {
-		m_oneShotProgressPct = static_cast<int>((m_samples.size() * 35) / kMinFitSamples);
+		m_progress.oneShotProgressPct = static_cast<int>((m_samples.size() * 35) / kMinFitSamples);
 		return false;
 	}
 	const bool atCap = m_samples.size() >= kCapSamples;
-	if (!atCap && m_pushedSamples < m_lastFitSamples + 12) return false;
-	m_lastFitSamples = m_pushedSamples;
+	if (!atCap && m_progress.pushedSamples < m_progress.lastFitSamples + 12) return false;
+	m_progress.lastFitSamples = m_progress.pushedSamples;
 
 	const double axisVariance = ComputeAxisVariance()(1);
 	const bool enoughRotation = std::isfinite(axisVariance) && axisVariance >= AxisVarianceThreshold;
 	if (!enoughRotation) {
 		NoteRejection(SolveRejection::LowRotation, std::isfinite(axisVariance) ? axisVariance : 0.0, 0.0);
 		const double ratio = std::isfinite(axisVariance) ? std::clamp(axisVariance / AxisVarianceThreshold, 0.0, 1.0) : 0.0;
-		m_oneShotProgressPct = std::max(m_oneShotProgressPct, 35 + static_cast<int>(ratio * 25.0));
+		m_progress.oneShotProgressPct = std::max(m_progress.oneShotProgressPct, 35 + static_cast<int>(ratio * 25.0));
 	}
 	else {
 		if (m_lastRejection == SolveRejection::LowRotation) {
 			m_lastRejection = SolveRejection::None;
 			m_rejectionDetail.clear();
 		}
-		m_oneShotProgressPct = std::max(m_oneShotProgressPct, 60);
+		m_progress.oneShotProgressPct = std::max(m_progress.oneShotProgressPct, 60);
 	}
 
 	const RigidCalibrationFit fit = FitRigidCalibration(m_samples);
 	const Eigen::Vector3d point = m_samples.back().target.trans;
 	bool converged =
-	    fit.score <= 1.0 && m_previousFit.score <= 1.0 && (fit.calibration * point - m_previousFit.calibration * point).norm() <= 0.008 &&
-	    Eigen::AngleAxisd(fit.calibration.linear() * m_previousFit.calibration.linear().transpose()).angle() <= 0.7 * jointcal::kDeg &&
-	    (fit.mount.translation() - m_previousFit.mount.translation()).norm() <= 0.008 &&
-	    Eigen::AngleAxisd(fit.mount.linear() * m_previousFit.mount.linear().transpose()).angle() <= 0.7 * jointcal::kDeg;
+	    fit.score <= 1.0 && m_progress.previousFit.score <= 1.0 &&
+	    (fit.calibration * point - m_progress.previousFit.calibration * point).norm() <= 0.008 &&
+	    Eigen::AngleAxisd(fit.calibration.linear() * m_progress.previousFit.calibration.linear().transpose()).angle() <=
+	        0.7 * jointcal::kDeg &&
+	    (fit.mount.translation() - m_progress.previousFit.mount.translation()).norm() <= 0.008 &&
+	    Eigen::AngleAxisd(fit.mount.linear() * m_progress.previousFit.mount.linear().transpose()).angle() <= 0.7 * jointcal::kDeg;
 	if (fit.score <= 1.0) {
-		m_oneShotProgressPct = std::max(m_oneShotProgressPct, 80);
+		m_progress.oneShotProgressPct = std::max(m_progress.oneShotProgressPct, 80);
 	}
-	m_previousFit = fit;
+	m_progress.previousFit = fit;
 
 	if (converged) {
 		Eigen::AffineCompact3d finalCal = fit.calibration;
@@ -1200,8 +1220,8 @@ bool CalibrationCalc::ComputeAutomaticOneshot()
 		m_refToTargetPose = finalMount;
 		m_relativePosCalibrated = true;
 		m_isValid = true;
-		m_lastApplyFromFilter = false;
-		m_oneShotProgressPct = 100;
+		m_progress.lastApplyFromFilter = false;
+		m_progress.oneShotProgressPct = 100;
 		m_lastRejection = SolveRejection::None;
 		m_rejectionDetail.clear();
 	}
@@ -1217,8 +1237,8 @@ bool CalibrationCalc::ComputeAutomaticOneshot()
 				m_relativePosCalibrated = true;
 				m_axisVariance = axisVariance;
 				m_isValid = true;
-				m_lastApplyFromFilter = false;
-				m_oneShotProgressPct = 100;
+				m_progress.lastApplyFromFilter = false;
+				m_progress.oneShotProgressPct = 100;
 				m_lastRejection = SolveRejection::None;
 				m_rejectionDetail.clear();
 				converged = true;
@@ -1230,9 +1250,10 @@ bool CalibrationCalc::ComputeAutomaticOneshot()
 	}
 	else if (enoughRotation) {
 		const int sampleProgress = 60 + static_cast<int>(std::min<size_t>(m_samples.size(), kCapSamples) * 20 / kCapSamples);
-		m_oneShotProgressPct = std::max(m_oneShotProgressPct, std::min(sampleProgress, 85));
+		m_progress.oneShotProgressPct = std::max(m_progress.oneShotProgressPct, std::min(sampleProgress, 85));
 	}
 
+	if (Metrics::enableLogs) spacecal::tracking::Current().Solve(converged, false, m_lastRejection);
 	if (observer) observer->OnSolve(*this, SolveCall{false, 0.0, 0.0, true, true}, converged, false);
 	return converged;
 }
@@ -1246,6 +1267,7 @@ bool CalibrationCalc::ApplyAutomaticFilter(bool* lerpOut)
 
 	const auto finish = [&](bool applied, bool lerp) {
 		if (lerpOut) *lerpOut = applied && lerp;
+		if (Metrics::enableLogs) spacecal::tracking::Current().Solve(applied, LastApplyFromFilter(), m_lastRejection);
 		if (observer) observer->OnSolve(*this, SolveCall{true, 1.5, 0.005, true, true}, applied, applied && lerp);
 		return applied;
 	};
@@ -1259,18 +1281,18 @@ bool CalibrationCalc::ApplyAutomaticFilter(bool* lerpOut)
 			const int event = m_filter.LastEvent().kind;
 			const bool mountUpdated =
 			    !m_relativePosCalibrated || event == jointcal::FilterEvent::MountConfirm || event == jointcal::FilterEvent::MountReplace;
-			if (m_isValid && m_lastApplyFromFilter && !m_recoveringRebase && !mountUpdated) {
+			if (m_isValid && m_progress.lastApplyFromFilter && !m_recoveringRebase && !mountUpdated) {
 				const Eigen::Vector3d& point = sample.target.trans;
 				const double delta = (estimate.Rc * point + estimate.tc - m_estimatedTransformation * point).norm();
 				const double turn = Eigen::AngleAxisd(estimate.Rc * m_estimatedTransformation.linear().transpose()).angle();
 				const bool meaningful = delta >= 0.00075 || turn >= 0.05 * jointcal::kDeg;
 				const bool drifted = delta >= 0.008 || turn >= 0.75 * jointcal::kDeg;
-				if (!meaningful || sample.timestamp - m_lastAutomaticApply < (drifted ? 0.20 : 0.45)) return false;
+				if (!meaningful || sample.timestamp - m_progress.lastApply < (drifted ? 0.20 : 0.45)) return false;
 			}
 			filterAttempted = true;
 			const FilterOutcome outcome = ApplyFilter(blend);
 			if (outcome == FilterOutcome::Applied) {
-				m_lastAutomaticApply = sample.timestamp;
+				m_progress.lastApply = sample.timestamp;
 				m_lastRejection = SolveRejection::None;
 				m_rejectionDetail.clear();
 				return finish(true, blend);
@@ -1284,18 +1306,18 @@ bool CalibrationCalc::ApplyAutomaticFilter(bool* lerpOut)
 	}
 
 	if (m_recoveringRebase) return filterAttempted ? finish(false, false) : false;
-	const bool sampleCadence = m_pushedSamples - m_lastFallbackSample >= 10;
-	const bool timeCadence = sample.timestamp - m_lastAutomaticFallbackAttempt >= 0.50;
-	if (m_isValid ? (sample.timestamp - m_lastAutomaticApply < 0.80 || (!sampleCadence && !timeCadence)) : (!sampleCadence && !timeCadence))
+	const bool sampleCadence = m_progress.pushedSamples - m_progress.lastFallbackSample >= 10;
+	const bool timeCadence = sample.timestamp - m_progress.lastFallbackAttempt >= 0.50;
+	if (m_isValid ? (sample.timestamp - m_progress.lastApply < 0.80 || (!sampleCadence && !timeCadence)) : (!sampleCadence && !timeCadence))
 		return filterAttempted ? finish(false, false) : false;
 
-	m_lastAutomaticFallbackAttempt = sample.timestamp;
-	m_lastFallbackSample = m_pushedSamples;
+	m_progress.lastFallbackAttempt = sample.timestamp;
+	m_progress.lastFallbackSample = m_progress.pushedSamples;
 	Metrics::RecordTimestamp();
 	if (engine == ContinuousEngine::Filter) NoteLegacyFallback();
 	const bool accepted = ComputeLegacyIncremental(blend, 0.005, 1.5, true, m_isValid && m_relativePosCalibrated);
 	if (accepted) {
-		m_lastAutomaticApply = sample.timestamp;
+		m_progress.lastApply = sample.timestamp;
 		m_lastRejection = SolveRejection::None;
 		m_rejectionDetail.clear();
 	}
@@ -1343,7 +1365,7 @@ bool CalibrationCalc::TryJointOneshot()
 	m_relativePosCalibrated = true;
 	m_axisVariance = axisVariance;
 	m_isValid = true;
-	m_lastApplyFromFilter = false;
+	m_progress.lastApplyFromFilter = false;
 	return true;
 }
 
@@ -1360,7 +1382,7 @@ bool CalibrationCalc::ComputeOneshotImpl(const bool ignoreOutliers)
 	if (valid) {
 		m_estimatedTransformation = calibration;
 		m_isValid = true;
-		m_lastApplyFromFilter = false;
+		m_progress.lastApplyFromFilter = false;
 		return true;
 	}
 	else {
@@ -1426,7 +1448,7 @@ bool CalibrationCalc::ComputeLegacyIncremental(bool& lerp, double relPoseMaxErro
 			if (relPoseError * threshold < priorCalibrationError) {
 				lerp = m_isValid;
 				m_isValid = true;
-				m_lastApplyFromFilter = false;
+				m_progress.lastApplyFromFilter = false;
 				m_estimatedTransformation = byRelPose;
 				Metrics::calibrationApplied.Push(Metrics::AppliedSolve::Lock);
 				return true;
@@ -1516,7 +1538,7 @@ bool CalibrationCalc::ComputeLegacyIncremental(bool& lerp, double relPoseMaxErro
 		lerp = m_isValid;
 		m_relativePosCalibrated = m_relativePosCalibrated || newError < 0.005;
 		m_isValid = true;
-		m_lastApplyFromFilter = false;
+		m_progress.lastApplyFromFilter = false;
 		m_estimatedTransformation = calibration;
 
 		if (!usingRelPose) {
