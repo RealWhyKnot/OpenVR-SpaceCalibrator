@@ -275,9 +275,13 @@ namespace jointcal {
 		const std::size_t n = pts.size();
 		if (n < 8) return false;
 
+		std::vector<std::pair<Vec3, Vec3>> rotPairs;
+		rotPairs.reserve(n <= 32 ? (n * (n - 1)) / 2 : 7 * n);
+
 		auto accumulatePairs = [&](double minAngle, Mat3& M, std::size_t& used) {
 			M.setZero();
 			used = 0;
+			rotPairs.clear();
 			auto consider = [&](std::size_t i, std::size_t j) {
 				const Vec3 wR = Log(pts[i]->R * pts[j]->R.transpose());
 				const Vec3 wQ = Log(pts[i]->Q * pts[j]->Q.transpose());
@@ -285,6 +289,7 @@ namespace jointcal {
 				if (!(nr > minAngle && nr < 2.7 && nq > minAngle && nq < 2.7)) return;
 				if (!(std::fabs(nr - nq) < 0.15 * std::max(nr, nq) + 0.05)) return;
 				M.noalias() += wR * wQ.transpose();
+				rotPairs.emplace_back(wR, wQ);
 				++used;
 			};
 			if (n <= 32) {
@@ -305,6 +310,11 @@ namespace jointcal {
 					for (std::size_t i = quarter; i < n; ++i)
 						consider(i, i - quarter);
 				}
+				const std::size_t half = n / 2;
+				if (half > 32 && half != quarter && half < n) {
+					for (std::size_t i = half; i < n; ++i)
+						consider(i, i - half);
+				}
 			}
 		};
 
@@ -319,6 +329,29 @@ namespace jointcal {
 		Mat3 D = Mat3::Identity();
 		D(2, 2) = (svd.matrixU() * svd.matrixV().transpose()).determinant() < 0 ? -1.0 : 1.0;
 		st.Rc = svd.matrixU() * D * svd.matrixV().transpose();
+
+		if (rotPairs.size() >= 6) {
+			std::vector<double> pairErrs(rotPairs.size());
+			for (int irls = 0; irls < 2; ++irls) {
+				for (std::size_t k = 0; k < rotPairs.size(); ++k)
+					pairErrs[k] = (rotPairs[k].first - st.Rc * rotPairs[k].second).norm();
+				std::vector<double> errsCopy = pairErrs;
+				const double scale = std::max(Median(errsCopy) / 1.5382, 0.02);
+				Mat3 mRob = Mat3::Zero();
+				double sumWeight = 0.0;
+				for (std::size_t k = 0; k < rotPairs.size(); ++k) {
+					const double weight = HuberWeight(pairErrs[k] / scale, kDefaultHuberK);
+					mRob.noalias() += weight * (rotPairs[k].first * rotPairs[k].second.transpose());
+					sumWeight += weight;
+				}
+				if (!(sumWeight > 0.0)) break;
+				Eigen::JacobiSVD<Mat3> svdRob(mRob, Eigen::ComputeFullU | Eigen::ComputeFullV);
+				if (!(svdRob.singularValues()(1) > 1e-12 * sumWeight)) break;
+				Mat3 dRob = Mat3::Identity();
+				dRob(2, 2) = (svdRob.matrixU() * svdRob.matrixV().transpose()).determinant() < 0 ? -1.0 : 1.0;
+				st.Rc = svdRob.matrixU() * dRob * svdRob.matrixV().transpose();
+			}
+		}
 
 		Mat3 MX = Mat3::Zero();
 		for (const Sample* s : pts)
@@ -446,7 +479,7 @@ namespace jointcal {
 				const bool flat = cost - c2 <= 1e-12 * std::max(cost, 1e-300);
 				cost = Accumulate(first, last, stride, st, w, H, g);
 				lambda = std::max(lambda * 0.1, 1e-10);
-				if (stepTiny || flat) {
+				if ((stepTiny || flat) && (lambda <= 1e-2 || cost == 0.0)) {
 					converged = true;
 					break;
 				}

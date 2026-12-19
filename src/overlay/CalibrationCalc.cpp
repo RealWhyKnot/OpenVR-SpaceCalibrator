@@ -1150,9 +1150,7 @@ bool CalibrationCalc::ComputeAutomaticOneshot()
 	}
 	m_progress.previousFit = fit;
 
-	if (converged) {
-		Eigen::AffineCompact3d finalCal = fit.calibration;
-		Eigen::AffineCompact3d finalMount = fit.mount;
+	const auto refineInliers = [&](Eigen::AffineCompact3d& finalCal, Eigen::AffineCompact3d& finalMount) {
 		std::vector<jointcal::Sample> allSamples;
 		allSamples.reserve(m_samples.size());
 		for (const Sample& s : m_samples) {
@@ -1160,62 +1158,67 @@ bool CalibrationCalc::ComputeAutomaticOneshot()
 				continue;
 			allSamples.push_back({s.ref.rot, s.ref.trans, s.target.rot, s.target.trans, s.timestamp, s.angVelRad, s.linVelMps});
 		}
-		if (allSamples.size() >= 16) {
-			jointcal::State init;
-			init.Rc = fit.calibration.linear();
-			init.tc = fit.calibration.translation();
-			init.Rx = fit.mount.linear();
-			init.x = fit.mount.translation();
+		if (allSamples.size() < 16) return;
+		jointcal::State init;
+		init.Rc = finalCal.linear();
+		init.tc = finalCal.translation();
+		init.Rx = finalMount.linear();
+		init.x = finalMount.translation();
 
-			std::vector<double> rotErrs, transErrs;
-			rotErrs.reserve(allSamples.size());
-			transErrs.reserve(allSamples.size());
-			jointcal::Vec3 er = jointcal::Vec3::Zero(), et = jointcal::Vec3::Zero();
-			for (const jointcal::Sample& s : allSamples) {
-				jointcal::Residual(s, init, er, et);
-				rotErrs.push_back(er.norm());
-				transErrs.push_back(et.norm());
-			}
-			std::vector<double> rotCopy = rotErrs;
-			std::vector<double> transCopy = transErrs;
-			const double rotGate = std::max(2.0 * jointcal::kDeg, 3.0 * jointcal::Median(rotCopy));
-			const double transGate = std::max(0.015, 3.0 * jointcal::Median(transCopy));
+		std::vector<double> rotErrs, transErrs;
+		rotErrs.reserve(allSamples.size());
+		transErrs.reserve(allSamples.size());
+		jointcal::Vec3 er = jointcal::Vec3::Zero(), et = jointcal::Vec3::Zero();
+		for (const jointcal::Sample& s : allSamples) {
+			jointcal::Residual(s, init, er, et);
+			rotErrs.push_back(er.norm());
+			transErrs.push_back(et.norm());
+		}
+		std::vector<double> rotCopy = rotErrs;
+		std::vector<double> transCopy = transErrs;
+		const double rotGate = std::max(2.0 * jointcal::kDeg, 3.0 * jointcal::Median(rotCopy));
+		const double transGate = std::max(0.015, 3.0 * jointcal::Median(transCopy));
 
-			std::vector<jointcal::Sample> inliers;
-			inliers.reserve(allSamples.size());
-			for (size_t i = 0; i < allSamples.size(); ++i) {
-				if (rotErrs[i] <= rotGate && transErrs[i] <= transGate) inliers.push_back(allSamples[i]);
+		std::vector<jointcal::Sample> inliers;
+		inliers.reserve(allSamples.size());
+		for (size_t i = 0; i < allSamples.size(); ++i) {
+			if (rotErrs[i] <= rotGate && transErrs[i] <= transGate) inliers.push_back(allSamples[i]);
+		}
+		const auto& refitSamples = inliers.size() >= 16 ? inliers : allSamples;
+		const auto rmsPair = [](const std::vector<jointcal::Sample>& samples, const jointcal::State& st) {
+			double sumR = 0.0, sumT = 0.0;
+			jointcal::Vec3 r = jointcal::Vec3::Zero(), t = jointcal::Vec3::Zero();
+			for (const jointcal::Sample& s : samples) {
+				jointcal::Residual(s, st, r, t);
+				sumR += r.squaredNorm();
+				sumT += t.squaredNorm();
 			}
-			const auto& refitSamples = inliers.size() >= 16 ? inliers : allSamples;
-			const auto rmsPair = [](const std::vector<jointcal::Sample>& samples, const jointcal::State& st) {
-				double sumR = 0.0, sumT = 0.0;
-				jointcal::Vec3 r = jointcal::Vec3::Zero(), t = jointcal::Vec3::Zero();
-				for (const jointcal::Sample& s : samples) {
-					jointcal::Residual(s, st, r, t);
-					sumR += r.squaredNorm();
-					sumT += t.squaredNorm();
-				}
-				const double invN = 1.0 / static_cast<double>(samples.size());
-				return std::pair<double, double>{std::sqrt(sumR * invN), std::sqrt(sumT * invN)};
-			};
-			const auto [baseRotRms, basePosRms] = rmsPair(refitSamples, init);
-			const jointcal::SolveResult refit =
-			    jointcal::JointSolve(refitSamples.cbegin(), refitSamples.cend(), 1, &init, true, jointcal::kDefaultHuberK);
-			if (refit.ok && jointcal::WellDetermined(refitSamples.cbegin(), refitSamples.cend(), 1, refit)) {
-				Eigen::AffineCompact3d refitCal = Eigen::AffineCompact3d::Identity();
-				refitCal.linear() = refit.state.Rc;
-				refitCal.translation() = refit.state.tc;
-				Eigen::AffineCompact3d refitMount = Eigen::AffineCompact3d::Identity();
-				refitMount.linear() = refit.state.Rx;
-				refitMount.translation() = refit.state.x;
-				const auto [refitRotRms, refitPosRms] = rmsPair(refitSamples, refit.state);
-				if (refitCal.matrix().allFinite() && refitMount.matrix().allFinite() && refitPosRms <= basePosRms + 1e-9 &&
-				    refitRotRms <= baseRotRms + 1e-6) {
-					finalCal = refitCal;
-					finalMount = refitMount;
-				}
+			const double invN = 1.0 / static_cast<double>(samples.size());
+			return std::pair<double, double>{std::sqrt(sumR * invN), std::sqrt(sumT * invN)};
+		};
+		const auto [baseRotRms, basePosRms] = rmsPair(refitSamples, init);
+		const jointcal::SolveResult refit =
+		    jointcal::JointSolve(refitSamples.cbegin(), refitSamples.cend(), 1, &init, true, jointcal::kDefaultHuberK);
+		if (refit.ok && jointcal::WellDetermined(refitSamples.cbegin(), refitSamples.cend(), 1, refit)) {
+			Eigen::AffineCompact3d refitCal = Eigen::AffineCompact3d::Identity();
+			refitCal.linear() = refit.state.Rc;
+			refitCal.translation() = refit.state.tc;
+			Eigen::AffineCompact3d refitMount = Eigen::AffineCompact3d::Identity();
+			refitMount.linear() = refit.state.Rx;
+			refitMount.translation() = refit.state.x;
+			const auto [refitRotRms, refitPosRms] = rmsPair(refitSamples, refit.state);
+			if (refitCal.matrix().allFinite() && refitMount.matrix().allFinite() && refitPosRms <= basePosRms + 1e-9 &&
+			    refitRotRms <= baseRotRms + 1e-6) {
+				finalCal = refitCal;
+				finalMount = refitMount;
 			}
 		}
+	};
+
+	if (converged) {
+		Eigen::AffineCompact3d finalCal = fit.calibration;
+		Eigen::AffineCompact3d finalMount = fit.mount;
+		refineInliers(finalCal, finalMount);
 		m_estimatedTransformation = finalCal;
 		m_refToTargetPose = finalMount;
 		m_relativePosCalibrated = true;
@@ -1232,8 +1235,11 @@ bool CalibrationCalc::ComputeAutomaticOneshot()
 			double error = INFINITY;
 			Eigen::Vector3d posOffset = Eigen::Vector3d::Zero();
 			if (ValidateCalibrationTight(calibration, &error, &posOffset, &valids)) {
-				m_estimatedTransformation = calibration;
-				m_refToTargetPose = EstimateRefToTargetPose(calibration, &valids);
+				Eigen::AffineCompact3d finalCal = calibration;
+				Eigen::AffineCompact3d finalMount = EstimateRefToTargetPose(calibration, &valids);
+				refineInliers(finalCal, finalMount);
+				m_estimatedTransformation = finalCal;
+				m_refToTargetPose = finalMount;
 				m_relativePosCalibrated = true;
 				m_axisVariance = axisVariance;
 				m_isValid = true;
