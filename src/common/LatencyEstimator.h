@@ -169,8 +169,11 @@ namespace spacecal::latency {
 			lastEval_ = now;
 
 			const double windowSec = locked_ ? 0.45 : kEvalWindowSeconds;
+			const double refStart = ref_.At(0).t;
 			const double refEnd = ref_.At(ref_.Count() - 1).t;
-			const double trkEnd = (std::min)(trk_.At(trk_.Count() - 1).t, refEnd - (locked_ ? lag_ : 0.0));
+			const double trkStartAll = trk_.At(0).t;
+			const double trkEndAll = trk_.At(trk_.Count() - 1).t;
+			const double trkEnd = (std::min)(trkEndAll, refEnd - (locked_ ? lag_ : 0.0));
 			const std::size_t endIdx = trk_.FirstAfter(trkEnd);
 			const double trkStart = trkEnd - windowSec;
 			std::size_t firstIdx = 0;
@@ -199,19 +202,27 @@ namespace spacecal::latency {
 				bool ok = false;
 				double cost = INFINITY;
 				double r2 = -INFINITY;
+				double corr = -INFINITY;
 				double dot = 0.0;
 				double sigVar = 0.0;
 			};
 
-			const auto evalLag = [&](double candidate) -> EvalResult {
+			const auto evalLagOn = [&](double candidate, double evalStart, double evalEnd, double minSpan) -> EvalResult {
 				EvalResult res;
+				if (evalEnd - evalStart < minSpan) return res;
+				const std::size_t startI = trk_.FirstAfter(evalStart - 1.0e-12);
+				const std::size_t stopI = trk_.FirstAfter(evalEnd);
+				if (stopI <= startI || stopI - startI < 12) return res;
+
 				std::size_t n = 0, upper = 0;
+				Value sumA = Traits::Zero();
 				Value sumB = Traits::Zero();
 				double costSum = 0.0;
 				double mseSum = 0.0;
 				double dotSum = 0.0;
-				std::array<Value, 96> bVals{};
-				for (std::size_t i = firstIdx; i < endIdx && n < bVals.size(); ++i) {
+				double firstT = 0.0, lastT = 0.0;
+				std::array<Value, 96> aVals{}, bVals{};
+				for (std::size_t i = startI; i < stopI && n < bVals.size(); ++i) {
 					const auto& s = trk_.At(i);
 					Value a{};
 					if (s.t + candidate > refEnd) break;
@@ -223,30 +234,55 @@ namespace spacecal::latency {
 					costSum += huber;
 					mseSum += (std::min)(errSq, 4.0 * kHuberDeltaRad * kHuberDeltaRad);
 					dotSum += Traits::Dot(s.v, a);
+					sumA = Traits::Add(sumA, a);
 					sumB = Traits::Add(sumB, s.v);
-					bVals[n++] = s.v;
+					if (n == 0) firstT = s.t;
+					lastT = s.t;
+					aVals[n] = a;
+					bVals[n] = s.v;
+					++n;
 				}
-				if (n < 12) return res;
-				const Value meanB = Traits::Scale(sumB, 1.0 / static_cast<double>(n));
-				double sigVar = 0.0;
+				if (n < 12 || lastT - firstT < minSpan) return res;
+				const double invN = 1.0 / static_cast<double>(n);
+				const Value meanA = Traits::Scale(sumA, invN);
+				const Value meanB = Traits::Scale(sumB, invN);
+				double varA = 0.0, varB = 0.0, cov = 0.0;
 				for (std::size_t i = 0; i < n; ++i) {
-					sigVar += Traits::NormSq(Traits::Sub(bVals[i], meanB));
+					const Value da = Traits::Sub(aVals[i], meanA);
+					const Value db = Traits::Sub(bVals[i], meanB);
+					varA += Traits::NormSq(da);
+					varB += Traits::NormSq(db);
+					cov += Traits::Dot(da, db);
 				}
-				sigVar /= static_cast<double>(n);
-				if (sigVar < kMinStdOmegaRad * kMinStdOmegaRad) return res;
+				varA *= invN;
+				varB *= invN;
+				cov *= invN;
+				if (varB < kMinStdOmegaRad * kMinStdOmegaRad || varA < 0.25 * kMinStdOmegaRad * kMinStdOmegaRad) return res;
 				res.ok = true;
-				res.cost = costSum / static_cast<double>(n);
-				res.r2 = 1.0 - (mseSum / static_cast<double>(n)) / sigVar;
+				res.cost = costSum * invN;
+				res.r2 = 1.0 - (mseSum * invN) / varB;
+				res.corr = cov / std::sqrt(varA * varB);
 				res.dot = dotSum;
-				res.sigVar = sigVar;
+				res.sigVar = varB;
 				return res;
+			};
+
+			const double minSpan = 0.70 * windowSec;
+			const auto evalLag = [&](double candidate) -> EvalResult {
+				const double overlapStart = (std::max)(trkStartAll, refStart - candidate);
+				const double overlapEnd = (std::min)(trkEndAll, refEnd - candidate);
+				if (overlapEnd - overlapStart < minSpan) return {};
+				const double candStart = (std::max)(overlapStart, overlapEnd - windowSec);
+				return evalLagOn(candidate, candStart, overlapEnd, minSpan);
 			};
 
 			double bestCoarse = 0.0;
 			EvalResult bestCoarseRes;
-			for (int k = -35; k <= 35; ++k) {
-				const double cand = k * kCoarseStepSeconds;
+			std::array<EvalResult, 71> coarseRes{};
+			for (std::size_t idx = 0; idx < coarseRes.size(); ++idx) {
+				const double cand = (static_cast<int>(idx) - 35) * kCoarseStepSeconds;
 				const EvalResult r = evalLag(cand);
+				coarseRes[idx] = r;
 				if (r.ok && r.cost < bestCoarseRes.cost) {
 					bestCoarseRes = r;
 					bestCoarse = cand;
@@ -277,7 +313,7 @@ namespace spacecal::latency {
 
 			const EvalResult curAtLag = evalLag(locked_ ? lag_ : 0.0);
 
-			if (bestRes.r2 < 0.78 || bestRes.dot <= 0.0) {
+			if (bestRes.r2 < 0.78 || bestRes.corr < 0.80 || bestRes.dot <= 0.0) {
 				if (bestRes.ok && bestRes.r2 < 0.68 && stdW >= 16.0 * kDeg) {
 					const double poorUnc = std::clamp((0.75 - (std::max)(bestRes.r2, 0.0)) * 0.16, 0.025, 0.120);
 					jitter_ = (std::max)(jitter_, poorUnc);
@@ -287,6 +323,12 @@ namespace spacecal::latency {
 			}
 
 			double farMin = INFINITY;
+			for (std::size_t idx = 0; idx < coarseRes.size(); ++idx) {
+				const double cand = (static_cast<int>(idx) - 35) * kCoarseStepSeconds;
+				if (std::fabs(cand - bestLag) < 0.040) continue;
+				const EvalResult& r = coarseRes[idx];
+				if (r.ok) farMin = (std::min)(farMin, r.cost);
+			}
 			for (double offset : {-0.060, -0.040, 0.040, 0.060}) {
 				const double probe = bestLag + offset;
 				if (std::fabs(probe) > kMaxLagEstimateSeconds) continue;
@@ -297,7 +339,20 @@ namespace spacecal::latency {
 
 			if (std::fabs(bestLag) < deadbandSeconds) bestLag = 0.0;
 
+			const auto beatsOnCommonWindow = [&](double refLag, double ratio) -> bool {
+				const double commonStart = (std::max)({trkStartAll, refStart - bestLag, refStart - refLag});
+				const double commonEnd = (std::min)({trkEndAll, refEnd - bestLag, refEnd - refLag});
+				const double commonMin = 0.60 * windowSec;
+				if (commonEnd - commonStart < commonMin) return false;
+				const double winStart = (std::max)(commonStart, commonEnd - windowSec);
+				const EvalResult bestCommon = evalLagOn(bestLag, winStart, commonEnd, commonMin);
+				if (!bestCommon.ok || bestCommon.r2 < 0.78 || bestCommon.corr < 0.80) return false;
+				const EvalResult refCommon = evalLagOn(refLag, winStart, commonEnd, commonMin);
+				return !refCommon.ok || bestCommon.cost < ratio * refCommon.cost;
+			};
+
 			if (!locked_) {
+				if (std::fabs(bestLag) > 0.025 && !beatsOnCommonWindow(0.0, 0.65)) return false;
 				if (std::fabs(bestLag) > 0.015) jitter_ = (std::max)(jitter_, std::clamp(std::fabs(bestLag), 0.020, 0.120));
 				if (pendingCount_ > 0 && std::fabs(bestLag - pendingLag_) <= 0.015) {
 					++pendingCount_;
@@ -336,7 +391,7 @@ namespace spacecal::latency {
 			}
 
 			const EvalResult curRes = curAtLag;
-			if (!curRes.ok || bestRes.cost < 0.60 * curRes.cost) {
+			if ((!curRes.ok || bestRes.cost < 0.60 * curRes.cost) && beatsOnCommonWindow(lag_, 0.60)) {
 				if (pendingCount_ > 0 && std::fabs(bestLag - pendingLag_) <= 0.020) {
 					++pendingCount_;
 					pendingLag_ = 0.5 * (pendingLag_ + bestLag);
