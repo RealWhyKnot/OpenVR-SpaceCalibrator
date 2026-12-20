@@ -29,6 +29,15 @@ namespace {
 		ImGui::PopStyleColor();
 	}
 
+	void DrawContributors(bool withSpacing)
+	{
+		ui::SectionHeading("Contributors");
+		if (withSpacing) ImGui::Spacing();
+		ImGui::TextUnformatted("WhyKnot (main contributor)");
+		ImGui::TextDisabled("Earlier: tach, pushrax, bd_,");
+		ImGui::TextDisabled("ArcticFox, hekky, pimaker");
+	}
+
 }
 
 void DrawAboutPage()
@@ -138,10 +147,7 @@ void DrawAboutPage()
 		if (ImGui::BeginTable("CreditsTable", 2,
 		                      ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_BordersInnerV)) {
 			ui::NextSectionColumn();
-			ui::SectionHeading("Contributors");
-			ImGui::Spacing();
-			ImGui::TextUnformatted("tach, pushrax, bd_");
-			ImGui::TextUnformatted("ArcticFox, hekky, pimaker");
+			DrawContributors(true);
 
 			ui::NextSectionColumn();
 			ui::SectionHeading("License");
@@ -153,9 +159,7 @@ void DrawAboutPage()
 		ImGui::PopStyleVar();
 	}
 	else {
-		ui::SectionHeading("Contributors");
-		ImGui::TextUnformatted("tach, pushrax, bd_");
-		ImGui::TextUnformatted("ArcticFox, hekky, pimaker");
+		DrawContributors(false);
 		ui::Hairline();
 		ui::SectionHeading("License");
 		ImGui::TextUnformatted("MIT License.");

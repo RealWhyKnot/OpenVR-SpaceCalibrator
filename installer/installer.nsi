@@ -25,10 +25,11 @@ SetCompressor /SOLID lzma
 
 VIProductVersion "${VIVERSION}"
 VIAddVersionKey "ProductName" "${APPNAME}"
+VIAddVersionKey "CompanyName" "WhyKnot"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "${APPNAME} Setup"
-VIAddVersionKey "LegalCopyright" ""
+VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 WhyKnot"
 
 !macro GuardRunning
 	${Do}
