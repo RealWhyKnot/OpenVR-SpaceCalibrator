@@ -49,7 +49,9 @@ namespace jointcal {
 		bool ok = false;
 		bool clean = false;
 		bool verified = false;
+		bool preRejectedNotInfo = false;
 		int m = 0;
+		double lowerBoundEig = INFINITY;
 		SolveResult r;
 		Mat12 P = Mat12::Zero();
 	};
@@ -407,6 +409,42 @@ namespace jointcal {
 			return true;
 		}
 
+		template <typename Iter> static double MountLowerBoundMaxEig(const FilterConfig& c, Iter a, Iter b, int stride)
+		{
+			if (stride < 1 || !(c.sigT > 0.0) || !(c.iatT > 0.0) || !(c.px0Tr.minCoeff() > 0.0)) return 0.0;
+			const double baseScale = static_cast<double>(stride) / c.iatT;
+			const double sigT2 = c.sigT * c.sigT;
+			double sumW = 0.0;
+			Mat3 sumRRt = Mat3::Zero();
+			Mat3 sumR = Mat3::Zero();
+			int idx = 0;
+			int count = 0;
+			for (Iter it = a; it != b; ++it, ++idx) {
+				if (idx % stride) continue;
+				if (!Finite(*it)) return 0.0;
+				const double lin = (std::isfinite(it->linVelMps) && it->linVelMps > 0.0) ? std::min(it->linVelMps, kMaxVelLinMps) : 0.0;
+				const double jt = kTimingJitterSec * lin;
+				const double wtUpper = baseScale / (sigT2 + jt * jt);
+				if (!(wtUpper > 0.0) || !std::isfinite(wtUpper)) return 0.0;
+				sumW += wtUpper;
+				sumRRt.noalias() += wtUpper * (it->R * it->R.transpose());
+				sumR.noalias() += wtUpper * it->R;
+				++count;
+			}
+			if (count < 8 || !(sumW > 0.0)) return 0.0;
+			sumRRt = 0.5 * (sumRRt + sumRRt.transpose()).eval();
+			Eigen::LLT<Mat3> lltA(sumRRt);
+			if (lltA.info() != Eigen::Success) return 0.0;
+			Mat3 schurX = sumW * Mat3::Identity() - sumR.transpose() * lltA.solve(sumR);
+			schurX = 0.5 * (schurX + schurX.transpose()).eval();
+			const Mat3 scaled = c.px0Tr.asDiagonal() * schurX * c.px0Tr.asDiagonal();
+			Eigen::SelfAdjointEigenSolver<Mat3> es(scaled, Eigen::EigenvaluesOnly);
+			if (es.info() != Eigen::Success) return 0.0;
+			const double minEig = es.eigenvalues().minCoeff();
+			if (!(minEig > 0.0)) return INFINITY;
+			return 1.0 / minEig;
+		}
+
 	private:
 		using It = std::deque<Sample>::const_iterator;
 		using Off = std::ptrdiff_t;
@@ -596,6 +634,8 @@ namespace jointcal {
 				if (!d.allFinite()) return false;
 				Retract(cur, d);
 			}
+			cur.Rc = ProjectSO3(cur.Rc);
+			cur.Rx = ProjectSO3(cur.Rx);
 			Mat12 P = llt.solve(Mat12::Identity());
 			P = 0.5 * (P + P.transpose()).eval();
 			if (!Guard(cur, P)) return false;
@@ -794,10 +834,19 @@ namespace jointcal {
 			ev_ = {physical ? FilterEvent::MountReplace : FilterEvent::MountConfirm, cand.m, wald};
 		}
 
-		template <typename Iter> static MountCandidate Evaluate(const FilterConfig& c, Iter a, Iter b, int stride, int m)
+		template <typename Iter>
+		static MountCandidate Evaluate(const FilterConfig& c, Iter a, Iter b, int stride, int m, double maxEigLimit = INFINITY)
 		{
 			MountCandidate cand;
 			cand.m = m;
+			if (std::isfinite(maxEigLimit)) {
+				const double lb = MountLowerBoundMaxEig(c, a, b, stride);
+				if (lb > maxEigLimit * 1.001) {
+					cand.preRejectedNotInfo = true;
+					cand.lowerBoundEig = lb;
+					return cand;
+				}
+			}
 			cand.r = JointSolve(a, b, stride, nullptr, true, c.huberK);
 			if (!cand.r.ok) return cand;
 			Weights w = MakeWeights(c);
@@ -886,10 +935,10 @@ namespace jointcal {
 
 		template <typename Iter>
 		static MountCandidate EvaluateMount(const FilterConfig& cfg, Iter a, Iter b, int stride, int m, const State& prior, bool verify,
-		                                    const std::atomic<bool>* cancel = nullptr)
+		                                    const std::atomic<bool>* cancel = nullptr, double maxEigLimit = INFINITY)
 		{
 			if (cancel && cancel->load(std::memory_order_acquire)) return MountCandidate();
-			MountCandidate cand = Evaluate(cfg, a, b, stride, m);
+			MountCandidate cand = Evaluate(cfg, a, b, stride, m, verify ? 1.0 : maxEigLimit);
 			if (!cand.ok) return cand;
 			if (!verify) {
 				if (cancel && cancel->load(std::memory_order_acquire)) return MountCandidate();
@@ -902,9 +951,9 @@ namespace jointcal {
 			if (!cand.clean) return cand;
 			const Iter middle = a + m / 2;
 			if (cancel && cancel->load(std::memory_order_acquire)) return MountCandidate();
-			const MountCandidate first = Evaluate(cfg, a, middle, stride, m / 2);
+			const MountCandidate first = Evaluate(cfg, a, middle, stride, m / 2, 4.0 * cfg.settleEig);
 			if (cancel && cancel->load(std::memory_order_acquire)) return MountCandidate();
-			const MountCandidate second = Evaluate(cfg, middle, b, stride, m - m / 2);
+			const MountCandidate second = Evaluate(cfg, middle, b, stride, m - m / 2, 4.0 * cfg.settleEig);
 			if (cancel && cancel->load(std::memory_order_acquire)) return MountCandidate();
 			const Vec3 qMean = MeanQ(a, b);
 			if (!first.ok || !second.ok || !FitResidualsClean(a, middle, stride, first.r) ||
@@ -940,6 +989,10 @@ namespace jointcal {
 				lastMountDiag_ = diag;
 				return false;
 			};
+			if (cand.preRejectedNotInfo) {
+				diag.maxEig = cand.lowerBoundEig;
+				return reject(MountReject::NotInformative);
+			}
 			if (!cand.ok) return reject(MountReject::SolveFailed);
 			if (TripsOnLatest(cand.r.state, cand.P)) return reject(MountReject::TripsLatest);
 			const State& state = cand.r.state;
@@ -999,31 +1052,41 @@ namespace jointcal {
 
 		std::size_t MountCheckRungs() const { return checkingSlip_ && checkingRecentSlip_ ? 3 : cfg.ladder.size(); }
 
+		double MountEigSkipLimit() const
+		{
+			if (trusted_) return 1.0;
+			if (MountMaxEig(cfg, P_) > cfg.settleEig) return std::max(1.0, cfg.untrustedEig);
+			return INFINITY;
+		}
+
 		void MountCheck(std::size_t firstRung = 0)
 		{
 			const int avail = static_cast<int>(ring_.size());
+			const double maxEigLimit = MountEigSkipLimit();
 			for (std::size_t li = firstRung; li < cfg.ladder.size(); ++li) {
 				int m = 0, stride = 1;
 				if (!Rung(li, m, stride)) break;
 				const It b = ring_.end();
 				const It a = b - static_cast<Off>(m);
-				if (JudgeMount(EvaluateMount(cfg, a, b, stride, m, verifiedMount_, trusted_))) return;
+				if (JudgeMount(EvaluateMount(cfg, a, b, stride, m, verifiedMount_, trusted_, nullptr, maxEigLimit))) return;
 				if (m == avail) break;
 			}
 			checkingSlip_ = false;
 		}
 
-		static void EvaluateMountJob(MountJob& job)
+		static void EvaluateMountJobWithLimit(MountJob& job, double maxEigLimit)
 		{
 			try {
-				job.result =
-				    EvaluateMount(job.cfg, job.window.cbegin(), job.window.cend(), job.stride, job.m, job.prior, job.verify, &job.cancel);
+				job.result = EvaluateMount(job.cfg, job.window.cbegin(), job.window.cend(), job.stride, job.m, job.prior, job.verify,
+				                           &job.cancel, maxEigLimit);
 			}
 			catch (...) {
 				job.result = MountCandidate();
 			}
 			job.done.store(true, std::memory_order_release);
 		}
+
+		static void EvaluateMountJob(MountJob& job) { EvaluateMountJobWithLimit(job, INFINITY); }
 
 		void LaunchRung(std::size_t li)
 		{
@@ -1074,7 +1137,7 @@ namespace jointcal {
 			}
 			if (replayMountTiming_) {
 				if (batches_ != replayMountConsumption_.batch) return;
-				if (replayMountConsumption_.ok) EvaluateMountJob(*mountWorker_.job);
+				if (replayMountConsumption_.ok) EvaluateMountJobWithLimit(*mountWorker_.job, MountEigSkipLimit());
 			}
 			else if (!mountWorker_.job->done.load(std::memory_order_acquire)) {
 				return;
@@ -1084,7 +1147,7 @@ namespace jointcal {
 			}
 			const std::shared_ptr<MountJob> job = std::move(mountWorker_.job);
 			if (job->generation != generation_) return;
-			mountConsumption_ = {batches_, job->result.ok};
+			mountConsumption_ = {batches_, job->result.ok || job->result.preRejectedNotInfo};
 			if (JudgeMount(job->result)) return;
 			if (job->last)
 				checkingSlip_ = false;
