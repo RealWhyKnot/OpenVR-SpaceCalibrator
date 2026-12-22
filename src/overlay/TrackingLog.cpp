@@ -66,7 +66,7 @@ namespace spacecal::tracking {
 		{
 			DevicePose pose;
 			Availability driver, runtime;
-			bool gap = false;
+			bool streaming = false;
 		};
 
 		std::string SafeLabel(const std::string& text, const std::string& serial)
@@ -76,6 +76,11 @@ namespace spacecal::tracking {
 			for (auto& c : result)
 				if (static_cast<unsigned char>(c) < 32 || static_cast<unsigned char>(c) > 126) c = '?';
 			return result;
+		}
+
+		bool InClip(const Packet& packet, int id)
+		{
+			return packet.trigger.id == id || packet.context.reference == id || packet.context.target == id;
 		}
 
 		class CallbackHistory
@@ -90,7 +95,8 @@ namespace spacecal::tracking {
 					++size_;
 				slot = {time, frame};
 				next_ = (next_ + 1) % samples_.size();
-				if (!incident.trigger.name || std::abs(time - incident.trigger.time) > halfSpan) return;
+				if (!incident.trigger.name || std::abs(time - incident.trigger.time) > halfSpan || !InClip(incident, frame.deviceId))
+					return;
 				if (incident.callbacks.size() < clipLimit)
 					incident.callbacks.push_back(slot);
 				else
@@ -105,7 +111,7 @@ namespace spacecal::tracking {
 				packet.callbacks.reserve(manual ? size_ : clipLimit);
 				for (size_t i = 1; i <= size_; ++i) {
 					const auto& sample = samples_[(next_ + samples_.size() - i) % samples_.size()];
-					if (sample.time < start) continue;
+					if (sample.time < start || (!manual && !InClip(packet, sample.frame.deviceId))) continue;
 					if (packet.callbacks.size() == limit) {
 						packet.callbacksTruncated = true;
 						break;
@@ -147,14 +153,17 @@ namespace spacecal::tracking {
 
 		void TriggerAt(const char* name, int id, double time)
 		{
-			if (time < nextIncident || incident.trigger.name) {
+			const bool calibrating = id < 0 || id == window.context.reference || id == window.context.target;
+			double& allowedAt = calibrating ? nextCalibrationIncident : nextIncident;
+			if (time < allowedAt || incident.trigger.name) {
 				++window.suppressed;
 				return;
 			}
-			nextIncident = time + windowSeconds;
+			allowedAt = time + windowSeconds;
 			incident.kind = "incident";
 			incident.trigger = {name, id, time};
 			incident.start = time;
+			incident.context = window.context;
 			incident.frames.reserve(48);
 			CopyHistory(incident);
 			callbacks.Copy(incident, false);
@@ -200,8 +209,8 @@ namespace spacecal::tracking {
 
 		void Gap(LiveDevice& live, DeviceSummary& stats)
 		{
-			if (live.gap) return;
-			live.gap = true;
+			if (!live.streaming) return;
+			live.streaming = false;
 			++stats.gaps;
 			TriggerAt("callback_gap", stats.id, live.pose.callback + kStalePoseSec);
 		}
@@ -212,7 +221,7 @@ namespace spacecal::tracking {
 		CallbackHistory callbacks;
 		std::array<Frame, 21> history{};
 		size_t next = 0;
-		double latest = 0, nextSample = 0, nextIncident = 0, nextMark = 0;
+		double latest = 0, nextSample = 0, nextIncident = 0, nextCalibrationIncident = 0, nextMark = 0;
 		bool haveLock = false;
 		uint8_t state = 0, reason = 0;
 		uint32_t rebase = 0;
@@ -304,7 +313,7 @@ namespace spacecal::tracking {
 			}
 			if (pose.epoch != frame.continuityEpoch) ++stats.epochChanges;
 		}
-		live.gap = false;
+		live.streaming = wasSeen && dt <= kStalePoseSec;
 		if (!std::isfinite(stats.first)) stats.first = time;
 		stats.last = time;
 		const bool finite = PoseIsFinite(input);

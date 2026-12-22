@@ -225,6 +225,7 @@ private:
 		uint32_t snapRotationGen = 0;
 		int64_t lastReady = 0;
 		int64_t lastContinuityLog = 0;
+		double readyInterval = 0.0;
 		uint32_t continuityEpoch = 0;
 		bool continuityInterrupted = false;
 		spacecal::headlock::Pose lastOrigin, lastRaw;

@@ -1348,7 +1348,8 @@ void ServerTrackedDeviceProvider::NotePoseContinuity(uint32_t openVRID, DeviceTr
 	const bool gapExceeded = elapsed > gapSeconds;
 	if (device.lastReady != 0 && (device.continuityInterrupted || gapExceeded || originChanged || relocalized)) {
 		++device.continuityEpoch;
-		if (device.lastContinuityLog == 0 || QpcSeconds(now - device.lastContinuityLog) >= 10.0) {
+		const bool expectedGap = device.readyInterval > gapSeconds && !device.continuityInterrupted && !originChanged && !relocalized;
+		if (!expectedGap && (device.lastContinuityLog == 0 || QpcSeconds(now - device.lastContinuityLog) >= 10.0)) {
 			device.lastContinuityLog = now;
 			LogDiagnosticLine("continuity epoch dev=%u hmd=%d epoch=%u cause=%s%s%s%s dt=%.3fs dist=%.1fmm turn=%.2fdeg",
 			                  (unsigned)openVRID, hmd ? 1 : 0, (unsigned)device.continuityEpoch, device.continuityInterrupted ? "int," : "",
@@ -1357,6 +1358,7 @@ void ServerTrackedDeviceProvider::NotePoseContinuity(uint32_t openVRID, DeviceTr
 		}
 	}
 	device.continuityInterrupted = false;
+	device.readyInterval = device.lastReady != 0 ? elapsed : 0.0;
 	device.lastReady = now;
 	device.lastOrigin = origin;
 	device.lastRaw = raw;
