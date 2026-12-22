@@ -216,6 +216,16 @@ namespace spacecal::headlock {
 			return nearest;
 		}
 
+		const Entry* LatestBefore(double time, double minimum) const
+		{
+			for (std::size_t i = 0; i < count_; ++i) {
+				const Entry& entry = entries_[(next_ + entries_.size() - 1 - i) % entries_.size()];
+				if (entry.time < minimum) return nullptr;
+				if (entry.time <= time) return &entry;
+			}
+			return nullptr;
+		}
+
 		std::size_t Count() const { return count_; }
 
 		bool Interpolate(double time, T& out, double& upperTime, double maxGap = kGapSeconds, double maxPosJump = INFINITY,
@@ -723,12 +733,12 @@ namespace spacecal::headlock {
 		}
 
 		bool Active() const { return std::isfinite(start_); }
-		bool Expired(double time) const { return time - start_ >= 1.25; }
+		bool Expired() const { return evidence_ >= 1.25; }
 
 		Result Observe(double time, const Pose& head, const Pose& impliedHead, bool close, double pairSkewSeconds = 0.0,
 		               double calibratedPos = INFINITY, double calibratedRot = INFINITY)
 		{
-			if (Expired(time)) return Result::Expired;
+			if (Expired()) return Result::Expired;
 			auto setAnchor = [&] {
 				headAnchor_ = head;
 				trackerAnchor_ = impliedHead;
@@ -763,7 +773,7 @@ namespace spacecal::headlock {
 			}
 			prevHead_ = head;
 			previous_ = time;
-			if (!matchedMotion_ && convergeReanchors_ < 4 && time - start_ <= 0.95 && std::isfinite(calibratedPos) &&
+			if (!matchedMotion_ && convergeReanchors_ < 4 && evidence_ <= 0.95 && std::isfinite(calibratedPos) &&
 			    std::isfinite(calibratedRot) && std::isfinite(anchorCalPos_) && std::isfinite(anchorCalRot_)) {
 				const bool anchorUnconverged = anchorCalPos_ > 0.015 || anchorCalRot_ > 2.0 * kDeg;
 				const bool convergingPos = anchorCalPos_ > 0.015 && calibratedPos + 0.010 < anchorCalPos_ &&
@@ -782,18 +792,25 @@ namespace spacecal::headlock {
 			const Pose trackerMotion = Product(Inverse(trackerAnchor_), impliedHead);
 			const bool moved = Distance(headMotion, {}) >= 0.025 || Turn(headMotion, {}) >= 8.0 * kDeg;
 			const bool agrees = Distance(headMotion, trackerMotion) < posTol && Turn(headMotion, trackerMotion) < rotTol;
+			if (moved) evidence_ += detail::Min(dt, kMotionWindowSeconds);
 			if (moved && agrees) matchedMotion_ = true;
 			if (moved && !agrees) {
 				if (!std::isfinite(suspectSince_)) suspectSince_ = time;
 				cleanSince_ = time;
 				matchedMotion_ = false;
-				if (!reanchored_ && time - start_ <= 0.85 && time - suspectSince_ >= 0.15) {
+				if (!reanchored_ && evidence_ <= 0.85 && time - suspectSince_ >= 0.15) {
 					setAnchor();
 					reanchored_ = true;
 					return Result::Checking;
 				}
 				if (time - suspectSince_ >= 0.20) {
-					if (convergeReanchors_ < 4 && time - start_ <= 0.95 && std::isfinite(calibratedPos) && std::isfinite(calibratedRot) &&
+					if (std::isfinite(calibratedPos) && calibratedPos > kMaxOutputMetres) {
+						setAnchor();
+						evidence_ = 0.0;
+						reanchored_ = false;
+						return Result::Checking;
+					}
+					if (convergeReanchors_ < 4 && evidence_ <= 0.95 && std::isfinite(calibratedPos) && std::isfinite(calibratedRot) &&
 					    calibratedPos < 0.015 && calibratedRot < 2.0 * kDeg) {
 						setAnchor();
 						++convergeReanchors_;
@@ -813,7 +830,7 @@ namespace spacecal::headlock {
 	private:
 		Pose headAnchor_, trackerAnchor_, prevHead_;
 		double start_ = INFINITY, previous_ = -INFINITY, cleanSince_ = 0.0, suspectSince_ = INFINITY;
-		double anchorSpeed_ = 0.0, anchorOmega_ = 0.0;
+		double evidence_ = 0.0, anchorSpeed_ = 0.0, anchorOmega_ = 0.0;
 		double anchorCalPos_ = INFINITY, anchorCalRot_ = INFINITY;
 		int convergeReanchors_ = 0;
 		bool requireMotion_ = false, matchedMotion_ = false, reanchored_ = false, needAnchorVel_ = true;
@@ -1097,13 +1114,14 @@ namespace spacecal::headlock {
 					return SaveOutput(r, in.hmd);
 				}
 			}
-			if (!Pending() && !bridging_ && returnVerification_.Expired(clockTime_)) {
+			if (!Pending() && !bridging_ && returnVerification_.Expired()) {
 				r.hold = Hold::MountUnverified;
 				return SaveOutput(r, in.hmd);
 			}
 			if (!trackerOk) {
 				if (lastTrackerOk_) ++counters_.holds;
 				lastTrackerOk_ = false;
+				returnVerification_ = {};
 				InvalidatePair();
 				trackerHistory_.Clear();
 				r.hold = Hold::TrackerUnhealthy;
@@ -1242,6 +1260,17 @@ namespace spacecal::headlock {
 						else {
 							duplicateTracker = true;
 						}
+					}
+					else if (EarlierPair exact; MatchEarlierReference(targetTa, guard_.NextReferenceTime(), pairLag, exact) &&
+					                            !guard_.TrackerSeen(exact.trackerTime) &&
+					                            !(headJump && (Distance(exact.reference, lastRaw_) > prm_.jumpPos ||
+					                                           Turn(exact.reference, lastRaw_) > prm_.jumpRot))) {
+						rawPair.hmd = exact.reference;
+						rawPair.ta = exact.referenceTime;
+						rawPair.tb = exact.trackerTime;
+						rawPair.tracker = {exact.tracker.q, detail::Sub(exact.tracker.p, in.trackerOffset)};
+						pairedTrackerUpper = exact.trackerUpper;
+						paired = true;
 					}
 					else {
 						const auto* matched = referenceHistory_.Nearest(targetTa, guard_.NextReferenceTime());
@@ -1675,6 +1704,22 @@ namespace spacecal::headlock {
 			return movement(oldFrame) < movement(desired) ? oldFrame : desired;
 		}
 
+		struct EarlierPair
+		{
+			Pose reference, tracker;
+			double referenceTime = 0.0, trackerTime = 0.0, trackerUpper = 0.0;
+		};
+
+		bool MatchEarlierReference(double alignedTime, double minimum, double pairLag, EarlierPair& out) const
+		{
+			const auto* earlier = referenceHistory_.LatestBefore(alignedTime, minimum);
+			if (!earlier) return false;
+			out.reference = earlier->pose;
+			out.referenceTime = earlier->time;
+			out.trackerTime = earlier->time - pairLag;
+			return trackerHistory_.Interpolate(out.trackerTime, out.tracker, out.trackerUpper, kMaxStepSeconds, prm_.jumpPos, prm_.jumpRot);
+		}
+
 		PairState ObserveRawOrigin(const Input& in, bool trackerOk, bool trackerStreamAdvanced)
 		{
 			referenceHistory_.Push(in.ta, lastRaw_);
@@ -1747,6 +1792,15 @@ namespace spacecal::headlock {
 							matchedTrackerUpper = in.tb;
 							paired = true;
 						}
+					}
+					else if (EarlierPair exact; MatchEarlierReference(targetTa, originLastPair_ + kMinStep, pairLag, exact) &&
+					                            exact.trackerTime - originTrackerTime_ >= kMinStep) {
+						matchedRaw = exact.reference;
+						matchedRefTime = exact.referenceTime;
+						matchedTracker = exact.tracker;
+						matchedTrackerTime = exact.trackerTime;
+						matchedTrackerUpper = exact.trackerUpper;
+						paired = true;
 					}
 					else if (const auto* match = referenceHistory_.Nearest(targetTa, originLastPair_ + kMinStep)) {
 						matchedRaw = match->pose;

@@ -79,7 +79,7 @@ public:
 		uint8_t _pad[6] = {};
 	};
 
-	static constexpr size_t kTrackerSnapshotRingSize = 8;
+	static constexpr size_t kTrackerSnapshotRingSize = 32;
 
 	struct TrackerSnapshotRing
 	{
