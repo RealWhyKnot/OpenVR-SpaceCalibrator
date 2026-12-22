@@ -262,7 +262,7 @@ namespace spacecal {
 			    runtime.bDeviceIsConnected && runtime.bPoseIsValid && runtime.eTrackingResult == vr::TrackingResult_Running_OK;
 			if (!runtimeTracking_) {
 				const bool runtimeOutOfRange =
-				    runtime.bDeviceIsConnected && !runtime.bPoseIsValid && runtime.eTrackingResult == vr::TrackingResult_Running_OutOfRange;
+				    runtime.bDeviceIsConnected && runtime.eTrackingResult == vr::TrackingResult_Running_OutOfRange;
 				bool sameOcclusion = driverOutOfRange_ && runtimeOutOfRange;
 				if (std::isfinite(now)) {
 					if (!std::isfinite(runtimeOutOfRangeSince_)) {
