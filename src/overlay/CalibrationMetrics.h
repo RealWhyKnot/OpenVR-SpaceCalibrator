@@ -81,7 +81,10 @@ namespace Metrics {
 	extern TimeSeries<AppliedSolve> calibrationApplied;
 
 	extern bool enableLogs;
+	bool LogsForcedOnForChannel(std::string_view channel);
+	bool LogsDefaultOnForChannel(std::string_view channel);
 	bool LogsForcedOn();
+	bool LogsDefaultOn();
 
 	inline constexpr uint64_t kLogKeepSeconds = 14ULL * 24ULL * 3600ULL;
 	inline constexpr uint64_t kLogKeepBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;

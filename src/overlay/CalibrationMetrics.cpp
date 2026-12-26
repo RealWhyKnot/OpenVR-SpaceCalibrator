@@ -52,12 +52,27 @@ namespace Metrics {
 		CurrentTime = timestamp();
 	}
 
-	bool LogsForcedOn()
+	bool LogsForcedOnForChannel(std::string_view channel)
 	{
-		return std::strcmp(SPACECAL_CHANNEL, "dev") == 0;
+		return channel == "dev";
 	}
 
-	bool enableLogs = LogsForcedOn();
+	bool LogsDefaultOnForChannel(std::string_view channel)
+	{
+		return channel == "dev" || channel == "beta";
+	}
+
+	bool LogsForcedOn()
+	{
+		return LogsForcedOnForChannel(SPACECAL_CHANNEL);
+	}
+
+	bool LogsDefaultOn()
+	{
+		return LogsDefaultOnForChannel(SPACECAL_CHANNEL);
+	}
+
+	bool enableLogs = LogsDefaultOn();
 
 	static std::ofstream logFile;
 	struct Pending
