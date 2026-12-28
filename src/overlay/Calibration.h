@@ -8,6 +8,7 @@
 #include <deque>
 #include <iostream>
 
+#include "CalibrationUncertainty.h"
 #include "HandshakeOutcome.h"
 #include "HeadLockController.h"
 #include "Protocol.h"
@@ -353,6 +354,7 @@ void StopHeadLock();
 void RelockHeadset(bool relearn);
 bool ReadDetectionPair(int referenceId, int trackerId, struct Sample& sample, double& timestamp, uint64_t& continuity);
 spacecal::HeadLockReport GetHeadLockReport();
+spacecal::CalibrationUncertainty GetCalibrationUncertainty();
 void LoadChaperoneBounds();
 void ApplyChaperoneBounds();
 

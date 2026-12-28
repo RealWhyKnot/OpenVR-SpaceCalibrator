@@ -852,6 +852,19 @@ spacecal::HeadLockReport GetHeadLockReport()
 	return headLock.Report(glfwGetTime());
 }
 
+spacecal::CalibrationUncertainty GetCalibrationUncertainty()
+{
+	if (!calibration.FilterActive() || !calibration.isValid() || !calibration.LastApplyFromFilter()) return {};
+	const jointcal::JointFilter& filter = calibration.Filter();
+	const jointcal::State& state = filter.Get();
+	const Eigen::Vector3d headPoint = (headLockPair.valid && headLockPair.target.trans.allFinite())
+	                                      ? Eigen::Vector3d(state.Rc * headLockPair.target.trans)
+	                                      : Eigen::Vector3d::Zero();
+	const bool mountVerified = calibration.FilterMountVerified() && filter.LastBatchOk();
+	const bool mountChecking = filter.MountCheckPending() || filter.CheckingSlip();
+	return spacecal::ComputeCalibrationUncertainty(state, filter.Covariance(), headPoint, mountVerified, mountChecking);
+}
+
 bool ReferenceOriginRecovering()
 {
 	const int id = CalCtx.referenceID;

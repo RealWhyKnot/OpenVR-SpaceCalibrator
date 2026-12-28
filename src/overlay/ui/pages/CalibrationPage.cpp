@@ -351,6 +351,17 @@ namespace {
 				OpenSavedCalibrationEditor();
 			}
 			ui::EndDisabledLook();
+
+			const spacecal::CalibrationUncertainty uncertainty = GetCalibrationUncertainty();
+			const std::string uncertaintyText = spacecal::FormatCalibrationUncertainty(uncertainty);
+			if (!uncertaintyText.empty()) {
+				ImGui::PushFont(ui::fontSmall);
+				ImGui::PushStyleColor(ImGuiCol_Text, ui::Colors().textMuted);
+				ui::TextFit(uncertaintyText.c_str(), avail);
+				ImGui::PopStyleColor();
+				ImGui::PopFont();
+				ui::Tooltip("Per-axis 1-sigma rotation (X/Y/Z deg), position (X/Y/Z mm), and mount observability.");
+			}
 		}
 		else {
 			ImGui::AlignTextToFramePadding();
