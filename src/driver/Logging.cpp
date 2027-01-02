@@ -170,6 +170,32 @@ void CloseLogFile()
 	Unlock();
 }
 
+void OpenOwnedLogFileIfDefault()
+{
+	if (!LockFor(kLockTimeoutMs)) return;
+	if (LogFile == nullptr) {
+		const ULONGLONG now = GetTickCount64();
+		if (!g_logRequested) {
+			g_logRequested = true;
+			g_retryAfterMs = 0;
+		}
+		if (!g_ownedFile) PrepareOwnedLocked(now);
+	}
+	Unlock();
+}
+
+void CloseOwnedLogFileIfOpen()
+{
+	if (!LockFor(kLockTimeoutMs)) return;
+	if (LogFile == nullptr && g_logRequested) {
+		CloseOwnedLocked(GetTickCount64());
+		g_logRequested = false;
+		g_rotationPending = false;
+		g_fallbackLines = 0;
+	}
+	Unlock();
+}
+
 tm TimeForLog()
 {
 	const auto now = std::chrono::system_clock::now();

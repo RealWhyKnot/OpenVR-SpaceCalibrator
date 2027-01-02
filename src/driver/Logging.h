@@ -7,6 +7,8 @@ extern FILE* LogFile;
 
 void OpenLogFile();
 void CloseLogFile();
+void OpenOwnedLogFileIfDefault();
+void CloseOwnedLogFileIfOpen();
 tm TimeForLog();
 void LogFlush();
 void LogLine(const char* fmt, ...);

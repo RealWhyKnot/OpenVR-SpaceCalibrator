@@ -5,13 +5,67 @@
 #include "ServerTrackedDeviceProvider.h"
 #include "StickHook.h"
 
+#include <sddl.h>
+
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace {
 
 	constexpr DWORD kPipeRetryBackoffMs = 500;
+	constexpr DWORD kMaxPipeInstances = 32;
 	std::atomic<DWORD> g_lastLoggedPipeError{0};
 	thread_local bool g_inCompletionCallback = false;
+
+	struct LocalSecurityDescriptor
+	{
+		PSECURITY_DESCRIPTOR value = nullptr;
+		~LocalSecurityDescriptor()
+		{
+			if (value) LocalFree(value);
+		}
+		LocalSecurityDescriptor() = default;
+		LocalSecurityDescriptor(const LocalSecurityDescriptor&) = delete;
+		LocalSecurityDescriptor& operator=(const LocalSecurityDescriptor&) = delete;
+	};
+
+	bool BuildCurrentUserPipeSecurityDescriptor(LocalSecurityDescriptor& out, DWORD& errorOut)
+	{
+		errorOut = ERROR_SUCCESS;
+		HANDLE token = nullptr;
+		if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+			errorOut = GetLastError();
+			return false;
+		}
+		DWORD needed = 0;
+		GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+		if (needed == 0) {
+			errorOut = GetLastError();
+			CloseHandle(token);
+			return false;
+		}
+		std::vector<unsigned char> buffer(needed);
+		const BOOL ok = GetTokenInformation(token, TokenUser, buffer.data(), needed, &needed);
+		const DWORD infoErr = ok ? ERROR_SUCCESS : GetLastError();
+		CloseHandle(token);
+		if (!ok) {
+			errorOut = infoErr;
+			return false;
+		}
+		LPWSTR sidString = nullptr;
+		if (!ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(buffer.data())->User.Sid, &sidString) || !sidString) {
+			errorOut = GetLastError();
+			return false;
+		}
+		const std::wstring sddl = L"D:P(A;;GA;;;" + std::wstring(sidString) + L")";
+		LocalFree(sidString);
+		if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &out.value, nullptr) || !out.value) {
+			errorOut = GetLastError();
+			return false;
+		}
+		return true;
+	}
 
 	struct CompletionCallbackScope
 	{
@@ -55,8 +109,8 @@ void IPCServer::HandleRequest(const protocol::Request& request, protocol::Respon
 				break;
 
 			case protocol::RequestSetAlignmentSpeedParams:
-				driver->HandleSetAlignmentSpeedParams(request.setAlignmentSpeedParams);
-				response.type = protocol::ResponseSuccess;
+				response.type = driver->HandleSetAlignmentSpeedParams(request.setAlignmentSpeedParams) ? protocol::ResponseSuccess
+				                                                                                       : protocol::ResponseInvalid;
 				break;
 
 			case protocol::RequestSetSmoothingParams:
@@ -274,9 +328,23 @@ bool IPCServer::CreateAndConnectInstance(OVERLAPPED& overlap, HANDLE& pipe, bool
 {
 	connectPending = false;
 	ResetEvent(overlap.hEvent);
+	LocalSecurityDescriptor sd;
+	DWORD sdError = ERROR_SUCCESS;
+	if (!BuildCurrentUserPipeSecurityDescriptor(sd, sdError)) {
+		if (g_lastLoggedPipeError.exchange(sdError) != sdError) {
+			LOG("Failed to build named pipe security descriptor. Error: %lu", sdError);
+		}
+		return false;
+	}
+	SECURITY_ATTRIBUTES securityAttributes{};
+	securityAttributes.nLength = sizeof(securityAttributes);
+	securityAttributes.lpSecurityDescriptor = sd.value;
+	securityAttributes.bInheritHandle = FALSE;
+
 	const DWORD openMode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0);
-	pipe = CreateNamedPipe(TEXT(OPENVR_SPACECALIBRATOR_PIPE_NAME), openMode, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-	                       PIPE_UNLIMITED_INSTANCES, sizeof(protocol::Request), sizeof(protocol::Response), 1000, 0);
+	const DWORD pipeMode = PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+	pipe = CreateNamedPipe(TEXT(OPENVR_SPACECALIBRATOR_PIPE_NAME), openMode, pipeMode, kMaxPipeInstances, sizeof(protocol::Request),
+	                       sizeof(protocol::Response), 1000, &securityAttributes);
 
 	if (pipe == INVALID_HANDLE_VALUE) {
 		const DWORD error = GetLastError();
@@ -321,9 +389,19 @@ void IPCServer::CompletedReadCallback(DWORD err, DWORD bytesRead, LPOVERLAPPED o
 	BOOL success = FALSE;
 
 	if (err == 0 && bytesRead == sizeof(protocol::Request)) {
-		pipeInst->server->HandleRequest(pipeInst->request, pipeInst->response);
-		if (pipeInst->request.type == protocol::RequestSetHeadLock && pipeInst->response.type == protocol::ResponseSuccess)
-			pipeInst->server->headLockOwner = pipeInst->request.setHeadLock.enable ? pipeInst : nullptr;
+		pipeInst->response = protocol::Response(protocol::ResponseInvalid);
+		if (pipeInst->request.type == protocol::RequestSetHeadLock && pipeInst->server->headLockOwner != nullptr &&
+		    pipeInst->server->headLockOwner != pipeInst) {
+			static std::atomic<bool> loggedHijack{false};
+			if (!loggedHijack.exchange(true)) {
+				LOG("%s", "Rejecting RequestSetHeadLock from non-owner IPC client");
+			}
+		}
+		else {
+			pipeInst->server->HandleRequest(pipeInst->request, pipeInst->response);
+			if (pipeInst->request.type == protocol::RequestSetHeadLock && pipeInst->response.type == protocol::ResponseSuccess)
+				pipeInst->server->headLockOwner = pipeInst->request.setHeadLock.enable ? pipeInst : nullptr;
+		}
 		success = WriteFileEx(pipeInst->pipe, &pipeInst->response, sizeof(protocol::Response), overlap,
 		                      (LPOVERLAPPED_COMPLETION_ROUTINE)CompletedWriteCallback);
 	}

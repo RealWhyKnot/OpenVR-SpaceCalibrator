@@ -56,7 +56,8 @@ void IPCClient::Connect()
 	loadedBuildId.clear();
 
 	WaitNamedPipe(pipeName, kPipeWaitTimeoutMs);
-	pipe = CreateFile(pipeName, GENERIC_READ | GENERIC_WRITE, 0, 0, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, 0);
+	pipe = CreateFile(pipeName, GENERIC_READ | GENERIC_WRITE, 0, 0, OPEN_EXISTING,
+	                  FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, 0);
 
 	if (pipe == INVALID_HANDLE_VALUE) {
 		throw std::runtime_error("Space Calibrator driver unavailable. Make sure SteamVR is running, and the Space Calibrator addon is "
@@ -150,9 +151,13 @@ void IPCClient::Send(const protocol::Request& request)
 	DWORD bytesWritten = 0;
 	bool timedOut = false;
 	DWORD error = RunPipeIo(pipe, ioEvent, &request, nullptr, sizeof request, bytesWritten, timedOut);
-	if (error != ERROR_SUCCESS) {
+	if (error != ERROR_SUCCESS || bytesWritten != sizeof request) {
 		Disconnect();
 		if (timedOut) throw std::runtime_error("The Space Calibrator driver did not accept an IPC request in time.");
+		if (error == ERROR_SUCCESS) {
+			throw std::runtime_error("Error writing IPC request: wrote " + std::to_string(bytesWritten) + " of " +
+			                         std::to_string(sizeof request) + " bytes.");
+		}
 		throw std::runtime_error("Error writing IPC request. Error " + std::to_string(error) + ": " + LastErrorString(error));
 	}
 }

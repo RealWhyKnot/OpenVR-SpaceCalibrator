@@ -1,10 +1,12 @@
 #include "ServerTrackedDeviceProvider.h"
+#include "BuildId.h"
 #include "Logging.h"
 #include "HookGate.h"
 #include "InterfaceHookInjector.h"
 #include "IsometryTransform.h"
 #include "SkeletalHook.h"
 #include "StickHook.h"
+#include "Version.h"
 
 #include <array>
 #include <chrono>
@@ -61,14 +63,18 @@ vr::EVRInitError ServerTrackedDeviceProvider::InitSession(vr::IVRDriverContext* 
 try {
 	TRACE("ServerTrackedDeviceProvider::Init()");
 	if (!pDriverContext) return vr::VRInitError_Init_InterfaceNotFound;
+	OpenOwnedLogFileIfDefault();
+	LOG("OpenVR-SpaceCalibratorDriver " SPACECAL_VERSION_STRING " build " SPACECAL_BUILD_ID " starting");
 	const auto contextResult = vr::InitServerDriverContext(pDriverContext);
 	if (contextResult != vr::VRInitError_None) {
 		vr::CleanupDriverContext();
+		CloseOwnedLogFileIfOpen();
 		return contextResult;
 	}
 	if (!shmem.Create(OPENVR_SPACECALIBRATOR_SHMEM_NAME)) {
 		LOG("%s", "Could not acquire pose shared memory for the driver");
 		vr::CleanupDriverContext();
+		CloseOwnedLogFileIfOpen();
 		return vr::VRInitError_Driver_Failed;
 	}
 
@@ -150,7 +156,13 @@ void ServerTrackedDeviceProvider::CleanupSession()
 		VR_CLEANUP_SERVER_DRIVER_CONTEXT();
 	}
 	headLockTrace.CloseStream();
+	if (!retainedHookState) {
+		LOG("%s", "OpenVR-SpaceCalibratorDriver stopped");
+	}
 	LogFlush();
+	if (!retainedHookState) {
+		CloseOwnedLogFileIfOpen();
+	}
 }
 
 namespace {
@@ -486,8 +498,9 @@ void ServerTrackedDeviceProvider::BlendTransform(DeviceTransform& device, const 
 	if (!(rawDt > 0.0) || !Finite(rawDt)) return;
 
 	const double dt = std::min(rawDt, 0.1);
-	const double rate = std::max(0.0, GetTransformRate(device.settings.alignment, device.currentRate));
-	const double alpha = 1.0 - std::exp(-rate * dt);
+	const double rawRate = GetTransformRate(device.settings.alignment, device.currentRate);
+	if (!Finite(rawRate) || !(rawRate > 0.0)) return;
+	const double alpha = 1.0 - std::exp(-rawRate * dt);
 	if (!(alpha > 0.0) || !Finite(alpha)) return;
 
 	device.transform = device.transform.interpolateAround(alpha, device.targetTransform, deviceWorldPose.translation);
@@ -544,10 +557,18 @@ bool ServerTrackedDeviceProvider::SetDeviceTransform(const protocol::SetDeviceTr
 	return true;
 }
 
-void ServerTrackedDeviceProvider::HandleSetAlignmentSpeedParams(const protocol::AlignmentSpeedParams params)
+bool ServerTrackedDeviceProvider::HandleSetAlignmentSpeedParams(const protocol::AlignmentSpeedParams params)
 {
+	if (!protocol::AlignmentSpeedParamsValid(params)) {
+		static std::atomic<bool> logged{false};
+		if (!logged.exchange(true)) {
+			LOG("%s", "ignoring alignment speed params with a non-finite or negative value");
+		}
+		return false;
+	}
 	ipcSettings.alignment = params;
 	settingsLock.Write(ipcSettings);
+	return true;
 }
 
 void ServerTrackedDeviceProvider::HandleSetSmoothingParams(const protocol::SmoothingParams& params)

@@ -59,7 +59,7 @@ public:
 	bool SetDeviceTransform(const protocol::SetDeviceTransform& newTransform);
 	bool HandleDevicePoseUpdated(uint32_t openVRID, vr::DriverPose_t& pose);
 	void HandleApplyRandomOffset();
-	void HandleSetAlignmentSpeedParams(const protocol::AlignmentSpeedParams params);
+	bool HandleSetAlignmentSpeedParams(const protocol::AlignmentSpeedParams params);
 	void HandleSetSmoothingParams(const protocol::SmoothingParams& params);
 	void HandleGetSmoothingStats(const protocol::SmoothingStatsRequest& request, protocol::SmoothingStats& stats);
 	void SetFingerSmoothingConfig(const protocol::FingerSmoothingConfig& config);

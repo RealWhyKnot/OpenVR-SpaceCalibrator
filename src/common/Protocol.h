@@ -257,6 +257,16 @@ namespace protocol {
 		double align_speed_tiny, align_speed_small, align_speed_large;
 	};
 
+	inline bool AlignmentSpeedParamsValid(const AlignmentSpeedParams& p)
+	{
+		const double values[9] = {p.thr_trans_tiny, p.thr_trans_small,  p.thr_trans_large,   p.thr_rot_tiny,     p.thr_rot_small,
+		                          p.thr_rot_large,  p.align_speed_tiny, p.align_speed_small, p.align_speed_large};
+		for (double v : values) {
+			if (!std::isfinite(v) || v < 0.0) return false;
+		}
+		return true;
+	}
+
 	struct SetDeviceTransform
 	{
 		uint32_t openVRID;
@@ -323,9 +333,16 @@ namespace protocol {
 			HeadLockConfig setHeadLock;
 		};
 
-		Request() : type(RequestInvalid), setAlignmentSpeedParams({}) {}
-		Request(RequestType type) : type(type), setAlignmentSpeedParams({}) {}
-		Request(AlignmentSpeedParams params) : type(RequestType::RequestSetAlignmentSpeedParams), setAlignmentSpeedParams(params) {}
+		Request() : type(RequestInvalid), setDeviceTransform(0, false) { std::memset(&setDeviceTransform, 0, sizeof(setDeviceTransform)); }
+		Request(RequestType type) : type(type), setDeviceTransform(0, false)
+		{
+			std::memset(&setDeviceTransform, 0, sizeof(setDeviceTransform));
+		}
+		Request(AlignmentSpeedParams params) : type(RequestType::RequestSetAlignmentSpeedParams), setDeviceTransform(0, false)
+		{
+			std::memset(&setDeviceTransform, 0, sizeof(setDeviceTransform));
+			setAlignmentSpeedParams = params;
+		}
 	};
 
 	struct Response
@@ -339,9 +356,22 @@ namespace protocol {
 			HeadLockStatus headLockStatus;
 		};
 
-		Response() : type(ResponseInvalid), protocol({}) {}
-		Response(ResponseType type) : type(type), protocol({}) {}
+		Response() : type(ResponseInvalid), protocol({})
+		{
+			std::memset(&headLockStatus, 0, sizeof(headLockStatus));
+			protocol = Protocol{};
+		}
+		Response(ResponseType type) : type(type), protocol({})
+		{
+			std::memset(&headLockStatus, 0, sizeof(headLockStatus));
+			protocol = Protocol{};
+		}
 	};
+
+	static_assert(sizeof(SetDeviceTransform) == sizeof(Request) - offsetof(Request, setDeviceTransform),
+	              "Request union zeroing covers all payload bytes");
+	static_assert(sizeof(HeadLockStatus) == sizeof(Response) - offsetof(Response, headLockStatus),
+	              "Response union zeroing covers all payload bytes");
 
 	static_assert(sizeof(Response) == 120, "wire size of Response");
 	static_assert(offsetof(Response, protocol.version) == 8, "wire offset of protocol version");
