@@ -25,9 +25,8 @@ namespace spacecal {
 		line("function Log($m) { Add-Content -LiteralPath " + QuotePowerShell(p.logPath) +
 		     " -Value (\"{0} {1}\" -f (Get-Date -Format s), $m) -Encoding UTF8 }");
 		line("try {");
-		line("    Log 'waiting for vrserver'");
-		line("    while (Get-Process vrserver -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 2 }");
-		line("    while (Get-Process vrmonitor -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 2 }");
+		line("    Log 'waiting for vrserver and vrmonitor'");
+		line("    while (Get-Process vrserver, vrmonitor -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 2 }");
 		for (const std::string& dir : p.driverDirs) {
 			line("    Log ('unregistering ' + " + QuotePowerShell(dir) + ")");
 			line("    & " + QuotePowerShell(p.vrpathregExe) + " removedriver " + QuotePowerShell(dir));

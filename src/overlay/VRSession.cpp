@@ -199,23 +199,32 @@ void VerifySetupCorrect()
 	if (vr::VRApplications()->IsApplicationInstalled(LEGACY_OPENVR_APPLICATION_KEY)) {
 		std::cout << "Found a legacy version of Space Calibrator..." << '\n';
 		vr::EVRApplicationError appErr = vr::EVRApplicationError::VRApplicationError_None;
-		char manifestPathBuffer[MAX_PATH + 32] = {};
-		uint32_t szBufferSize =
-		    vr::VRApplications()->GetApplicationPropertyString(LEGACY_OPENVR_APPLICATION_KEY, vr::VRApplicationProperty_BinaryPath_String,
-			                                                   manifestPathBuffer, sizeof(manifestPathBuffer), &appErr);
-		if (appErr != vr::VRApplicationError_None) {
+		const uint32_t needed = vr::VRApplications()->GetApplicationPropertyString(
+		    LEGACY_OPENVR_APPLICATION_KEY, vr::VRApplicationProperty_BinaryPath_String, nullptr, 0, &appErr);
+		constexpr uint32_t kMaxLegacyPathBytes = 32768;
+		if ((appErr != vr::VRApplicationError_None && appErr != vr::VRApplicationError_BufferTooSmall) || needed == 0 ||
+		    needed > kMaxLegacyPathBytes) {
 			std::cout << "Failed to get binary path of " << LEGACY_OPENVR_APPLICATION_KEY << '\n';
 			return;
 		}
-
-		const char* newFileName = "manifest.vrmanifest";
-		char* lastSlash = strrchr(manifestPathBuffer, '\\');
-		if (lastSlash) {
-			*(lastSlash + 1) = '\0';
-			strcat_s(manifestPathBuffer, sizeof(manifestPathBuffer), newFileName);
+		std::string binaryPath(needed, '\0');
+		appErr = vr::EVRApplicationError::VRApplicationError_None;
+		const uint32_t written = vr::VRApplications()->GetApplicationPropertyString(
+		    LEGACY_OPENVR_APPLICATION_KEY, vr::VRApplicationProperty_BinaryPath_String, binaryPath.data(), needed, &appErr);
+		if (appErr != vr::VRApplicationError_None || written == 0) {
+			std::cout << "Failed to get binary path of " << LEGACY_OPENVR_APPLICATION_KEY << '\n';
+			return;
+		}
+		const size_t nul = binaryPath.find('\0');
+		if (nul != std::string::npos) {
+			binaryPath.resize(nul);
+		}
+		const std::string manifestPath = spacecal::BuildLegacyManifestPath(binaryPath);
+		if (manifestPath.empty()) {
+			return;
 		}
 
-		appErr = vr::VRApplications()->RemoveApplicationManifest(manifestPathBuffer);
+		appErr = vr::VRApplications()->RemoveApplicationManifest(manifestPath.c_str());
 		if (appErr != vr::VRApplicationError_None) {
 			std::cout << "Failed to remove legacy application manifest. You may have duplicate entries in the overlays list." << '\n';
 		}

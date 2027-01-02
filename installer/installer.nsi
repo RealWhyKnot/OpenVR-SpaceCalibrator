@@ -34,18 +34,25 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 WhyKnot"
 !macro GuardRunning
 	${Do}
 		StrCpy $1 ""
-		System::Call 'kernel32::OpenMutex(i 0x00100000, i 0, t "Global\MUTEX__SpaceCalibratorSmoothing") p .r0'
+		System::Call 'kernel32::OpenMutex(i 0x00100000, i 0, t "Global\MUTEX__SpaceCalibratorSmoothing") p .r0 ?e'
+		Pop $3
 		${If} $0 P<> 0
 			System::Call 'kernel32::CloseHandle(p r0)'
 			StrCpy $1 "${APPNAME} is running. Close it, then try again."
 			StrCpy $2 5
+		${ElseIf} $3 = 5
+			StrCpy $1 "${APPNAME} is running. Close it, then try again."
+			StrCpy $2 5
 		${Else}
-			nsExec::ExecToStack 'cmd /c tasklist /FI "IMAGENAME eq vrserver.exe" /NH | find /I "vrserver.exe"'
+			nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq vrserver.exe" /FO CSV /NH'
 			Pop $0
 			Pop $3
 			${If} $0 = 0
-				StrCpy $1 "SteamVR is running. Close it, then try again."
-				StrCpy $2 6
+				StrCpy $3 $3 15
+				${If} $3 == '"vrserver.exe",'
+					StrCpy $1 "SteamVR is running. Close it, then try again."
+					StrCpy $2 6
+				${EndIf}
 			${EndIf}
 		${EndIf}
 		${If} $1 == ""

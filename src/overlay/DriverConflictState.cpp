@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "DriverConflictState.h"
 #include "BuildId.h"
+#include "SystemPowerShell.h"
 
 #include <shlobj.h>
 
@@ -48,16 +49,22 @@ namespace {
 
 	bool StartHiddenPowerShell(const std::filesystem::path& script, DWORD& error)
 	{
-		std::wstring commandLine =
-		    L"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + script.wstring() + L"\"";
+		const std::wstring powershell = spacecal::ResolveSystemPowerShellPath();
+		const std::wstring baseCommandLine = spacecal::BuildPowerShellFileCommandLine(powershell, script.wstring());
+		if (powershell.empty() || baseCommandLine.empty()) {
+			error = ERROR_FILE_NOT_FOUND;
+			return false;
+		}
+		std::wstring commandLine = baseCommandLine;
 		STARTUPINFOW startup = {};
 		startup.cb = sizeof(startup);
 		PROCESS_INFORMATION process = {};
-		BOOL started = CreateProcessW(nullptr, &commandLine[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB,
-		                              nullptr, nullptr, &startup, &process);
+		BOOL started = CreateProcessW(powershell.c_str(), commandLine.data(), nullptr, nullptr, FALSE,
+		                              CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB, nullptr, nullptr, &startup, &process);
 		if (!started) {
-			started =
-			    CreateProcessW(nullptr, &commandLine[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
+			commandLine = baseCommandLine;
+			started = CreateProcessW(powershell.c_str(), commandLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+			                         &startup, &process);
 		}
 		if (!started) {
 			error = GetLastError();
@@ -206,17 +213,24 @@ void DriverConflictState::RefreshDriverBuilds(spacecal::HandshakeOutcome handsha
 	}
 	builds = std::move(next);
 	staleFix = fix;
-	if (fix == spacecal::StaleDriverFix::PendingOnClose) StartPendingApplier(pendingDir);
+	if (fix == spacecal::StaleDriverFix::PendingOnClose) {
+		StartPendingApplier(pendingDir);
+	}
+	else {
+		applierStarted = false;
+	}
 }
 
 void DriverConflictState::StartPendingApplier(const std::filesystem::path& pendingDir)
 {
 	if (applierStarted) return;
-	applierStarted = true;
 
 	HANDLE running = OpenMutexW(SYNCHRONIZE, FALSE, kApplyPendingMutex);
 	if (running) {
 		CloseHandle(running);
+		return;
+	}
+	if (GetLastError() == ERROR_ACCESS_DENIED) {
 		return;
 	}
 
@@ -231,6 +245,7 @@ void DriverConflictState::StartPendingApplier(const std::filesystem::path& pendi
 		std::cerr << "driver build: could not start " << script.string() << ": " << error << '\n';
 		return;
 	}
+	applierStarted = true;
 	std::cout << "driver build: started " << script.string() << '\n';
 }
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "UpdateVersion.h"
+
 #include <string>
 
 namespace spacecal {
@@ -48,6 +50,12 @@ namespace spacecal {
 		return quoted + "'";
 	}
 
+	inline bool ValidateUpdateHelperParams(const UpdateHelperParams& p)
+	{
+		return IsSafeSetupName(p.setupName) && IsValidReleaseDownloadUrl(p.setupUrl) && IsValidReleaseDownloadUrl(p.shaUrl) &&
+		       !p.stagingDir.empty() && !p.installDir.empty() && !p.logPath.empty();
+	}
+
 	inline std::string BuildUpdateHelperScript(const UpdateHelperParams& p)
 	{
 		std::string script = "\xEF\xBB\xBF";
@@ -74,11 +82,14 @@ namespace spacecal {
 		line("    $staging = " + QuotePowerShell(p.stagingDir));
 		line("    if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }");
 		line("    New-Item -ItemType Directory -Path $staging | Out-Null");
-		line("    $setup = Join-Path $staging " + QuotePowerShell(p.setupName));
+		line("    $stagingFull = [System.IO.Path]::GetFullPath($staging).TrimEnd('\\') + '\\'");
+		line("    $setup = [System.IO.Path]::GetFullPath((Join-Path $staging " + QuotePowerShell(p.setupName) + "))");
+		line("    if (-not $setup.StartsWith($stagingFull, [System.StringComparison]::OrdinalIgnoreCase)) { throw 'invalid setup path' }");
 		line("    Log ('downloading ' + " + QuotePowerShell(p.setupUrl) + ")");
 		line("    Invoke-WebRequest -Uri " + QuotePowerShell(p.setupUrl) + " -OutFile $setup -UseBasicParsing");
 		line("    Invoke-WebRequest -Uri " + QuotePowerShell(p.shaUrl) + " -OutFile \"$setup.sha256\" -UseBasicParsing");
 		line("    $expected = ((Get-Content -LiteralPath \"$setup.sha256\" -Raw).Trim() -split '\\s+')[0].ToLowerInvariant()");
+		line("    if ($expected -notmatch '^[0-9a-f]{64}$') { throw 'invalid sha256 digest' }");
 		line("    $hasher = [System.Security.Cryptography.SHA256]::Create()");
 		line("    $stream = [System.IO.File]::OpenRead($setup)");
 		line("    try { $digest = $hasher.ComputeHash($stream) } finally { $stream.Dispose() }");

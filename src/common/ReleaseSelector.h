@@ -1,5 +1,6 @@
 #pragma once
 
+#include "SafeJson.h"
 #include "UpdateVersion.h"
 
 #include <picojson.h>
@@ -47,14 +48,17 @@ namespace spacecal {
 
 	inline std::string ReleaseSetupName(const std::string& tag)
 	{
-		std::string version = (!tag.empty() && (tag[0] == 'v' || tag[0] == 'V')) ? tag.substr(1) : tag;
-		return "OpenVR-SpaceCalibrator-Setup-" + version + ".exe";
+		UpdateVersion version;
+		if (!ParseUpdateVersion(tag, version) || version.localBuild) {
+			return std::string();
+		}
+		return "OpenVR-SpaceCalibrator-Setup-" + FormatUpdateVersion(version) + ".exe";
 	}
 
 	inline std::string ParseReleasesJson(const std::string& json, std::vector<GithubRelease>& out)
 	{
 		picojson::value root;
-		std::string error = picojson::parse(root, json);
+		std::string error = ParseJson(root, json);
 		if (!error.empty()) {
 			return error;
 		}
@@ -74,7 +78,7 @@ namespace spacecal {
 			}
 			release.tag = tagIt->second.get<std::string>();
 			auto urlIt = obj.find("html_url");
-			if (urlIt != obj.end() && urlIt->second.is<std::string>()) {
+			if (urlIt != obj.end() && urlIt->second.is<std::string>() && IsValidReleaseHtmlUrl(urlIt->second.get<std::string>())) {
 				release.htmlUrl = urlIt->second.get<std::string>();
 			}
 			auto draftIt = obj.find("draft");
@@ -83,7 +87,7 @@ namespace spacecal {
 			release.prerelease = preIt != obj.end() && preIt->second.is<bool>() && preIt->second.get<bool>();
 			std::string setupName = ReleaseSetupName(release.tag);
 			auto assetsIt = obj.find("assets");
-			if (assetsIt != obj.end() && assetsIt->second.is<picojson::array>()) {
+			if (!setupName.empty() && assetsIt != obj.end() && assetsIt->second.is<picojson::array>()) {
 				for (const auto& asset : assetsIt->second.get<picojson::array>()) {
 					if (!asset.is<picojson::object>()) {
 						continue;
@@ -96,11 +100,15 @@ namespace spacecal {
 						continue;
 					}
 					const std::string& name = nameIt->second.get<std::string>();
+					const std::string& downloadUrl = downloadIt->second.get<std::string>();
+					if (!IsValidReleaseDownloadUrl(downloadUrl)) {
+						continue;
+					}
 					if (name == setupName) {
-						release.setupUrl = downloadIt->second.get<std::string>();
+						release.setupUrl = downloadUrl;
 					}
 					else if (name == setupName + ".sha256") {
-						release.setupShaUrl = downloadIt->second.get<std::string>();
+						release.setupShaUrl = downloadUrl;
 					}
 				}
 			}
@@ -121,11 +129,17 @@ namespace spacecal {
 			if (release.draft || (channel == UpdateChannel::Release && release.prerelease)) {
 				continue;
 			}
-			if (release.setupUrl.empty() || release.setupShaUrl.empty()) {
+			if (!IsValidReleaseDownloadUrl(release.setupUrl) || !IsValidReleaseDownloadUrl(release.setupShaUrl)) {
 				continue;
 			}
 			UpdateVersion version;
-			if (!ParseUpdateVersion(release.tag, version) || CompareUpdateVersion(version, bestVersion) <= 0) {
+			if (!ParseUpdateVersion(release.tag, version) || version.localBuild) {
+				continue;
+			}
+			if (channel == UpdateChannel::Release && version.beta) {
+				continue;
+			}
+			if (CompareUpdateVersion(version, bestVersion) <= 0) {
 				continue;
 			}
 			best = &release;

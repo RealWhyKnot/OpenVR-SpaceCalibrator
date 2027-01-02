@@ -81,8 +81,14 @@ if ($staging) {
 	$match = [regex]::Match($header, 'SPACECAL_BUILD_ID "([0-9a-f]{16})"')
 	if (-not $match.Success) { throw "no build ID in $buildDir\generated\BuildId.h" }
 	Copy-Item -LiteralPath (Join-Path $PSScriptRoot "scripts\apply-pending.ps1") -Destination $pendingDir -Force
-	$pendingState = @{ buildId = $match.Groups[1].Value; version = $Version } | ConvertTo-Json -Compress -Depth 2
-	[System.IO.File]::WriteAllText($pendingJson, $pendingState, (New-Object System.Text.UTF8Encoding($false)))
+	$pendingState = @{
+		buildId  = $match.Groups[1].Value
+		version  = $Version
+		stagedId = [guid]::NewGuid().ToString("N")
+	} | ConvertTo-Json -Compress -Depth 2
+	$pendingTmp = Join-Path $pendingDir ("pending." + $PID + "." + [guid]::NewGuid().ToString("N") + ".tmp")
+	[System.IO.File]::WriteAllText($pendingTmp, $pendingState, (New-Object System.Text.UTF8Encoding($false)))
+	Move-Item -LiteralPath $pendingTmp -Destination $pendingJson -Force
 	Write-Host "staged build $Version (driver $($match.Groups[1].Value))"
 
 	$existing = $null
@@ -92,8 +98,9 @@ if ($staging) {
 	}
 	else {
 		$applier = Join-Path $pendingDir "apply-pending.ps1"
-		$arguments = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", "`"$applier`"")
-		Start-Process -FilePath "powershell.exe" -ArgumentList $arguments -WindowStyle Hidden
+		$psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+		$arguments = @("-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", "`"$applier`"")
+		Start-Process -FilePath $psExe -ArgumentList $arguments -WindowStyle Hidden
 		Write-Host "the applier is waiting for SteamVR to close; it logs to $pendingDir\apply-pending.log"
 	}
 }

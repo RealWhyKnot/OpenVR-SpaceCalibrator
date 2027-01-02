@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "LegacyInstall.h"
+#include "SystemPowerShell.h"
 #include "UninstallHelperScript.h"
 #include "VRSession.h"
 
@@ -249,13 +250,11 @@ bool QueueLegacyUninstall(const LegacyInstallInfo&, std::string& error)
 	params.directories.insert(params.directories.end(), info.programFilesDirs.begin(), info.programFilesDirs.end());
 	params.registryKeys = info.registryKeys;
 	const std::wstring encoded = EncodedCommand(spacecal::BuildUninstallHelperScript(params));
-	wchar_t systemDir[MAX_PATH] = {};
-	const UINT length = GetSystemDirectoryW(systemDir, MAX_PATH);
-	if (length == 0 || length >= MAX_PATH || encoded.empty() || encoded.size() > 30000) {
+	const std::wstring powershell = spacecal::ResolveSystemPowerShellPath();
+	if (powershell.empty() || encoded.empty() || encoded.size() > 30000) {
 		error = "Couldn't prepare cleanup. Try again.";
 		return false;
 	}
-	const std::wstring powershell = std::wstring(systemDir) + L"\\WindowsPowerShell\\v1.0\\powershell.exe";
 	const std::wstring arguments = L"-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + encoded;
 	const fs::path marker = CleanupMarker();
 	std::error_code ec;

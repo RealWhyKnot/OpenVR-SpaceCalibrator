@@ -34,7 +34,32 @@ function Read-PendingBuild {
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param()
-    return [IO.File]::ReadAllText($pendingJson) | ConvertFrom-Json
+    $raw = [IO.File]::ReadAllText($pendingJson)
+    if ([string]::IsNullOrWhiteSpace($raw)) { throw [IO.IOException]::new('pending.json is empty') }
+    $parsed = $raw | ConvertFrom-Json
+    if ($null -eq $parsed -or -not ($parsed -is [pscustomobject])) {
+        throw [InvalidOperationException]::new('pending.json is not a JSON object')
+    }
+    if (-not $parsed.PSObject.Properties['version'] -or -not $parsed.PSObject.Properties['buildId']) {
+        throw [InvalidOperationException]::new('pending.json is missing version or buildId')
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$parsed.version) -or [string]::IsNullOrWhiteSpace([string]$parsed.buildId)) {
+        throw [InvalidOperationException]::new('pending.json has empty version or buildId')
+    }
+    return $parsed
+}
+
+function Test-SamePendingBuild {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)][pscustomobject] $A,
+        [Parameter(Mandatory)][pscustomobject] $B
+    )
+    if ($A.version -ne $B.version -or $A.buildId -ne $B.buildId) { return $false }
+    $aStaged = if ($A.PSObject.Properties['stagedId']) { [string]$A.stagedId } else { '' }
+    $bStaged = if ($B.PSObject.Properties['stagedId']) { [string]$B.stagedId } else { '' }
+    return $aStaged -eq $bStaged
 }
 
 function Read-DllBuildId {
@@ -74,14 +99,34 @@ function Test-FileLocked {
 
 function Move-LockedDriver {
     [CmdletBinding()]
-    [OutputType([void])]
+    [OutputType([string])]
     param()
-    if (-not (Test-FileLocked -Path $driverDll)) { return }
+    if (-not (Test-FileLocked -Path $driverDll)) { return '' }
     $null = New-Item -ItemType Directory -Force -Path $retiredDir
     $leaf = Split-Path -Leaf $driverDll
-    $target = Join-Path $retiredDir ((Get-Date).ToString('yyyyMMdd-HHmmss') + '-' + $leaf)
+    $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss-fff') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 6)
+    $target = Join-Path $retiredDir ($stamp + '-' + $leaf)
     [IO.File]::Move($driverDll, $target)
     Add-ApplierLog "the driver DLL is held open by another process; moved it to $target"
+    return $target
+}
+
+function Restore-RetiredDriver {
+    [CmdletBinding()]
+    [OutputType([void])]
+    param([string] $RetiredPath)
+    if ([string]::IsNullOrEmpty($RetiredPath) -or -not (Test-Path -LiteralPath $RetiredPath)) { return }
+    try {
+        if (Test-Path -LiteralPath $driverDll) {
+            Remove-Item -LiteralPath $driverDll -Force
+        }
+        [IO.File]::Move($RetiredPath, $driverDll)
+        Add-ApplierLog "restored driver DLL from $RetiredPath after failure"
+    } catch [IO.IOException] {
+        Add-ApplierLog "could not restore driver DLL from ${RetiredPath}: $($_.Exception.Message)"
+    } catch [UnauthorizedAccessException] {
+        Add-ApplierLog "could not restore driver DLL from ${RetiredPath}: $($_.Exception.Message)"
+    }
 }
 
 function Remove-RetiredDriver {
@@ -102,7 +147,13 @@ function Remove-RetiredDriver {
 }
 
 $mutex = [Threading.Mutex]::new($false, 'Local\SpaceCalibratorApplyPending')
-if (-not $mutex.WaitOne(0)) {
+$owned = $false
+try {
+    $owned = $mutex.WaitOne(0)
+} catch [Threading.AbandonedMutexException] {
+    $owned = $true
+}
+if (-not $owned) {
     $mutex.Dispose()
     exit 0
 }
@@ -128,18 +179,44 @@ try {
         }
         $waitingOn = ''
 
-        $pending = Read-PendingBuild
-        Add-ApplierLog "applying build $($pending.version) (driver $($pending.buildId))"
         try {
-            Move-LockedDriver
+            $pending = Read-PendingBuild
+        } catch [IO.IOException] {
+            Add-ApplierLog "could not read pending.json: $($_.Exception.Message)"
+            $failedAttempts++
+            Start-Sleep -Seconds 2
+            continue
+        } catch [UnauthorizedAccessException] {
+            Add-ApplierLog "could not read pending.json: $($_.Exception.Message)"
+            $failedAttempts++
+            Start-Sleep -Seconds 2
+            continue
+        } catch [ArgumentException] {
+            Add-ApplierLog "pending.json is incomplete; retrying: $($_.Exception.Message)"
+            $failedAttempts++
+            Start-Sleep -Seconds 2
+            continue
+        } catch [InvalidOperationException] {
+            Add-ApplierLog "pending.json is incomplete; retrying: $($_.Exception.Message)"
+            $failedAttempts++
+            Start-Sleep -Seconds 2
+            continue
+        }
+
+        Add-ApplierLog "applying build $($pending.version) (driver $($pending.buildId))"
+        $retiredPath = ''
+        try {
+            $retiredPath = Move-LockedDriver
             Copy-BuildFolder -From (Join-Path $tree '01spacecalibrator') -To (Join-Path $buildDir '01spacecalibrator')
             Copy-BuildFolder -From (Join-Path $tree 'artifacts\Release') -To (Join-Path $buildDir 'artifacts\Release')
         } catch [IO.IOException] {
+            Restore-RetiredDriver -RetiredPath $retiredPath
             Add-ApplierLog "copy failed: $($_.Exception.Message)"
             $failedAttempts++
             Start-Sleep -Seconds 10
             continue
         } catch [UnauthorizedAccessException] {
+            Restore-RetiredDriver -RetiredPath $retiredPath
             Add-ApplierLog "copy failed: $($_.Exception.Message)"
             $failedAttempts++
             Start-Sleep -Seconds 10
@@ -148,14 +225,38 @@ try {
 
         $installed = Read-DllBuildId -Path $driverDll
         if ($installed -ne $pending.buildId) {
+            Restore-RetiredDriver -RetiredPath $retiredPath
             Add-ApplierLog "installed driver reads '$installed', expected '$($pending.buildId)'; retrying"
             $failedAttempts++
             Start-Sleep -Seconds 10
             continue
         }
 
-        $current = Read-PendingBuild
-        if ($current.version -ne $pending.version) {
+        if (-not (Test-Path -LiteralPath $pendingJson)) {
+            Add-ApplierLog "applied build $($pending.version); driver $installed is in place"
+            Remove-RetiredDriver
+            continue
+        }
+        try {
+            $current = Read-PendingBuild
+        } catch [IO.IOException] {
+            $failedAttempts++
+            Start-Sleep -Seconds 2
+            continue
+        } catch [UnauthorizedAccessException] {
+            $failedAttempts++
+            Start-Sleep -Seconds 2
+            continue
+        } catch [ArgumentException] {
+            $failedAttempts++
+            Start-Sleep -Seconds 2
+            continue
+        } catch [InvalidOperationException] {
+            $failedAttempts++
+            Start-Sleep -Seconds 2
+            continue
+        }
+        if (-not (Test-SamePendingBuild -A $current -B $pending)) {
             Add-ApplierLog "build $($current.version) was staged during the copy; applying again"
             continue
         }

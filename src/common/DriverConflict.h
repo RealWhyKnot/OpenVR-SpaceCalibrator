@@ -1,12 +1,14 @@
 #pragma once
 
 #include "HandshakeOutcome.h"
+#include "SafeJson.h"
 
 #include <picojson.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace spacecal {
@@ -87,10 +89,21 @@ namespace spacecal {
 		       key == "driver_000spacecalibrator";
 	}
 
+	inline std::string BuildLegacyManifestPath(std::string_view binaryPath)
+	{
+		const size_t lastSlash = binaryPath.find_last_of("\\/");
+		if (lastSlash == std::string_view::npos) return {};
+		std::string manifest;
+		manifest.reserve(lastSlash + 1 + 19);
+		manifest.append(binaryPath.substr(0, lastSlash + 1));
+		manifest.append("manifest.vrmanifest");
+		return manifest;
+	}
+
 	inline bool ParseOpenVRPaths(const std::string& json, OpenVRPaths& out)
 	{
 		picojson::value root;
-		const std::string parseError = picojson::parse(root, json);
+		const std::string parseError = ParseJson(root, json);
 		if (!parseError.empty() || !root.is<picojson::object>()) return false;
 
 		const picojson::object& obj = root.get<picojson::object>();

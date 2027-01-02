@@ -3,6 +3,7 @@
 #include "basestations/BaseStationsSettings.h"
 #include "WriteFilter.h"
 #include "RegistryText.h"
+#include "SafeJson.h"
 #include "StickProfile.h"
 
 #include <picojson.h>
@@ -379,7 +380,7 @@ static CalibrationContext::Chaperone LoadChaperone(picojson::value& value)
 static void ParseProfile(CalibrationContext& ctx, std::istream& stream)
 {
 	picojson::value v;
-	std::string err = picojson::parse(v, stream);
+	std::string err = spacecal::ParseJson(v, stream);
 	if (!err.empty()) {
 		throw std::runtime_error(err);
 	}
@@ -813,7 +814,7 @@ void LoadUpdateSettings(UpdateSettings& settings)
 		return;
 	}
 	picojson::value v;
-	auto err = picojson::parse(v, str);
+	auto err = spacecal::ParseJson(v, str);
 	if (!err.empty() || !v.is<picojson::object>()) {
 		std::cerr << "Error loading update settings: " << err << '\n';
 		return;
@@ -857,7 +858,7 @@ void LoadKnownDevices(std::vector<KnownDevice>& devices)
 		return;
 	}
 	picojson::value v;
-	auto err = picojson::parse(v, str);
+	auto err = spacecal::ParseJson(v, str);
 	if (!err.empty() || !v.is<picojson::array>()) {
 		std::cerr << "Error loading known devices: " << err << '\n';
 		return;
@@ -872,8 +873,12 @@ void LoadKnownDevices(std::vector<KnownDevice>& devices)
 			device.model = it->second.get<std::string>();
 		if (const auto it = obj.find("serial"); it != obj.end() && it->second.is<std::string>())
 			device.serial = it->second.get<std::string>();
-		if (const auto it = obj.find("device_class"); it != obj.end() && it->second.is<double>())
-			device.deviceClass = (vr::TrackedDeviceClass)(int)it->second.get<double>();
+		if (const auto it = obj.find("device_class"); it != obj.end() && it->second.is<double>()) {
+			const double rawClass = it->second.get<double>();
+			if (std::isfinite(rawClass) && rawClass >= 0.0 && rawClass <= 16.0) {
+				device.deviceClass = static_cast<vr::TrackedDeviceClass>(static_cast<int>(rawClass));
+			}
+		}
 		if (!device.serial.empty() || !device.model.empty()) {
 			devices.push_back(std::move(device));
 		}

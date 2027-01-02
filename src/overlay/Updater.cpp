@@ -2,6 +2,7 @@
 #include "Updater.h"
 #include "Configuration.h"
 #include "Constants.h"
+#include "SystemPowerShell.h"
 #include "UpdateHelperScript.h"
 #include "UpdateLog.h"
 #include "Version.h"
@@ -296,11 +297,25 @@ void Updater::LoadLastRunNote()
 	if (base.empty()) {
 		return;
 	}
-	std::ifstream log(base / L"update.log", std::ios::binary);
+	std::ifstream log(base / L"update.log", std::ios::binary | std::ios::ate);
 	if (!log) {
 		return;
 	}
-	const std::string text((std::istreambuf_iterator<char>(log)), std::istreambuf_iterator<char>());
+	constexpr std::streamoff kMaxUpdateLogBytes = 256 * 1024;
+	const std::streamoff fileSize = log.tellg();
+	if (fileSize <= 0) {
+		return;
+	}
+	const std::streamoff readBytes = std::min(fileSize, kMaxUpdateLogBytes);
+	log.seekg(fileSize - readBytes, std::ios::beg);
+	std::string text(static_cast<size_t>(readBytes), '\0');
+	if (!log.read(text.data(), readBytes)) {
+		text.resize(static_cast<size_t>(log.gcount()));
+	}
+	if (fileSize > kMaxUpdateLogBytes) {
+		const size_t firstNewline = text.find('\n');
+		if (firstNewline != std::string::npos) text.erase(0, firstNewline + 1);
+	}
 	const spacecal::UpdateLogSummary summary = spacecal::SummarizeUpdateLog(text);
 	if (summary.lastMessage.empty()) {
 		return;
@@ -340,8 +355,22 @@ void Updater::Update()
 	params.stagingDir = Narrow((base / L"update").wstring());
 	params.installDir = Narrow(InstallDir().wstring());
 	params.logPath = Narrow((base / L"update.log").wstring());
+	if (!spacecal::ValidateUpdateHelperParams(params)) {
+		error = "invalid release metadata for " + available.tag;
+		state = UpdateState::Failed;
+		std::cerr << "update: " << error << '\n';
+		return;
+	}
 
+	const std::wstring powershell = spacecal::ResolveSystemPowerShellPath();
 	std::filesystem::path scriptPath = base / L"update.ps1";
+	std::wstring commandLine = spacecal::BuildPowerShellFileCommandLine(powershell, scriptPath.wstring());
+	if (powershell.empty() || commandLine.empty()) {
+		error = "could not start the update helper: Windows PowerShell not found";
+		state = UpdateState::Failed;
+		std::cerr << "update: " << error << '\n';
+		return;
+	}
 	{
 		std::ofstream script(scriptPath, std::ios::binary | std::ios::trunc);
 		if (!script) {
@@ -353,14 +382,12 @@ void Updater::Update()
 		script << spacecal::BuildUpdateHelperScript(params);
 	}
 
-	std::wstring commandLine =
-	    L"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + scriptPath.wstring() + L"\"";
 	STARTUPINFOW startup = {};
 	startup.cb = sizeof(startup);
 	PROCESS_INFORMATION process = {};
 	std::wstring installDir = Widen(params.installDir);
-	if (!CreateProcessW(nullptr, &commandLine[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, installDir.c_str(), &startup,
-	                    &process)) {
+	if (!CreateProcessW(powershell.c_str(), commandLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, installDir.c_str(),
+	                    &startup, &process)) {
 		error = "could not start the update helper: " + std::to_string(GetLastError());
 		state = UpdateState::Failed;
 		std::cerr << "update: " << error << '\n';
