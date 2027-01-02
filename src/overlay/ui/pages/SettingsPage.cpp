@@ -275,15 +275,24 @@ void OpenSavedCalibrationEditor()
 void DrawLegacyCleanupPopup()
 {
 	static bool dismissed = false;
-	if (dismissed || !IsGithubVersionInstalled()) return;
+	static bool opened = false;
+	if (dismissed || !IsGithubVersionInstalled()) {
+		opened = false;
+		return;
+	}
+	if (!opened && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+		ImGui::OpenPopup("Old Space Calibrator install");
+		opened = true;
+	}
+	if (!ImGui::IsPopupOpen("Old Space Calibrator install")) return;
 	const ImVec2 screen = ImGui::GetIO().DisplaySize;
 	ImGui::SetNextWindowPos(ImVec2(screen.x * 0.5f, screen.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-	ImGui::SetNextWindowSize(ImVec2(std::min(416.0f, screen.x - 32.0f), 0.0f), ImGuiCond_Always);
-	ImGui::OpenPopup("Old Space Calibrator install");
+	ImGui::SetNextWindowSize(ImVec2(std::max(1.0f, std::min(416.0f, screen.x - 32.0f)), 0.0f), ImGuiCond_Always);
 	if (ImGui::BeginPopupModal("Old Space Calibrator install", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
 		const bool hadChild = ui::PopupHasActiveChild();
 		if (DrawCleanupActions(true, true, hadChild)) {
 			dismissed = true;
+			opened = false;
 			ImGui::CloseCurrentPopup();
 		}
 		ImGui::EndPopup();
@@ -406,7 +415,7 @@ void CCal_DrawSettings()
 
 	const ImGuiIO& io = ImGui::GetIO();
 	ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-	ImGui::SetNextWindowSize(ImVec2(std::min(680.0f, io.DisplaySize.x - 48.0f), 0.0f), ImGuiCond_Always);
+	ImGui::SetNextWindowSize(ImVec2(std::max(1.0f, std::min(680.0f, io.DisplaySize.x - 48.0f)), 0.0f), ImGuiCond_Always);
 	const ImGuiWindowFlags editFlags =
 	    ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse;
 	if (ImGui::BeginPopupModal("Edit saved calibration", nullptr, editFlags)) {

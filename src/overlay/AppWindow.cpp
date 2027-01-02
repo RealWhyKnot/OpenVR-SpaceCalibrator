@@ -85,7 +85,7 @@ void CreateGLFWWindow(bool startMinimized)
 
 	glfwMakeContextCurrent(AppWindow.window);
 	glfwSwapInterval(1);
-	gl3wInit();
+	if (gl3wInit() != 0) throw std::runtime_error("Failed to initialize OpenGL functions");
 
 	if (startMinimized) glfwIconifyWindow(AppWindow.window);
 	HWND windowHwmd = glfwGetWin32Window(AppWindow.window);

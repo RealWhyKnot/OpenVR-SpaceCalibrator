@@ -43,7 +43,15 @@ static HANDLE hAppMutex = INVALID_HANDLE_VALUE;
 
 int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _In_ LPWSTR lpCmdLine, _In_ int nCmdShow)
 {
-	if (_getcwd(cwd, MAX_PATH) == nullptr) {}
+	if (_getcwd(cwd, MAX_PATH) == nullptr) {
+		const DWORD len = GetModuleFileNameA(nullptr, cwd, MAX_PATH);
+		if (len > 0 && len < MAX_PATH) {
+			if (char* slash = strrchr(cwd, '\\')) *slash = '\0';
+		}
+		else {
+			cwd[0] = '\0';
+		}
+	}
 	HandleCommandLine(lpCmdLine);
 	const auto lifecycle = [](std::string_view message) {
 		Metrics::WriteDiagnosticEvent(Metrics::DiagnosticKind::Lifecycle,
@@ -87,12 +95,18 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 	} teardown;
 
 	hAppMutex = CreateMutexA(NULL, FALSE, APP_MUTEX_KEY);
-	if (hAppMutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
-		CloseHandle(hAppMutex);
-		hAppMutex = INVALID_HANDLE_VALUE;
+	const DWORD appMutexError = GetLastError();
+	if ((hAppMutex != nullptr && appMutexError == ERROR_ALREADY_EXISTS) || (hAppMutex == nullptr && appMutexError == ERROR_ACCESS_DENIED)) {
+		if (hAppMutex != nullptr) {
+			CloseHandle(hAppMutex);
+			hAppMutex = INVALID_HANDLE_VALUE;
+		}
 		lifecycle("Overlay startup skipped because another instance is running");
 		MessageBox(nullptr, L"Space Calibrator is already running.", L"Space Calibrator", 0);
 		return 0;
+	}
+	if (hAppMutex == nullptr) {
+		hAppMutex = INVALID_HANDLE_VALUE;
 	}
 
 	char steamAppId[256] = {};
@@ -100,16 +114,18 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 	if (result > 0 && steamAppId != nullptr) {
 		if (strcmp(SPACE_CALIBRATOR_STEAM_APP_ID, steamAppId) == 0 || strcmp(STEAMVR_STEAM_APP_ID, steamAppId) == 0) {
 			hSteamMutex = CreateMutexA(NULL, FALSE, STEAM_MUTEX_KEY);
-			if (hSteamMutex == nullptr) {
-				hSteamMutex = INVALID_HANDLE_VALUE;
-			}
-			else {
-				if (GetLastError() == ERROR_ALREADY_EXISTS) {
+			const DWORD steamMutexError = GetLastError();
+			if ((hSteamMutex != nullptr && steamMutexError == ERROR_ALREADY_EXISTS) ||
+			    (hSteamMutex == nullptr && steamMutexError == ERROR_ACCESS_DENIED)) {
+				if (hSteamMutex != nullptr) {
 					CloseHandle(hSteamMutex);
 					hSteamMutex = INVALID_HANDLE_VALUE;
-					lifecycle("Overlay startup skipped because the Steam instance is running");
-					return 0;
 				}
+				lifecycle("Overlay startup skipped because the Steam instance is running");
+				return 0;
+			}
+			if (hSteamMutex == nullptr) {
+				hSteamMutex = INVALID_HANDLE_VALUE;
 			}
 		}
 	}

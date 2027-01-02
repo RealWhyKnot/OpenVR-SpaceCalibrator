@@ -182,7 +182,7 @@ namespace ui {
 	bool ConfirmPopup(const char* title, const char* text, const char* action, ActionKind kind)
 	{
 		const ImGuiIO& io = ImGui::GetIO();
-		const float width = std::min(448.0f, io.DisplaySize.x - 80.0f);
+		const float width = std::max(1.0f, std::min(448.0f, io.DisplaySize.x - 80.0f));
 		ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
 		ImGui::SetNextWindowSize(ImVec2(width, 0.0f), ImGuiCond_Always);
 		const ImGuiWindowFlags flags =

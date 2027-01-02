@@ -218,7 +218,7 @@ void RunLoop()
 
 			if (vrQuit) {
 				std::cerr << "vr quit event received\n";
-				vr::VRSystem()->AcknowledgeQuit_Exiting();
+				if (vr::VRSystem()) vr::VRSystem()->AcknowledgeQuit_Exiting();
 				VRSessionHandleLost(time);
 				return;
 			}

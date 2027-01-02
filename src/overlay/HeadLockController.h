@@ -286,7 +286,7 @@ namespace spacecal {
 				const double elapsed = o.time - handbackStart_;
 				const bool fresh = o.time - statusTime_ <= kStatusStaleSeconds;
 				const bool driverDone = haveStatus_ && fresh && status_.state == protocol::HeadLockOff && elapsed >= kHandbackMinSeconds;
-				const bool stillExiting = fresh && status_.state == protocol::HeadLockExiting;
+				const bool stillExiting = haveStatus_ && fresh && status_.state == protocol::HeadLockExiting;
 				if (driverDone || (elapsed >= kHandbackMaxSeconds && !stillExiting)) {
 					phase_ = mode_ == CalibrationMode::HeadLock && o.running ? HeadLockPhase::Engaging : HeadLockPhase::Off;
 					ClearSettle();

@@ -1443,7 +1443,7 @@ bool CalibrationCalc::ComputeLegacyIncremental(bool& lerp, double relPoseMaxErro
 		Metrics::error_currentCal.Push(priorCalibrationError * 1000);
 	}
 
-	if (lockRelativePosition) {
+	if (lockRelativePosition && m_relativePosCalibrated) {
 		Eigen::AffineCompact3d byRelPose;
 		double relPoseError = INFINITY;
 		Eigen::Vector3d relPosOffset;
@@ -1469,13 +1469,13 @@ bool CalibrationCalc::ComputeLegacyIncremental(bool& lerp, double relPoseMaxErro
 	bool usingRelPose = false;
 	double relPoseError = INFINITY;
 
-	if (enableStaticRecalibration && CalibrateByRelPose(byRelPose)) {
+	if (enableStaticRecalibration && m_relativePosCalibrated && CalibrateByRelPose(byRelPose)) {
 		Eigen::Vector3d relPosOffset;
 		if (ValidateCalibration(byRelPose, &relPoseError, &relPosOffset, validsPtr)) {
 			Metrics::posOffset_byRelPose.Push(relPosOffset * 1000);
 			Metrics::error_byRelPose.Push(relPoseError * 1000);
 
-			if (relPoseError < 0.010 || m_relativePosCalibrated && relPoseError < 0.025) {
+			if (relPoseError < 0.025) {
 				if (relPoseError * threshold < priorCalibrationError && relPoseError <= relPoseMaxError) {
 					newCalibrationValid = true;
 					usingRelPose = true;

@@ -152,7 +152,9 @@ namespace spacecal::headlock {
 				return r.ec == std::errc() && r.ptr == w.data() + w.size();
 			}
 
-			bool Time(double& out) { return Double(out) && std::isfinite(out) && out >= 0; }
+			bool FiniteDouble(double& out) { return Double(out) && std::isfinite(out); }
+
+			bool Time(double& out) { return FiniteDouble(out) && out >= 0; }
 
 			bool Float(float& out)
 			{
@@ -182,6 +184,18 @@ namespace spacecal::headlock {
 			{
 				return Double(out.q.w) && Double(out.q.x) && Double(out.q.y) && Double(out.q.z) && Double(out.p.x) && Double(out.p.y) &&
 				       Double(out.p.z);
+			}
+
+			bool FinitePoseVal(Pose& out)
+			{
+				return FiniteDouble(out.q.w) && FiniteDouble(out.q.x) && FiniteDouble(out.q.y) && FiniteDouble(out.q.z) &&
+				       FiniteDouble(out.p.x) && FiniteDouble(out.p.y) && FiniteDouble(out.p.z);
+			}
+
+			static bool PoseIsFinite(const Pose& p)
+			{
+				return std::isfinite(p.q.w) && std::isfinite(p.q.x) && std::isfinite(p.q.y) && std::isfinite(p.q.z) &&
+				       std::isfinite(p.p.x) && std::isfinite(p.p.y) && std::isfinite(p.p.z);
 			}
 
 			bool AtEnd() const { return rest_.find_first_not_of(' ') == std::string_view::npos; }
@@ -272,8 +286,8 @@ namespace spacecal::headlock {
 			return r.Time(out.qpcSec) && r.Flag(out.cfg.enable) && r.Flag(out.cfg.restoreNative) && r.Integer(out.cfg.trackerId) &&
 			       r.Flag(out.cfg.absorbJumps) && r.Integer(out.cfg.generation) && r.Float(out.cfg.slewRotDegPerSec) &&
 			       r.Float(out.cfg.slewPosMmPerSec) && r.Float(out.cfg.tauRotSec) && r.Float(out.cfg.tauPosSec) &&
-			       r.PoseVal(out.cfg.mount) && r.Double(out.cfg.targetOffset.x) && r.Double(out.cfg.targetOffset.y) &&
-			       r.Double(out.cfg.targetOffset.z) && r.AtEnd();
+			       r.FinitePoseVal(out.cfg.mount) && r.FiniteDouble(out.cfg.targetOffset.x) && r.FiniteDouble(out.cfg.targetOffset.y) &&
+			       r.FiniteDouble(out.cfg.targetOffset.z) && r.AtEnd();
 		}
 		if (kind == "origin-event") {
 			out.kind = TraceEventKind::OriginEvent;
@@ -281,9 +295,15 @@ namespace spacecal::headlock {
 		}
 		if (kind == "trk") {
 			out.kind = TraceEventKind::Tracker;
-			return r.Time(out.qpcSec) && r.Integer(out.trk.deviceId) && r.Flag(out.trk.valid) && r.Flag(out.trk.connected) &&
-			       r.Flag(out.trk.calibrated) && r.Flag(out.trk.healthy) && r.Integer(out.trk.result) && r.Double(out.trk.poseTimeOffset) &&
-			       r.PoseVal(out.trk.worldFromDriver) && r.PoseVal(out.trk.local) && r.PoseVal(out.trk.calibratedWorld) && r.AtEnd();
+			if (!r.Time(out.qpcSec) || !r.Integer(out.trk.deviceId) || !r.Flag(out.trk.valid) || !r.Flag(out.trk.connected) ||
+			    !r.Flag(out.trk.calibrated) || !r.Flag(out.trk.healthy) || !r.Integer(out.trk.result) ||
+			    !r.Double(out.trk.poseTimeOffset) || !r.PoseVal(out.trk.worldFromDriver) || !r.PoseVal(out.trk.local) ||
+			    !r.FinitePoseVal(out.trk.calibratedWorld) || !r.AtEnd())
+				return false;
+			if (out.trk.healthy && (!std::isfinite(out.trk.poseTimeOffset) || !TokenReader::PoseIsFinite(out.trk.worldFromDriver) ||
+			                        !TokenReader::PoseIsFinite(out.trk.local)))
+				return false;
+			return true;
 		}
 		if (kind == "hmd") {
 			out.kind = TraceEventKind::Hmd;
@@ -295,6 +315,10 @@ namespace spacecal::headlock {
 			    !r.Float(out.hmd.deltaMm) || !r.Float(out.hmd.deltaDeg) || !r.Float(out.hmd.rebaseMm) || !r.Float(out.hmd.rebaseDeg) ||
 			    !r.AtEnd() || state > protocol::HeadLockExiting || reason > protocol::HeadLockReasonOriginUnverified ||
 			    admission > static_cast<unsigned>(protocol::PoseAdmission::Unavailable))
+				return false;
+			if (admission != static_cast<unsigned>(protocol::PoseAdmission::Unavailable) &&
+			    (!std::isfinite(out.hmd.poseTimeOffset) || !TokenReader::PoseIsFinite(out.hmd.worldFromDriver) ||
+			     !TokenReader::PoseIsFinite(out.hmd.local) || !TokenReader::PoseIsFinite(out.hmd.outputWorld)))
 				return false;
 			out.hmd.state = static_cast<uint8_t>(state);
 			out.hmd.reason = static_cast<uint8_t>(reason);

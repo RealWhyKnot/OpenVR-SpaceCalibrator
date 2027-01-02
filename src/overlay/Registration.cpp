@@ -60,9 +60,17 @@ namespace {
 			return -1;
 		}
 		CloseHandle(process.hThread);
-		WaitForSingleObject(process.hProcess, INFINITE);
+		constexpr DWORD kVrPathRegTimeoutMs = 30000;
 		DWORD code = 1;
-		GetExitCodeProcess(process.hProcess, &code);
+		if (WaitForSingleObject(process.hProcess, kVrPathRegTimeoutMs) == WAIT_OBJECT_0) {
+			GetExitCodeProcess(process.hProcess, &code);
+		}
+		else {
+			TerminateProcess(process.hProcess, 1);
+			WaitForSingleObject(process.hProcess, 5000);
+			CloseHandle(process.hProcess);
+			return -1;
+		}
 		CloseHandle(process.hProcess);
 		return static_cast<int>(code);
 	}

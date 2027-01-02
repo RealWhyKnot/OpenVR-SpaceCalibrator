@@ -245,6 +245,7 @@ static void BuildDeviceSelection(const VRState& state, int& initialSelected, con
 {
 	int selected = initialSelected;
 	if (system.empty()) {
+		initialSelected = -1;
 		ImGui::PushStyleColor(ImGuiCol_Text, ui::Colors().textMuted);
 		ui::TextWrapped(state.trackingSystems.empty() ? "Turn on your headset, controllers and trackers."
 		                                              : "Turn on the trackers you want to line up. Only one tracking system is connected.");
@@ -256,7 +257,7 @@ static void BuildDeviceSelection(const VRState& state, int& initialSelected, con
 		for (auto& device : state.devices) {
 			if (device.trackingSystem != system) continue;
 
-			if (selected == device.id) {
+			if (selected == device.id && DeviceIsSelectable(device)) {
 				matched = true;
 				break;
 			}
@@ -328,8 +329,15 @@ static void BuildDeviceSelection(const VRState& state, int& initialSelected, con
 		ImGui::PopID();
 	}
 	if (selected != initialSelected) {
+		if (selected == -1) {
+			initialSelected = -1;
+			return;
+		}
 		const auto& device = std::find_if(state.devices.begin(), state.devices.end(), [&](const auto& d) { return d.id == selected; });
-		if (device == state.devices.end()) return;
+		if (device == state.devices.end()) {
+			initialSelected = -1;
+			return;
+		}
 
 		initialSelected = selected;
 		standbyDevice.trackingSystem = system;

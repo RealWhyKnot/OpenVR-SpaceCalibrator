@@ -336,19 +336,23 @@ namespace jointcal {
 			if (!Finite(snapshot.estimate) || !snapshot.covariance.allFinite() ||
 			    (snapshot.have && !Guard(snapshot.estimate, snapshot.covariance)) || !Finite(snapshot.verifiedMount) ||
 			    snapshot.batches < 0 || snapshot.pending < 0 || snapshot.pending >= FilterConfig::kBatch ||
-			    static_cast<size_t>(snapshot.pending) > snapshot.samples.size() || snapshot.samples.size() > Capacity() ||
-			    snapshot.innovations.size() > static_cast<size_t>(cfg.wins.back()) ||
-			    snapshot.innovations.size() * FilterConfig::kBatch > snapshot.samples.size() || snapshot.jumpEvidence < 0 ||
-			    snapshot.jumpEvidence > 2 || !std::isfinite(snapshot.previousTime))
+			    snapshot.samples.size() > Capacity() || snapshot.innovations.size() > static_cast<size_t>(cfg.wins.back()) ||
+			    snapshot.innovations.size() * static_cast<size_t>(FilterConfig::kBatch) + static_cast<size_t>(snapshot.pending) >
+			        snapshot.samples.size() ||
+			    snapshot.jumpEvidence < 0 || snapshot.jumpEvidence > 2 || !std::isfinite(snapshot.previousTime))
 				return false;
 			for (const Sample& sample : snapshot.samples)
 				if (!Finite(sample)) return false;
 			for (const auto& [information, gradient] : snapshot.innovations)
 				if (!information.allFinite() || !gradient.allFinite()) return false;
-			if (snapshot.job && (snapshot.job->m < 8 * FilterConfig::kBatch || snapshot.job->window.size() > Capacity() ||
-			                     static_cast<size_t>(snapshot.job->m) != snapshot.job->window.size() || snapshot.job->stride < 1 ||
-			                     snapshot.job->rung >= cfg.ladder.size() || !Finite(snapshot.job->prior)))
-				return false;
+			if (snapshot.job) {
+				if (snapshot.job->m < 8 * FilterConfig::kBatch || snapshot.job->window.size() > Capacity() ||
+				    static_cast<size_t>(snapshot.job->m) != snapshot.job->window.size() || snapshot.job->stride < 1 ||
+				    snapshot.job->rung >= cfg.ladder.size() || !Finite(snapshot.job->prior))
+					return false;
+				for (const Sample& sample : snapshot.job->window)
+					if (!Finite(sample)) return false;
+			}
 			const auto progress = snapshot.progress.value_or(
 			    FilterProgress{cfg.checkEvery > 0 ? snapshot.batches - (snapshot.batches % cfg.checkEvery) : snapshot.batches,
 				               static_cast<long long>(snapshot.samples.size() / FilterConfig::kBatch)});
@@ -750,10 +754,11 @@ namespace jointcal {
 			Mat6x12 G = Mat6x12::Zero();
 			Vec6 gg = Vec6::Zero();
 			const Off nb = static_cast<Off>(hist_.size());
+			const Off maxBatches = static_cast<Off>(ring_.size()) / kBatchOff;
 			std::size_t wi = 0;
 			Mat12 H = Mat12::Zero();
 			Vec12 g = Vec12::Zero();
-			for (Off j = 1; j <= nb && wi < cfg.wins.size(); ++j) {
+			for (Off j = 1; j <= nb && j <= maxBatches && wi < cfg.wins.size(); ++j) {
 				const It b = ring_.end() - (j - 1) * kBatchOff;
 				Accumulate(b - kBatchOff, b, 1, cand, w, H, g);
 				G += H.topRows<6>();
@@ -1231,10 +1236,11 @@ namespace jointcal {
 				}
 				if (fired < cfg.wins.size()) {
 					const int w = cfg.wins[fired];
+					const Off restartSamples = static_cast<Off>(w) * kBatchOff;
 					const Vec3 up = st_.Rc.transpose() * Vec3::UnitY();
 					const double vt = std::max(P_(0, 0), P_(2, 2)) + cfg.sigTiltStep * cfg.sigTiltStep;
 					bool preservedRing = false;
-					if (Start(b - static_cast<Off>(w) * kBatchOff, b, up, vt, false, &preservedRing)) {
+					if (restartSamples <= static_cast<Off>(ring_.size()) && Start(b - restartSamples, b, up, vt, false, &preservedRing)) {
 						ev_ = {FilterEvent::Jump, w, firedStat};
 						armed_ = true;
 						if (preservedRing) AdvanceMountCheck();

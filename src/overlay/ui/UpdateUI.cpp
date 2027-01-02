@@ -43,7 +43,7 @@ void DrawUpdatePrompt()
 
 	const ImGuiIO& io = ImGui::GetIO();
 	ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-	ImGui::SetNextWindowSize(ImVec2(std::min(560.0f, io.DisplaySize.x - 48.0f), 0.0f), ImGuiCond_Always);
+	ImGui::SetNextWindowSize(ImVec2(std::max(1.0f, std::min(560.0f, io.DisplaySize.x - 48.0f)), 0.0f), ImGuiCond_Always);
 	const ImGuiWindowFlags flags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
 	                               ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize;
 	if (!ImGui::BeginPopupModal("Update available", nullptr, flags)) {
