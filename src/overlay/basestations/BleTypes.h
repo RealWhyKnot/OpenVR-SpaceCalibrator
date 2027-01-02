@@ -71,6 +71,22 @@ namespace spacecal::basestations {
 		return StationKind::Unknown;
 	}
 
+	inline constexpr uint16_t kValveCompanyId = 0x055Du;
+
+	struct ManufacturerSection
+	{
+		uint16_t companyId = 0;
+		std::vector<uint8_t> data;
+	};
+
+	inline std::vector<uint8_t> SelectV2ManufacturerData(const std::vector<ManufacturerSection>& sections)
+	{
+		for (const ManufacturerSection& section : sections) {
+			if (section.companyId == kValveCompanyId) return section.data;
+		}
+		return {};
+	}
+
 	struct V2AdvertState
 	{
 		uint8_t channel = 0;

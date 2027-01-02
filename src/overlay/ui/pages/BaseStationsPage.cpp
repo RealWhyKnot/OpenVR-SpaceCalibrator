@@ -23,13 +23,14 @@ namespace {
 
 	constexpr float kChannelButtonSize = 36.0f;
 
-	std::string nickEditSerial;
+	std::string nickEditKey;
 	char nickBuffer[64] = {};
 
 	struct PendingChannel
 	{
 		bool open = false;
 		std::string serial;
+		uint64_t address = 0;
 		std::string text;
 		uint8_t channel = 0;
 	};
@@ -134,6 +135,7 @@ namespace {
 					if (ui::ActionButton(label, ui::ActionKind::Secondary, size)) {
 						pendingChannel.open = true;
 						pendingChannel.serial = station.serial;
+						pendingChannel.address = station.address;
 						pendingChannel.channel = ch;
 						pendingChannel.text = ChannelMoveText(station, ch);
 						ImGui::CloseCurrentPopup();
@@ -174,7 +176,7 @@ namespace {
 		ImGui::SameLine();
 		const bool canceled = ui::ActionButton("Cancel") || canCancelByEscape;
 		if (entered || saved) ctl.SetNickname(station.serial, nickBuffer);
-		if (entered || saved || canceled) nickEditSerial.clear();
+		if (entered || saved || canceled) nickEditKey.clear();
 	}
 
 	bool HasChannelConflict(const std::vector<Station>& stations)
@@ -190,7 +192,8 @@ namespace {
 	void DrawStationPanel(BaseStationsController& ctl, const Station& station, const std::vector<Station>& stations, bool bluetoothFailed,
 	                      bool hadPopupOnEntry)
 	{
-		ImGui::PushID(station.serial.c_str());
+		const std::string stationKey = StationKey(station);
+		ImGui::PushID(stationKey.c_str());
 		if (ui::BeginPanel("station")) {
 			const bool unseen = bluetoothFailed || !station.seenByBle;
 			const bool notV2 = station.kind != StationKind::V2;
@@ -300,10 +303,10 @@ namespace {
 				ImGui::SameLine();
 			const bool rename = ui::ActionButton("Rename");
 			if (rename) {
-				nickEditSerial = station.serial;
+				nickEditKey = stationKey;
 				snprintf(nickBuffer, sizeof nickBuffer, "%s", station.nickname.c_str());
 			}
-			if (nickEditSerial == station.serial) DrawNicknameEditor(ctl, station, rename, hadPopupOnEntry);
+			if (nickEditKey == stationKey) DrawNicknameEditor(ctl, station, rename, hadPopupOnEntry);
 		}
 		ui::EndPanel();
 		ImGui::PopID();
@@ -406,15 +409,15 @@ void DrawBaseStationsPage()
 		}
 	}
 
-	if (!nickEditSerial.empty()) {
+	if (!nickEditKey.empty()) {
 		bool editTargetVisible = false;
 		for (const Station& station : stations) {
-			if (station.serial == nickEditSerial) {
+			if (StationKey(station) == nickEditKey) {
 				editTargetVisible = true;
 				break;
 			}
 		}
-		if (!editTargetVisible) nickEditSerial.clear();
+		if (!editTargetVisible) nickEditKey.clear();
 	}
 
 	if (bluetoothFailed || stations.empty()) {
@@ -445,6 +448,6 @@ void DrawBaseStationsPage()
 		ImGui::OpenPopup("Change channel?");
 	}
 	if (ui::ConfirmPopup("Change channel?", pendingChannel.text.c_str(), "Change channel")) {
-		ctl.RequestChannel(pendingChannel.serial, pendingChannel.channel);
+		ctl.RequestChannel(pendingChannel.serial, pendingChannel.channel, pendingChannel.address);
 	}
 }

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <map>
 #include <optional>
 #include <set>
@@ -47,6 +48,14 @@ namespace spacecal::basestations {
 		bool seenBySteamVr = false;
 		std::string nickname;
 	};
+
+	inline std::string StationKey(const Station& station)
+	{
+		if (station.address == 0) return station.serial;
+		char buf[32];
+		std::snprintf(buf, sizeof(buf), "#%012llX", static_cast<unsigned long long>(station.address));
+		return station.serial + buf;
+	}
 
 	inline bool V1NameMatchesSerial(std::string_view bleName, std::string_view serial)
 	{
@@ -113,7 +122,10 @@ namespace spacecal::basestations {
 			}
 		}
 
-		std::sort(stations.begin(), stations.end(), [](const Station& a, const Station& b) { return a.serial < b.serial; });
+		std::sort(stations.begin(), stations.end(), [](const Station& a, const Station& b) {
+			if (a.serial != b.serial) return a.serial < b.serial;
+			return a.address < b.address;
+		});
 		return stations;
 	}
 
@@ -334,7 +346,7 @@ namespace spacecal::basestations {
 	{
 		if (!vrConnected || nowSec >= state.startupWakeUntilSec) return false;
 		if (!station.seenByBle) return false;
-		return state.startupWakeSent.insert(station.serial).second;
+		return state.startupWakeSent.insert(StationKey(station)).second;
 	}
 
 	inline AutomationAction EvaluateAutomation(AutomationState& state, bool prevVrConnected, bool vrConnected,

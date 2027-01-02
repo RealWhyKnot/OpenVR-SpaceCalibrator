@@ -237,11 +237,14 @@ namespace spacecal::basestations {
 						    advert.address = args.BluetoothAddress();
 						    advert.name = std::move(name);
 						    const auto sections = args.Advertisement().ManufacturerData();
-						    if (sections.Size() > 0) {
-							    const auto data = sections.GetAt(0).Data();
+						    for (uint32_t i = 0; i < sections.Size(); ++i) {
+							    const auto section = sections.GetAt(i);
+							    if (section.CompanyId() != kValveCompanyId) continue;
+							    const auto data = section.Data();
 							    advert.manufacturerData.resize(data.Length());
 							    const auto reader = winrt_streams::DataReader::FromBuffer(data);
 							    reader.ReadBytes(advert.manufacturerData);
+							    break;
 						    }
 						    std::lock_guard<std::mutex> lock(shared->mutex);
 						    if (shared->shutdown) return;
@@ -281,7 +284,7 @@ namespace spacecal::basestations {
 			{
 				{
 					std::lock_guard<std::mutex> lock(m_shared->mutex);
-					m_shared->writeQueue.push_back(std::move(request));
+					EnqueueBoundedWrite(m_shared->writeQueue, m_shared->writeResults, std::move(request), kMaxQueuedBleWrites);
 				}
 				m_shared->cv.notify_all();
 			}

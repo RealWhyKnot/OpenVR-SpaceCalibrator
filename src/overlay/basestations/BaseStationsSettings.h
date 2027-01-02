@@ -1,6 +1,7 @@
 #pragma once
 
 #include "BaseStationsLogic.h"
+#include "SafeJson.h"
 
 #include <picojson.h>
 
@@ -37,7 +38,7 @@ namespace spacecal::basestations {
 	{
 		BaseStationsSettings settings;
 		picojson::value v;
-		auto err = picojson::parse(v, text);
+		auto err = spacecal::ParseJson(v, text);
 		if (!err.empty() || !v.is<picojson::object>()) {
 			return settings;
 		}

@@ -31,7 +31,7 @@ namespace spacecal::basestations {
 
 		void RequestPower(const Station& station, PowerCommand command);
 		void RequestPowerAll(PowerCommand command);
-		void RequestChannel(const std::string& serial, uint8_t channel);
+		void RequestChannel(const std::string& serial, uint8_t channel, uint64_t address = 0);
 		void RequestIdentify(const Station& station);
 
 	private:
@@ -49,12 +49,12 @@ namespace spacecal::basestations {
 		std::map<uint64_t, NamedAdvert> adverts_;
 		std::vector<OpenVrReference> openvrRefs_;
 		std::vector<Station> stations_;
-		std::map<std::string, PowerIntent> intents_;
+		std::map<uint64_t, PowerIntent> intents_;
 		AutomationState automationState_;
 		bool prevVrConnected_ = false;
 		bool stationsDirty_ = true;
 		int pendingWrites_ = 0;
-		std::map<std::string, int> inFlight_;
+		std::map<uint64_t, int> inFlightPower_;
 		std::chrono::steady_clock::time_point lastOpenVrRefresh_{};
 	};
 

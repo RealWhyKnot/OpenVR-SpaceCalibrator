@@ -185,9 +185,9 @@ namespace spacecal::basestations {
 		}
 	}
 
-	static std::string PowerLabel(const Station& station)
+	static bool IsPowerLabel(std::string_view label)
 	{
-		return (station.kind == StationKind::V2 ? "power:" : "power_v1:") + station.serial;
+		return label.rfind("power:", 0) == 0 || label.rfind("power_v1:", 0) == 0;
 	}
 
 	static double SteadyNowSec()
@@ -199,8 +199,21 @@ namespace spacecal::basestations {
 	{
 		if (intents_.empty()) return;
 		const double nowSec = SteadyNowSec();
+		std::set<uint64_t> activeAddresses;
 		for (const Station& station : stations_) {
-			auto it = intents_.find(station.serial);
+			if (station.seenByBle) activeAddresses.insert(station.address);
+		}
+		for (auto it = intents_.begin(); it != intents_.end();) {
+			if (activeAddresses.count(it->first) == 0) {
+				it = intents_.erase(it);
+			}
+			else {
+				++it;
+			}
+		}
+		for (const Station& station : stations_) {
+			if (!station.seenByBle) continue;
+			auto it = intents_.find(station.address);
 			if (it == intents_.end()) continue;
 			if (it->second.phase != IntentPhase::Pending) {
 				intents_.erase(it);
@@ -208,9 +221,9 @@ namespace spacecal::basestations {
 			}
 			const bool observable = station.kind == StationKind::V2 && station.seenByBle;
 			bool writeInFlight = false;
-			if (!inFlight_.empty()) {
-				const auto flying = inFlight_.find(PowerLabel(station));
-				writeInFlight = flying != inFlight_.end() && flying->second > 0;
+			if (!inFlightPower_.empty()) {
+				const auto flying = inFlightPower_.find(station.address);
+				writeInFlight = flying != inFlightPower_.end() && flying->second > 0;
 			}
 			const IntentAction action = TickIntent(it->second, station.powerState, observable, nowSec, writeInFlight);
 			if (action == IntentAction::SendCommand) {
@@ -225,7 +238,7 @@ namespace spacecal::basestations {
 	void BaseStationsController::RequestPower(const Station& station, PowerCommand command)
 	{
 		if (!station.seenByBle || !client_) return;
-		BeginIntent(intents_[station.serial], command, kCommandRetries, SteadyNowSec());
+		BeginIntent(intents_[station.address], command, kCommandRetries, SteadyNowSec());
 		SendPowerWrite(station, command);
 	}
 
@@ -257,16 +270,17 @@ namespace spacecal::basestations {
 		Enqueue(std::move(request));
 	}
 
-	void BaseStationsController::RequestChannel(const std::string& serial, uint8_t channel)
+	void BaseStationsController::RequestChannel(const std::string& serial, uint8_t channel, uint64_t address)
 	{
 		if (!client_) return;
 		for (const Station& station : stations_) {
-			if (station.serial != serial || station.kind != StationKind::V2 || !station.seenByBle) continue;
+			if (station.kind != StationKind::V2 || !station.seenByBle) continue;
+			if (address != 0 ? station.address != address : station.serial != serial) continue;
 			const auto write = EncodeV2ChannelWrite(channel);
 			if (!write) return;
 			BleWriteRequest request;
 			request.address = station.address;
-			request.label = "channel:" + serial;
+			request.label = "channel:" + station.serial;
 			request.serviceUuid = std::string(kV2ServiceUuid);
 			request.characteristicUuid = std::string(kV2ChannelCharUuid);
 			request.writes = {{write->begin(), write->end()}};
@@ -291,7 +305,9 @@ namespace spacecal::basestations {
 	void BaseStationsController::Enqueue(BleWriteRequest request)
 	{
 		++pendingWrites_;
-		++inFlight_[request.label];
+		if (IsPowerLabel(request.label)) {
+			++inFlightPower_[request.address];
+		}
 		client_->EnqueueWrite(std::move(request));
 	}
 
@@ -299,8 +315,10 @@ namespace spacecal::basestations {
 	{
 		for (const BleWriteResult& result : client_->DrainWriteResults()) {
 			--pendingWrites_;
-			const auto flying = inFlight_.find(result.label);
-			if (flying != inFlight_.end() && --flying->second <= 0) inFlight_.erase(flying);
+			if (IsPowerLabel(result.label)) {
+				const auto flying = inFlightPower_.find(result.address);
+				if (flying != inFlightPower_.end() && --flying->second <= 0) inFlightPower_.erase(flying);
+			}
 			if (!result.ok) {
 				fprintf(stderr, "basestations: command '%s' failed after retries\n", result.label.c_str());
 			}
